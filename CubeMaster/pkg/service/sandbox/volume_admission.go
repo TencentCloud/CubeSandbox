@@ -14,6 +14,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet/grpcconn"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/admission"
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
@@ -87,14 +88,17 @@ func createWithDispatchGuard(ctx context.Context, endpoint string, req *cubebox.
 	if len(ids) == 0 {
 		if beforeDispatch != nil {
 			rsp, err := cubelet.CreatePrepared(ctx, endpoint, req, beforeDispatch)
-			return createResultFromRPC(req, rsp, err), err
+			result := createResultFromRPC(req, rsp, err)
+			// Resume can hold a marker even when there is no volume to settle.
+			result.releasedBeforeDispatch = grpcconn.RejectedBeforeHandler(err)
+			return result, err
 		}
 		rsp, err := cubelet.Create(ctx, endpoint, req)
 		return createResultFromRPC(req, rsp, err), err
 	}
 
 	var guard *admission.CreateGuard
-	var admissionAttempted, releasedBeforeDispatch bool
+	var admissionAttempted, refusedLocally bool
 	rsp, err := cubelet.CreatePrepared(ctx, endpoint, req, func() error {
 		admissionAttempted = true
 		attempt, rows, err := admission.BeginCreate(ctx, dao.Default(), ids)
@@ -123,22 +127,24 @@ func createWithDispatchGuard(ctx context.Context, endpoint string, req *cubebox.
 		if err == nil {
 			err = ctx.Err()
 		}
-		if err == nil {
-			return nil
-		}
-		// Returning an error from this callback prevents Create from being sent, so we can release this reservation.
-		settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer cancel()
-		if settleErr := guard.Finish(settleCtx, nil, false); settleErr != nil {
-			log.G(ctx).Warnf("failed to release plugin volume reservation before Create dispatch: request_id=%q err=%v", req.GetRequestID(), settleErr)
-			return ret.Err(errorcode.ErrorCode_DBError, "could not settle plugin volume reservation")
-		}
-		releasedBeforeDispatch = true
+		// Returning an error from this callback prevents Create from being sent.
+		refusedLocally = err != nil
 		return err
 	})
 	result := createResultFromRPC(req, rsp, err)
 	result.guarded = admissionAttempted
-	result.releasedBeforeDispatch = releasedBeforeDispatch
+	// Only this attempt's admission failure or an authenticated refusal
+	// proves the handler did not run. A status code alone cannot do so.
+	if guard != nil && (refusedLocally || grpcconn.RejectedBeforeHandler(err)) {
+		settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if settleErr := guard.Finish(settleCtx, nil, false); settleErr != nil {
+			log.G(ctx).Warnf("failed to release plugin volume reservation before Create handler entry: request_id=%q err=%v", req.GetRequestID(), settleErr)
+			return result, ret.Err(errorcode.ErrorCode_DBError, "could not settle plugin volume reservation")
+		}
+		result.releasedBeforeDispatch = true
+		return result, err
+	}
 	// A connection failure before the admission hook leaves nothing to settle
 	// and can follow the ordinary scheduler retry path.
 	if err != nil || rsp.GetRet() == nil || volumeCreateReportFailed(rsp) {

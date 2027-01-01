@@ -44,7 +44,9 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/resourcemetrics"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/services/server/management"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/managementauth"
 	"google.golang.org/grpc"
 
 	containerdserver "github.com/containerd/containerd/v2/cmd/containerd/server"
@@ -99,7 +101,11 @@ func CreateTopLevelDirectories(config *srvconfig.Config) error {
 }
 
 func New(ctx context.Context, config *srvconfig.Config) (*Server, error) {
+	return NewWithManagementTLS(ctx, config, nil)
+}
 
+// NewWithManagementTLS applies management credentials only to the plugin TCP server.
+func NewWithManagementTLS(ctx context.Context, config *srvconfig.Config, store *managementauth.Store) (*Server, error) {
 	bolt.DefaultOptions.FreelistType = bolt.FreelistMapType
 
 	// Configure shared artifact paths before either images or cbri initializes.
@@ -145,7 +151,7 @@ func New(ctx context.Context, config *srvconfig.Config) (*Server, error) {
 
 	s := &Server{
 		Server:            baseServer,
-		tcpServer:         grpc.NewServer(),
+		tcpServer:         management.NewServer(store),
 		tapProvider:       new(tapProvider),
 		httpHandlers:      make(map[string]http.Handler),
 		config:            config,
@@ -281,7 +287,7 @@ func (s *Server) serveMetrics() map[string]http.Handler {
 
 func (s *Server) ServeTCP(l net.Listener) error {
 	if s.tcpServer == nil {
-		return s.Server.ServeTCP(l)
+		return errors.New("management TCP server not initialized")
 	}
 	return trapClosedConnErr(s.tcpServer.Serve(l))
 }

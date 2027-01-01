@@ -44,6 +44,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/services/server"
 	srvconfig "github.com/tencentcloud/CubeSandbox/Cubelet/services/server/config"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/managementauth"
 	"github.com/urfave/cli/v2"
 	bolt "go.etcd.io/bbolt"
 	"golang.org/x/net/context"
@@ -271,12 +272,18 @@ func init() {
 }
 
 func App() *cli.App {
+	var managementDir managementauth.DirectoryFlag
 	app := cli.NewApp()
 	app.Name = "cubelet"
 	app.Version = version.Version
 	app.Usage = usage
 	app.Description = `cubelet xxxx`
 	app.Flags = []cli.Flag{
+		&cli.GenericFlag{
+			Name:  managementauth.DirectoryOption,
+			Value: &managementDir,
+			Usage: "require Master mTLS on TCP gRPC using bundle.json in this directory",
+		},
 		&cli.StringFlag{
 			Name:    "config",
 			Aliases: []string{"c"},
@@ -366,6 +373,13 @@ func App() *cli.App {
 		if err := applyFlags(context, config); err != nil {
 			return err
 		}
+		managementStore, err := managementDir.Open(managementauth.Node, context.Args().Slice())
+		if err != nil {
+			return fmt.Errorf("load management TLS credentials: %w", err)
+		}
+		if managementStore != nil && strings.TrimSpace(config.GRPC.TCPAddress) == "" {
+			return fmt.Errorf("management TLS requires a TCP gRPC address")
+		}
 		if err := config.CubeLog.ApplyDefaults(); err != nil {
 			return err
 		}
@@ -377,6 +391,19 @@ func App() *cli.App {
 		}
 
 		initCubeLog("Cubelet", config.CubeLog)
+		if managementStore != nil {
+			report := func(err error) {
+				if err != nil {
+					CubeLog.WithContext(ctx).Errorf("management TLS reload failed: %v", err)
+				} else if current, err := managementStore.Current(); err == nil {
+					CubeLog.WithContext(ctx).Infof("management TLS revision %d active", current.Revision())
+				}
+			}
+			report(nil)
+			go managementStore.Watch(ctx, report)
+		} else if config.GRPC.TCPAddress != "" {
+			CubeLog.WithContext(ctx).Infof("management TCP transport: legacy plaintext")
+		}
 
 		if err := server.CreateTopLevelDirectories(config); err != nil {
 			return err
@@ -449,7 +476,7 @@ func App() *cli.App {
 		go func() {
 			defer close(chsrv)
 
-			serverTmp, err := server.New(ctx, config)
+			serverTmp, err := server.NewWithManagementTLS(ctx, config, managementStore)
 			if err != nil {
 				select {
 				case chsrv <- srvResp{err: err}:
@@ -538,6 +565,11 @@ func App() *cli.App {
 		}
 		serve(ctx, ul, serverTmp.ServeTap)
 
+		if managementStore != nil {
+			if _, err := managementStore.Current(); err != nil {
+				return fmt.Errorf("management TLS unavailable at startup: %w", err)
+			}
+		}
 		if err := notifyReady(ctx); err != nil {
 			log.G(ctx).WithError(err).Warn("notify ready failed")
 		}
