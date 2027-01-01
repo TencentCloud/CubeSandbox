@@ -202,6 +202,10 @@ func runningBatch(inventory []upgradeSandbox, paused []string) ([]string, bool, 
 			inFlight = true
 		case sandboxUnknown:
 			inFlight = inFlight || tracked[sandbox.ID]
+		case sandboxPaused:
+			if sandbox.PauseStatus == "CREATING" && tracked[sandbox.ID] && len(retry) < upgradeBatchSize {
+				retry = append(retry, sandbox.ID)
+			}
 		case sandboxRunning:
 			if sandbox.ID == "" {
 				return nil, false, fmt.Errorf("inventory returned a running sandbox without an ID")

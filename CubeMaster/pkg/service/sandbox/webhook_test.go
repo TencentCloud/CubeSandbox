@@ -455,7 +455,7 @@ func TestPauseTimeoutHealingDoesNotPublish(t *testing.T) {
 	patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
 		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{Id: "sb", Containers: []*cubebox.Container{{Id: "sb", State: cubebox.ContainerState_CONTAINER_PAUSED}}}}}, nil
 	})
-	healed, err := recoverTimedOutPauseForResume(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, rec, "127.0.0.1")
+	healed, err := reconcilePendingPause(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, rec, "127.0.0.1")
 	require.NoError(t, err)
 	require.Equal(t, "READY", healed.Status)
 	require.Empty(t, p.Events(), "healing a timed-out pause is not a new successful pause")

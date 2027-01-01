@@ -577,3 +577,124 @@ func TestEmptyUpgradeStateIDs(t *testing.T) {
 		t.Fatalf("empty gzip must not yield a sandbox ID: %v, %v", ids, err)
 	}
 }
+
+func TestRunningBatchReentersTrackedCreatingPaused(t *testing.T) {
+	inventory := []upgradeSandbox{
+		{ID: "tracked-creating", Status: sandboxPaused, PauseStatus: "CREATING", RemoteStatus: "pending"},
+		{ID: "prepaused-creating", Status: sandboxPaused, PauseStatus: "CREATING", RemoteStatus: "pending"},
+		{ID: "tracked-ready", Status: sandboxPaused, PauseStatus: "READY", RemoteStatus: "ready"},
+		{ID: "prepaused-ready", Status: sandboxPaused, PauseStatus: "READY", RemoteStatus: "ready"},
+	}
+	batch, inFlight, err := runningBatch(inventory, []string{"tracked-creating", "tracked-ready"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if inFlight {
+		t.Fatal("expected inFlight=false")
+	}
+	if !slices.Equal(batch, []string{"tracked-creating"}) {
+		t.Fatalf("expected only tracked CREATING paused sandbox to re-enter pause, got %v", batch)
+	}
+}
+
+func TestPauseResumePrepareHealsCreatingPausedSandbox(t *testing.T) {
+	var mu sync.Mutex
+	isolated := false
+	pauseCalls := 0
+	sandboxStatus := sandboxRunning
+	pauseStatus := ""
+	remoteStatus := ""
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		write := func(v any) { _ = json.NewEncoder(writer).Encode(v) }
+		switch req.URL.Path {
+		case "/internal/v1/nodes/node-one":
+			write(upgradeNode{IP: "pod-address", Healthy: true, SchedulingDisabled: isolated})
+		case "/internal/v1/nodes/node-one/isolation":
+			isolated = req.Method == http.MethodPut
+			writer.WriteHeader(http.StatusOK)
+		case "/cube/sandbox/inventory":
+			write(map[string]any{
+				"ret": masterStatus{Code: masterSuccess},
+				"data": []upgradeSandbox{{
+					ID:           "sb-1",
+					Status:       sandboxStatus,
+					Backend:      "cubestor",
+					PauseStatus:  pauseStatus,
+					RemoteStatus: remoteStatus,
+				}},
+			})
+		case "/cube/sandbox/update":
+			var body map[string]any
+			_ = json.NewDecoder(req.Body).Decode(&body)
+			if body["action"] == "pause" {
+				pauseCalls++
+				if pauseCalls == 1 {
+					// Simulate Cubelet paused but Master Complete DB write failed -> CREATING + pending.
+					sandboxStatus = sandboxPaused
+					pauseStatus = "CREATING"
+					remoteStatus = "pending"
+					write(map[string]any{"ret": masterStatus{Code: 130500, Message: "pause ok on cubelet but master meta failed"}})
+					return
+				}
+				// Re-entered idempotent pause reconciles CREATING -> READY and unlocks upload.
+				pauseStatus = "READY"
+				remoteStatus = "ready"
+				write(map[string]any{"ret": masterStatus{Code: masterSuccess}})
+				return
+			}
+			sandboxStatus = sandboxRunning
+			pauseStatus = ""
+			remoteStatus = ""
+			write(map[string]any{"ret": masterStatus{Code: masterSuccess}})
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := fake.NewSimpleClientset(&core.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "cube-node-node-one-0", Namespace: "cube-system", OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "cube-node-node-one", UID: "set-uid", Controller: ptr.To(true)}}},
+		Status:     core.PodStatus{PodIP: "pod-address", Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}},
+	})
+	now := time.Unix(1700000000, 0)
+	strategy := &pauseResumeStrategy{
+		api:     upgradeAPI{client: server.Client(), ops: server.URL, master: server.URL},
+		configs: client.CoreV1().ConfigMaps("cube-system"),
+		pods:    client.CoreV1().Pods("cube-system"),
+		config:  pauseResumeConfig{DrainTimeoutSeconds: 60, PauseConcurrency: 2, ResumeConcurrency: 2, UploadPolicy: uploadPolicyUpload, UploadTimeoutSeconds: 60},
+		now:     func() time.Time { return now },
+	}
+	node := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-one"}}
+	set := &apps.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "cube-node-node-one", Namespace: "cube-system", UID: "set-uid", Annotations: map[string]string{targetNode: "node-one", upgradePhaseKey: preparingPhase}},
+		Status:     apps.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "r1", UpdateRevision: "r1"},
+	}
+
+	ctx := context.Background()
+	// 1. Isolate node
+	if ready, _, err := strategy.Prepare(ctx, node, set, []string{"cubestor"}); ready || err != nil {
+		t.Fatalf("isolate step: ready=%v err=%v", ready, err)
+	}
+	now = now.Add(schedulerSync)
+	// 2. First pause leaves PAUSED + CREATING + pending
+	if ready, phase, err := strategy.Prepare(ctx, node, set, []string{"cubestor"}); ready || phase != "pausing" || err != nil {
+		t.Fatalf("first pause step: ready=%v phase=%s err=%v", ready, phase, err)
+	}
+	// 3. Next Prepare re-enters pause for tracked PAUSED+CREATING and reconciles it to READY+ready
+	if ready, phase, err := strategy.Prepare(ctx, node, set, []string{"cubestor"}); ready || phase != "pausing" || err != nil {
+		t.Fatalf("reconcile pause step: ready=%v phase=%s err=%v", ready, phase, err)
+	}
+	// 4. Subsequent Prepare sees READY+ready and completes drain
+	if ready, phase, err := strategy.Prepare(ctx, node, set, []string{"cubestor"}); !ready || phase != "resuming" || err != nil {
+		t.Fatalf("drain completion step: ready=%v phase=%s err=%v", ready, phase, err)
+	}
+	mu.Lock()
+	gotCalls := pauseCalls
+	mu.Unlock()
+	if gotCalls != 2 {
+		t.Fatalf("expected 2 pause calls (initial + reconcile), got %d", gotCalls)
+	}
+}

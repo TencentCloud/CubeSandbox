@@ -104,8 +104,12 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 		}
 	}
 
-	// Resume success + failed pausesnap.Delete must not brick the next Pause.
-	clearStalePauseBindingIfRunning(ctx, req.RequestID, req.SandboxID, hostIP)
+	// Reconcile any existing pause binding (stale READY on RUNNING, or an
+	// indeterminate CREATING / timed-out FAILED from a prior attempt) before
+	// allocating a new snapshot ID.
+	if doneRsp, done := reconcileExistingPauseBindingBeforePause(ctx, req, hostIP); done {
+		return doneRsp
+	}
 
 	// Client-supplied backend is ignored. Pause follows the sandbox spec
 	// Master persisted at create (itself inherited from the template).
@@ -178,9 +182,13 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	// metadata write fails, and that FAILED sandbox cannot be resumed anyway.
 	releasePausedSandboxRoute(ctx, req.SandboxID, nodeID, hostIP)
 	ctx = enterPauseFinalizeStage(ctx, req.SandboxID, snapID, nodeID, hostIP, req.Backend)
-	if err := pausesnap.Complete(ctx, req.SandboxID, snapID, nodeID, hostIP, req.InstanceType, volumeIDs); err != nil {
-		pausesnap.MarkFailedWithVolumes(ctx, req.SandboxID, snapID, err.Error(), volumeIDs)
-		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
+	if err := completePauseBindingWithRetry(ctx, req.SandboxID, snapID, nodeID, hostIP, req.InstanceType, volumeIDs); err != nil {
+		// Cubelet already paused the sandbox cleanly. Never overwrite the row
+		// with terminal FAILED; keep CREATING so the next Pause/Resume
+		// reconciles it against Cubelet once the DB recovers.
+		log.G(ctx).Warnf("pause: cubelet paused sandbox=%s snap=%s but master meta failed (kept CREATING): %v",
+			req.SandboxID, snapID, err)
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
 		rsp.Ret.RetMsg = fmt.Sprintf("pause ok on cubelet but master meta failed: %v", err)
 		return rsp
 	}
@@ -297,9 +305,13 @@ var (
 	errPauseResumeNoHost    = errors.New("cannot resume: pause rpc timed out (no host to probe)")
 	errPauseResumeGone      = errors.New("cannot resume: pause rpc timed out and sandbox has exited or is missing")
 	errResumeAlreadyRunning = errors.New("sandbox is already running")
+	errPauseInProgress      = errors.New("sandbox pause is still in progress on node; retry later")
 )
 
-const resumeUnrecoverable = "resume_unrecoverable"
+const (
+	resumeUnrecoverable      = "resume_unrecoverable"
+	cubeletPauseFailedReason = "PauseFailed"
+)
 
 // rewriteSandboxProxyMapFn rewrites a resumed route and invalidates peers.
 var rewriteSandboxProxyMapFn = func(ctx context.Context, proxy *proxytypes.SandboxProxyMap) error {
@@ -309,13 +321,31 @@ var rewriteSandboxProxyMapFn = func(ctx context.Context, proxy *proxytypes.Sandb
 	return err
 }
 
-func recoverTimedOutPauseForResume(ctx context.Context, req *types.UpdateRequest, rec *pausesnap.Record, hostIP string) (*pausesnap.Record, error) {
-	if !isPauseTimeoutFailure(rec) {
+func completePauseBindingWithRetry(ctx context.Context, sandboxID, snapID, nodeID, hostIP, instanceType string, volumeIDs []string) error {
+	bf := &wait.Backoff{Steps: 3, Duration: 100 * time.Millisecond, Factor: 2, Jitter: 0.3}
+	return retry.DoWithBackoff(func() error {
+		return pausesnap.Complete(ctx, sandboxID, snapID, nodeID, hostIP, instanceType, volumeIDs)
+	}, bf)
+}
+
+func isPendingPauseStatus(rec *pausesnap.Record) bool {
+	if rec == nil {
+		return false
+	}
+	status := strings.ToUpper(strings.TrimSpace(rec.Status))
+	return status == pausesnap.StatusCreating || (status == pausesnap.StatusFailed && isPauseTimeoutFailure(rec))
+}
+
+// reconcilePendingPause resolves an indeterminate pause binding (CREATING, or
+// legacy FAILED+timeout) under sandboxlock by probing Cubelet's live state.
+func reconcilePendingPause(ctx context.Context, req *types.UpdateRequest, rec *pausesnap.Record, hostIP string) (*pausesnap.Record, error) {
+	if !isPendingPauseStatus(rec) {
 		if e := strings.TrimSpace(rec.LastError); e != "" {
 			return nil, fmt.Errorf("%w (%s)", errPauseSnapshotFailed, e)
 		}
 		return nil, errPauseSnapshotFailed
 	}
+	isCreating := strings.EqualFold(strings.TrimSpace(rec.Status), pausesnap.StatusCreating)
 	nodeID := strings.TrimSpace(rec.NodeID)
 	probeIP := strings.TrimSpace(hostIP)
 	if ip := strings.TrimSpace(rec.NodeIP); ip != "" {
@@ -333,12 +363,15 @@ func recoverTimedOutPauseForResume(ctx context.Context, req *types.UpdateRequest
 		}
 		return nil, errPauseResumeNoHost
 	}
-	container, err := probeCubeletSandbox(ctx, probeIP, req.SandboxID)
+	item, container, err := probeCubeletSandboxItem(ctx, probeIP, req.SandboxID)
 	if err != nil {
-		return nil, fmt.Errorf("cannot resume: probe after pause rpc timeout: %w", err)
+		return nil, fmt.Errorf("cannot resume: probe pending pause on node: %w", err)
 	}
 	if container == nil {
 		if currentHost {
+			if isCreating {
+				pausesnap.MarkFailed(ctx, req.SandboxID, rec.SnapshotID, "sandbox missing on source node during pause reconciliation")
+			}
 			return nil, errPauseResumeGone
 		}
 		return nil, errors.New("cannot resume: sandbox not found at the last known pause address")
@@ -346,37 +379,66 @@ func recoverTimedOutPauseForResume(ctx context.Context, req *types.UpdateRequest
 	switch container.GetState() {
 	case cubebox.ContainerState_CONTAINER_RUNNING:
 		if err := pausesnap.Delete(ctx, rec.SnapshotID); err != nil {
-			return nil, fmt.Errorf("cannot resume: clear timed-out pause binding: %w", err)
+			return nil, fmt.Errorf("cannot resume: clear stale pause binding: %w", err)
 		}
 		return nil, errResumeAlreadyRunning
+	case cubebox.ContainerState_CONTAINER_PAUSING:
+		return nil, errPauseInProgress
 	case cubebox.ContainerState_CONTAINER_PAUSED:
+		cubeSnapID := strings.TrimSpace(item.GetLabels()[constants.CubeAnnotationPauseSnapshotID])
+		if cubeSnapID != "" && cubeSnapID != strings.TrimSpace(rec.SnapshotID) {
+			msg := fmt.Sprintf("cubelet paused snapshot %s does not match binding %s", cubeSnapID, rec.SnapshotID)
+			pausesnap.MarkFailed(ctx, req.SandboxID, rec.SnapshotID, msg)
+			return nil, fmt.Errorf("%w (%s)", errPauseSnapshotFailed, msg)
+		}
+	case cubebox.ContainerState_CONTAINER_UNKNOWN:
+		if isCreating && strings.EqualFold(strings.TrimSpace(item.GetErrorReason()), cubeletPauseFailedReason) {
+			msg := "cubelet reported PauseFailed"
+			pausesnap.MarkFailed(ctx, req.SandboxID, rec.SnapshotID, msg)
+			return nil, fmt.Errorf("%w (%s)", errPauseSnapshotFailed, msg)
+		}
+		return nil, fmt.Errorf("cannot resume: pending pause and cubelet reports %s", container.GetState())
 	case cubebox.ContainerState_CONTAINER_EXITED:
 		switch container.GetRestartStats().GetRestartState() {
 		case "", "Succeeded", "Failed", "GaveUp":
 			if currentHost {
+				if isCreating {
+					pausesnap.MarkFailed(ctx, req.SandboxID, rec.SnapshotID, "sandbox exited during pause reconciliation")
+				}
 				return nil, errPauseResumeGone
 			}
 		}
 		fallthrough
 	default:
-		return nil, fmt.Errorf("cannot resume: pause rpc timed out and cubelet reports %s", container.GetState())
+		return nil, fmt.Errorf("cannot resume: pending pause and cubelet reports %s", container.GetState())
 	}
 	if nodeID == "" {
 		if n, ok := localcache.GetNodesByIp(probeIP); ok {
 			nodeID = n.ID()
 		}
 	}
-	log.G(ctx).Warnf("resume: healing timed-out pause binding sandbox=%s snap=%s host=%s (cubelet PAUSED; no ext_info)",
-		req.SandboxID, rec.SnapshotID, probeIP)
-	// No ApplyFromExtInfo: timeout means Master never saw volume events.
-	if err := pausesnap.Complete(ctx, req.SandboxID, rec.SnapshotID, nodeID, probeIP, req.InstanceType, nil); err != nil {
-		return nil, fmt.Errorf("cannot resume: pause timeout heal complete failed: %w", err)
+	instanceType := strings.TrimSpace(req.InstanceType)
+	if instanceType == "" {
+		instanceType = strings.TrimSpace(rec.InstanceType)
+	}
+	spec := loadResumeSandboxSpec(ctx, req.SandboxID)
+	volumeIDs, _ := resumePluginVolumeIDs(rec.PluginVolumeIDs, spec)
+
+	// Ensure pre-pause data-plane route is released on the binding's node (idempotent).
+	releasePausedSandboxRoute(ctx, req.SandboxID, nodeID, probeIP)
+	log.G(ctx).Warnf("reconcile: completing pending pause binding sandbox=%s snap=%s prev_status=%s host=%s",
+		req.SandboxID, rec.SnapshotID, rec.Status, probeIP)
+	if err := completePauseBindingWithRetry(ctx, req.SandboxID, rec.SnapshotID, nodeID, probeIP, instanceType, volumeIDs); err != nil {
+		return nil, fmt.Errorf("cannot resume: complete pending pause binding failed: %w", err)
+	}
+	if pauseNeedsRemoteStatusWatch(rec.Backend) {
+		remotestatus.WatchPause(ctx, rec.SnapshotID, nodeID, probeIP, rec.Backend)
 	}
 	healed, err := pausesnap.GetBySandbox(ctx, req.SandboxID)
 	if err != nil || healed == nil {
 		return nil, fmt.Errorf("cannot resume: pause heal lost binding: %w", err)
 	}
-	if !strings.EqualFold(strings.TrimSpace(healed.Status), "READY") {
+	if !strings.EqualFold(strings.TrimSpace(healed.Status), pausesnap.StatusReady) {
 		return nil, fmt.Errorf("cannot resume: pause heal left status=%s", healed.Status)
 	}
 	return healed, nil
@@ -413,7 +475,53 @@ func isPauseTimeoutMessage(msg string) bool {
 		(strings.Contains(e, "timeout") && strings.Contains(e, "rpc"))
 }
 
-// clearStalePauseBindingIfRunning drops a leftover pause binding when the
+// reconcileExistingPauseBindingBeforePause handles any existing pause binding
+// with a single GetBySandbox before allocating a new snapshot ID:
+//   - stale READY on a RUNNING sandbox -> drop it so Pause can proceed;
+//   - pending CREATING (or legacy FAILED+timeout) -> probe Cubelet:
+//   - PAUSED  -> complete binding and return 200 idempotently;
+//   - RUNNING -> drop stale binding and continue with this Pause;
+//   - PAUSING -> return Conflict so the caller retries later;
+//   - other   -> surface the reconciliation error.
+func reconcileExistingPauseBindingBeforePause(ctx context.Context, req *types.UpdateRequest, hostIP string) (*types.Res, bool) {
+	rec, err := pausesnap.GetBySandbox(ctx, req.SandboxID)
+	if err != nil || rec == nil || strings.TrimSpace(rec.SnapshotID) == "" {
+		return nil, false
+	}
+	if rec.Status == pausesnap.StatusReady {
+		clearStaleReadyPauseBindingIfRunning(ctx, rec, hostIP)
+		return nil, false
+	}
+	if !isPendingPauseStatus(rec) {
+		return nil, false
+	}
+	rsp := &types.Res{
+		Ret: &types.Ret{
+			RetCode: int(errorcode.ErrorCode_Success),
+			RetMsg:  errorcode.ErrorCode_Success.String(),
+		},
+	}
+	healed, healErr := reconcilePendingPause(ctx, req, rec, hostIP)
+	if healErr == nil && healed != nil {
+		return rsp, true
+	}
+	if errors.Is(healErr, errResumeAlreadyRunning) {
+		return nil, false
+	}
+	if errors.Is(healErr, errPauseInProgress) {
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_Conflict)
+		rsp.Ret.RetMsg = healErr.Error()
+		return rsp, true
+	}
+	rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
+	if !errors.Is(healErr, errPauseSnapshotFailed) && !errors.Is(healErr, errPauseResumeNoHost) && !errors.Is(healErr, errPauseResumeGone) {
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
+	}
+	rsp.Ret.RetMsg = healErr.Error()
+	return rsp, true
+}
+
+// clearStalePauseBindingIfRunning drops a leftover READY pause binding when the
 // sandbox is already RUNNING (typical: Resume succeeded but pausesnap.Delete
 // failed). Does not touch a real Paused sandbox's binding.
 func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, hostIP string) {
@@ -421,6 +529,10 @@ func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, 
 	if err != nil || rec == nil || rec.Status != pausesnap.StatusReady || strings.TrimSpace(rec.SnapshotID) == "" {
 		return
 	}
+	clearStaleReadyPauseBindingIfRunning(ctx, rec, hostIP)
+}
+
+func clearStaleReadyPauseBindingIfRunning(ctx context.Context, rec *pausesnap.Record, hostIP string) {
 	probeIP := hostIP
 	if ip := strings.TrimSpace(rec.NodeIP); ip != "" {
 		probeIP = ip
@@ -428,6 +540,7 @@ func clearStalePauseBindingIfRunning(ctx context.Context, requestID, sandboxID, 
 	if probeIP == "" {
 		return
 	}
+	sandboxID := rec.SandboxID
 	listRsp, err := cubelet.List(ctx, cubelet.GetCubeletAddr(probeIP), &cubebox.ListCubeSandboxRequest{
 		Id: &sandboxID,
 	})
@@ -623,9 +736,9 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			return rsp
 		}
 	}
-	if !strings.EqualFold(strings.TrimSpace(rec.Status), "READY") {
-		if strings.EqualFold(strings.TrimSpace(rec.Status), pausesnap.StatusFailed) {
-			healed, healErr := recoverTimedOutPauseForResume(ctx, req, rec, hostIP)
+	if !strings.EqualFold(strings.TrimSpace(rec.Status), pausesnap.StatusReady) {
+		if isPendingPauseStatus(rec) || strings.EqualFold(strings.TrimSpace(rec.Status), pausesnap.StatusFailed) {
+			healed, healErr := reconcilePendingPause(ctx, req, rec, hostIP)
 			if healErr != nil {
 				rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
 				rsp.Ret.RetMsg = healErr.Error()

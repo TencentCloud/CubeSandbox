@@ -339,8 +339,10 @@ func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instan
 		"instance_type": strings.TrimSpace(instanceType),
 		"updated_at":    gorm.Expr("CURRENT_TIMESTAMP"),
 	}
-	if raw, err := json.Marshal(uniqueNonEmpty(pluginVolumeIDs)); err == nil {
-		updates["plugin_volume_ids"] = string(raw)
+	if ids := uniqueNonEmpty(pluginVolumeIDs); len(ids) > 0 {
+		if raw, err := json.Marshal(ids); err == nil {
+			updates["plugin_volume_ids"] = string(raw)
+		}
 	}
 	var existing models.PauseSnapshotRecord
 	if err := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).

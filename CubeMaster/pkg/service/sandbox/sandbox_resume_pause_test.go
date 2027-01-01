@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
@@ -1145,4 +1146,341 @@ func TestResumeWithoutBindingFindsSandboxResumedOnAnotherNode(t *testing.T) {
 	require.Contains(t, rsp.Ret.RetMsg, "is already running")
 	require.Equal(t, []string{"10.0.0.1", "10.0.0.2"}, probed)
 	require.Equal(t, "10.0.0.2", localcache.GetSandboxCache(sandboxID).HostIP)
+}
+
+func newPauseSnapTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(":memory:"))
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&dbmodels.PauseSnapshotRecord{}))
+	pausesnap.Init(db)
+	t.Cleanup(func() { pausesnap.Init(nil) })
+	return db
+}
+
+func TestPauseCompleteRetryAndKeepCreatingOnDBFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		failAttempts int
+		wantCode     int
+		wantStatus   string
+	}{
+		{name: "transient db error recovers on retry", failAttempts: 1, wantCode: int(errorcode.ErrorCode_Success), wantStatus: pausesnap.StatusReady},
+		{name: "persistent db error keeps CREATING instead of FAILED", failAttempts: 10, wantCode: int(errorcode.ErrorCode_DBError), wantStatus: pausesnap.StatusCreating},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newPauseSnapTestDB(t)
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+
+			patches.ApplyFuncReturn(sandboxspec.Get, &types.CreateCubeSandboxReq{Backend: "cubestor"}, nil)
+			patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+			patches.ApplyFunc(cubelet.UpdateWithTimeout, func(context.Context, string, *cubebox.UpdateCubeSandboxRequest, time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+				return &cubebox.UpdateCubeSandboxResponse{
+					Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success},
+				}, nil
+			})
+			patches.ApplyFunc(releasePausedSandboxRoute, func(context.Context, string, string, string) {})
+
+			attempts := 0
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail-complete", func(tx *gorm.DB) {
+				if tx.Statement.Table != constants.PauseSnapshotTableName {
+					return
+				}
+				attempts++
+				if attempts <= tc.failAttempts {
+					tx.AddError(errors.New("Error 1053: Server shutdown in progress"))
+				}
+			}))
+
+			rsp := pauseSandbox(t.Context(), &types.UpdateRequest{
+				RequestID:    "req-pause",
+				SandboxID:    "sb-meta-fail",
+				Action:       "pause",
+				InstanceType: "cubebox",
+			}, "node-1", "10.0.0.1")
+			require.Equal(t, tc.wantCode, rsp.Ret.RetCode)
+
+			rec, err := pausesnap.GetBySandbox(t.Context(), "sb-meta-fail")
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus, rec.Status)
+		})
+	}
+}
+
+func TestPauseReconcilesPendingCreatingBinding(t *testing.T) {
+	t.Run("paused with matching snap completes idempotently without new Update RPC", func(t *testing.T) {
+		db := newPauseSnapTestDB(t)
+		require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+			SandboxID: "sb-idem", SnapshotID: "snap-idem", Status: pausesnap.StatusCreating,
+			NodeID: "node-1", NodeIP: "10.0.0.1", InstanceType: "cubebox", Backend: "cubestor", RemoteStatus: constants.RemoteStatusPending,
+		}).Error)
+
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(localcache.GetNode, func(id string) (*node.Node, bool) {
+			return &node.Node{InsID: id, IP: "10.0.0.1", Healthy: true}, true
+		})
+		patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+		patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+			return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+				Id:         "sb-idem",
+				Labels:     map[string]string{constants.CubeAnnotationPauseSnapshotID: "snap-idem"},
+				Containers: []*cubebox.Container{{Id: "sb-idem", State: cubebox.ContainerState_CONTAINER_PAUSED}},
+			}}}, nil
+		})
+		patches.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
+			return &types.CreateCubeSandboxReq{Backend: "cubestor", Volumes: []*types.Volume{{Name: "vol-1"}}}, nil
+		})
+		patches.ApplyFunc(releasePausedSandboxRoute, func(context.Context, string, string, string) {})
+		patches.ApplyFunc(cubelet.UpdateWithTimeout, func(context.Context, string, *cubebox.UpdateCubeSandboxRequest, time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+			t.Fatal("idempotent pause reconciliation must not issue a second Update RPC")
+			return nil, nil
+		})
+
+		rsp := pauseSandbox(t.Context(), &types.UpdateRequest{
+			RequestID: "req-retry", SandboxID: "sb-idem", Action: "pause", InstanceType: "cubebox",
+		}, "node-1", "10.0.0.1")
+		require.Equal(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
+
+		rec, err := pausesnap.GetBySandbox(t.Context(), "sb-idem")
+		require.NoError(t, err)
+		require.Equal(t, pausesnap.StatusReady, rec.Status)
+		require.Equal(t, constants.RemoteStatusInProgress, rec.RemoteStatus)
+		require.Equal(t, []string{"vol-1"}, rec.PluginVolumeIDs)
+	})
+
+	t.Run("running drops stale CREATING and proceeds with fresh pause", func(t *testing.T) {
+		db := newPauseSnapTestDB(t)
+		require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+			SandboxID: "sb-run", SnapshotID: "snap-old", Status: pausesnap.StatusCreating,
+			NodeID: "node-1", NodeIP: "10.0.0.1", InstanceType: "cubebox", Backend: "xfs",
+		}).Error)
+
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(localcache.GetNode, func(id string) (*node.Node, bool) {
+			return &node.Node{InsID: id, IP: "10.0.0.1", Healthy: true}, true
+		})
+		patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+		patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+			return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+				Id:         "sb-run",
+				Containers: []*cubebox.Container{{Id: "sb-run", State: cubebox.ContainerState_CONTAINER_RUNNING}},
+			}}}, nil
+		})
+		patches.ApplyFuncReturn(sandboxspec.Get, &types.CreateCubeSandboxReq{Backend: "xfs"}, nil)
+		patches.ApplyFunc(releasePausedSandboxRoute, func(context.Context, string, string, string) {})
+		updateCalled := false
+		patches.ApplyFunc(cubelet.UpdateWithTimeout, func(context.Context, string, *cubebox.UpdateCubeSandboxRequest, time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+			updateCalled = true
+			return &cubebox.UpdateCubeSandboxResponse{
+				Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success},
+			}, nil
+		})
+
+		rsp := pauseSandbox(t.Context(), &types.UpdateRequest{
+			RequestID: "req-fresh", SandboxID: "sb-run", Action: "pause", InstanceType: "cubebox",
+		}, "node-1", "10.0.0.1")
+		require.Equal(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
+		require.True(t, updateCalled)
+
+		rec, err := pausesnap.GetBySandbox(t.Context(), "sb-run")
+		require.NoError(t, err)
+		require.Equal(t, pausesnap.StatusReady, rec.Status)
+		require.NotEqual(t, "snap-old", rec.SnapshotID)
+	})
+
+	t.Run("pausing returns Conflict without mutating CREATING", func(t *testing.T) {
+		db := newPauseSnapTestDB(t)
+		require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+			SandboxID: "sb-ing", SnapshotID: "snap-ing", Status: pausesnap.StatusCreating,
+			NodeID: "node-1", NodeIP: "10.0.0.1", InstanceType: "cubebox", Backend: "xfs",
+		}).Error)
+
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(localcache.GetNode, func(id string) (*node.Node, bool) {
+			return &node.Node{InsID: id, IP: "10.0.0.1", Healthy: true}, true
+		})
+		patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+		patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+			return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+				Id:         "sb-ing",
+				Containers: []*cubebox.Container{{Id: "sb-ing", State: cubebox.ContainerState_CONTAINER_PAUSING}},
+			}}}, nil
+		})
+
+		rsp := pauseSandbox(t.Context(), &types.UpdateRequest{
+			RequestID: "req-ing", SandboxID: "sb-ing", Action: "pause", InstanceType: "cubebox",
+		}, "node-1", "10.0.0.1")
+		require.Equal(t, int(errorcode.ErrorCode_Conflict), rsp.Ret.RetCode)
+
+		rec, err := pausesnap.GetBySandbox(t.Context(), "sb-ing")
+		require.NoError(t, err)
+		require.Equal(t, pausesnap.StatusCreating, rec.Status)
+	})
+}
+
+func TestResumeReconcilesCreatingBinding(t *testing.T) {
+	alreadyRunning := int(errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskStateInvalid))
+
+	t.Run("CREATING with PAUSED matching snap heals to READY and resumes", func(t *testing.T) {
+		db := newPauseSnapTestDB(t)
+		require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+			SandboxID: "sb-heal-resume", SnapshotID: "snap-heal", Status: pausesnap.StatusCreating,
+			NodeID: "node-1", NodeIP: "10.0.0.1", InstanceType: "cubebox", Backend: "xfs",
+		}).Error)
+
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(localcache.GetNode, func(id string) (*node.Node, bool) {
+			return &node.Node{InsID: id, IP: "10.0.0.1", Healthy: true}, true
+		})
+		patches.ApplyFunc(localcache.ResolveNodeIP, func(_, fallback string) string { return fallback })
+		patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+		patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+			return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+				Id:         "sb-heal-resume",
+				Labels:     map[string]string{constants.CubeAnnotationPauseSnapshotID: "snap-heal"},
+				Containers: []*cubebox.Container{{Id: "sb-heal-resume", State: cubebox.ContainerState_CONTAINER_PAUSED}},
+			}}}, nil
+		})
+		patches.ApplyFuncReturn(sandboxspec.Get, &types.CreateCubeSandboxReq{Backend: "xfs"}, nil)
+		patches.ApplyFunc(releasePausedSandboxRoute, func(context.Context, string, string, string) {})
+		patches.ApplyFunc(cubelet.CreatePrepared, func(_ context.Context, _ string, req *cubebox.RunCubeSandboxRequest, admit func() error) (*cubebox.RunCubeSandboxResponse, error) {
+			if err := admit(); err != nil {
+				return nil, err
+			}
+			return &cubebox.RunCubeSandboxResponse{
+				RequestID: req.GetRequestID(),
+				SandboxID: "sb-heal-resume",
+				SandboxIP: "10.30.0.9",
+				Ret:       &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success},
+			}, nil
+		})
+		patches.ApplyFuncReturn(rebaseResumePolicyWithRetry, nil)
+		patches.ApplyFuncReturn(refreshProxyMapAfterResume, nil)
+		patches.ApplyFunc(syncNodeIdleTimerFromStore, func(context.Context, string, string, string, string) {})
+		patches.ApplyFuncReturn(cubeproxy.InvalidateBackendCache, nil)
+		origCleanup := cleanupPausePackageAfterResume
+		t.Cleanup(func() { cleanupPausePackageAfterResume = origCleanup })
+		cleanupPausePackageAfterResume = func(context.Context, string, string, string, string, string) {}
+
+		rsp := resumeFromPauseSnapshot(t.Context(), &types.UpdateRequest{
+			RequestID: "req-res", SandboxID: "sb-heal-resume", Action: "resume", InstanceType: "cubebox",
+		}, "10.0.0.1")
+		require.Equal(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
+
+		_, err := pausesnap.GetBySandbox(t.Context(), "sb-heal-resume")
+		require.ErrorIs(t, err, pausesnap.ErrNotFound)
+	})
+
+	cases := []struct {
+		name           string
+		item           *cubebox.CubeSandbox
+		probeErr       error
+		wantCode       int
+		wantReason     string
+		wantFinalState string // empty means deleted
+	}{
+		{
+			name: "CREATING with RUNNING clears binding and reports already running",
+			item: &cubebox.CubeSandbox{
+				Id:         "sb-c",
+				Containers: []*cubebox.Container{{Id: "sb-c", State: cubebox.ContainerState_CONTAINER_RUNNING}},
+			},
+			wantCode:       alreadyRunning,
+			wantFinalState: "",
+		},
+		{
+			name: "CREATING with mismatched PAUSED snap marks FAILED unrecoverable",
+			item: &cubebox.CubeSandbox{
+				Id:         "sb-c",
+				Labels:     map[string]string{constants.CubeAnnotationPauseSnapshotID: "snap-other"},
+				Containers: []*cubebox.Container{{Id: "sb-c", State: cubebox.ContainerState_CONTAINER_PAUSED}},
+			},
+			wantCode:       int(errorcode.ErrorCode_MasterParamsError),
+			wantReason:     resumeUnrecoverable,
+			wantFinalState: pausesnap.StatusFailed,
+		},
+		{
+			name: "CREATING with Cubelet PauseFailed UNKNOWN marks FAILED unrecoverable",
+			item: &cubebox.CubeSandbox{
+				Id:          "sb-c",
+				ErrorReason: cubeletPauseFailedReason,
+				Containers:  []*cubebox.Container{{Id: "sb-c", State: cubebox.ContainerState_CONTAINER_UNKNOWN}},
+			},
+			wantCode:       int(errorcode.ErrorCode_MasterParamsError),
+			wantReason:     resumeUnrecoverable,
+			wantFinalState: pausesnap.StatusFailed,
+		},
+		{
+			name:           "CREATING missing on healthy source marks FAILED unrecoverable",
+			item:           nil,
+			wantCode:       int(errorcode.ErrorCode_MasterParamsError),
+			wantReason:     resumeUnrecoverable,
+			wantFinalState: pausesnap.StatusFailed,
+		},
+		{
+			name: "CREATING with PAUSING stays CREATING retryable",
+			item: &cubebox.CubeSandbox{
+				Id:         "sb-c",
+				Containers: []*cubebox.Container{{Id: "sb-c", State: cubebox.ContainerState_CONTAINER_PAUSING}},
+			},
+			wantCode:       int(errorcode.ErrorCode_MasterParamsError),
+			wantReason:     "",
+			wantFinalState: pausesnap.StatusCreating,
+		},
+		{
+			name:           "CREATING with probe error stays CREATING retryable",
+			probeErr:       errors.New("node restarting"),
+			wantCode:       int(errorcode.ErrorCode_MasterParamsError),
+			wantReason:     "",
+			wantFinalState: pausesnap.StatusCreating,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newPauseSnapTestDB(t)
+			require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+				SandboxID: "sb-c", SnapshotID: "snap-c", Status: pausesnap.StatusCreating,
+				NodeID: "node-1", NodeIP: "10.0.0.1", InstanceType: "cubebox", Backend: "xfs",
+			}).Error)
+
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			patches.ApplyFunc(localcache.GetNode, func(id string) (*node.Node, bool) {
+				return &node.Node{InsID: id, IP: "10.0.0.1", Healthy: true}, true
+			})
+			patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+			patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+				if tc.probeErr != nil {
+					return nil, tc.probeErr
+				}
+				if tc.item == nil {
+					return &cubebox.ListCubeSandboxResponse{}, nil
+				}
+				return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{tc.item}}, nil
+			})
+
+			rsp := resumeFromPauseSnapshot(t.Context(), &types.UpdateRequest{
+				RequestID: "req-c", SandboxID: "sb-c", Action: "resume", InstanceType: "cubebox",
+			}, "10.0.0.1")
+			require.Equal(t, tc.wantCode, rsp.Ret.RetCode)
+			require.Equal(t, tc.wantReason, rsp.Ret.RetReason)
+
+			rec, err := pausesnap.GetBySandbox(t.Context(), "sb-c")
+			if tc.wantFinalState == "" {
+				require.ErrorIs(t, err, pausesnap.ErrNotFound)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.wantFinalState, rec.Status)
+			}
+		})
+	}
 }
