@@ -48,6 +48,13 @@ _host_mount_master_enabled: dict[tuple[str, str, str], bool] = {}
 # stripped so it can be composed with child paths.
 ALLOWED_PREFIX = os.environ.get("SDK_E2E_HOST_MOUNT_PREFIX", "/data/shared").rstrip("/")
 
+# Optional second allowed prefix nested below ``ALLOWED_PREFIX``, for clusters
+# whose CubeMaster lists overlapping prefixes (e.g. ``/data/shared`` and
+# ``/data/shared/team``). Empty when unset; cases that need it skip.
+NESTED_ALLOWED_PREFIX = os.environ.get(
+    "SDK_E2E_HOST_MOUNT_NESTED_PREFIX", ""
+).rstrip("/")
+
 
 def backend_supports_host_mount(backend: str) -> bool:
     """Whether ``backend`` implements the host-mount extension.
@@ -192,14 +199,21 @@ def under_prefix(*parts: str) -> str:
 def is_missing_hostpath_source_error(exc: BaseException | str) -> bool:
     """Whether ``exc`` looks like Cubelet failing because hostPath is absent.
 
-    Cubelet wraps mount(8) failures as ``bind mount <src> -> <dst>: ...``
-    (see ``hostdir.go``). A missing source typically surfaces ``No such file
-    or directory`` / ``ENOENT`` in that chain. Used by cases that assume a
-    single-node host after ``provision_host_dirs``: on multi-node local-disk
-    clusters the create may land where the source was never prepared.
+    Newer Cubelet opens the source directory before mounting, so a missing
+    source surfaces as ``open hostPath <src>: no such file or directory`` (or
+    ``open allowed root`` when the prefix itself is absent). Older Cubelet
+    wraps mount(8) failures as ``bind mount <src> -> <dst>: ...``. A missing
+    source typically surfaces ``No such file or directory`` / ``ENOENT`` in
+    that chain. Used by cases that assume a single-node host after
+    ``provision_host_dirs``: on multi-node local-disk clusters the create may
+    land where the source was never prepared.
     """
     text = str(exc).lower()
-    if "bind mount" not in text:
+    if not (
+        "bind mount" in text
+        or "open hostpath" in text
+        or "open allowed root" in text
+    ):
         return False
     return (
         "no such file" in text
@@ -236,9 +250,9 @@ def provision_host_dirs(backend: str, config, subpaths: list[str]) -> None:
     """Create subdirectories under the allowed prefix on the Cubelet host node.
 
     A host-mount ``hostPath`` must already exist on the node: Cubelet's
-    ``prepareHostDirVolume`` bind-mounts it directly and does NOT create it, so
-    a missing source dir fails the create at bind-mount time. Only the
-    allowed-prefix root itself is guaranteed to exist.
+    ``prepareHostDirVolume`` opens and bind-mounts it directly and does NOT
+    create it, so a missing source dir fails the create before mounting. Only
+    the allowed-prefix root itself is guaranteed to exist.
 
     This helper mounts the prefix root read-write into a throwaway sandbox and
     runs ``mkdir -p`` for each subpath. The directories persist on the host

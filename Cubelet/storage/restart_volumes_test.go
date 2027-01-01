@@ -96,6 +96,7 @@ func setupRestartVolumeTestEnv(t *testing.T) (*local, *refcount.Store, string, *
 	origMountPV := mountPluginVolumeBind
 	origUnmountPV := unmountPluginVolumeBind
 	origRunHostDir := runHostDirCommand
+	origRunHostDirMountWithFD := runHostDirMountWithFD
 
 	hostDirBasePath = filepath.Join(root, "hostdir")
 	require.NoError(t, os.MkdirAll(hostDirBasePath, 0755))
@@ -134,6 +135,7 @@ func setupRestartVolumeTestEnv(t *testing.T) (*local, *refcount.Store, string, *
 		mountPluginVolumeBind = origMountPV
 		unmountPluginVolumeBind = origUnmountPV
 		runHostDirCommand = origRunHostDir
+		runHostDirMountWithFD = origRunHostDirMountWithFD
 	})
 
 	return l, store, root, &mountCalls, &unmountTargets
@@ -580,6 +582,10 @@ func TestCreateRestartRebindsHostDirVolumesAndCleansUpFailedRORemount(t *testing
 		cmds = append(cmds, append([]string{name}, args...))
 		return nil
 	}
+	runHostDirMountWithFD = func(_ context.Context, name string, srcFile *os.File, args ...string) error {
+		cmds = append(cmds, append([]string{name, "src=" + srcFile.Name()}, args...))
+		return nil
+	}
 
 	ctx := namespaces.WithNamespace(t.Context(), ns)
 	require.NoError(t, l.writeBackendFileInfo(ctx, sandboxID, &StorageInfo{
@@ -618,24 +624,72 @@ func TestCreateRestartRebindsHostDirVolumesAndCleansUpFailedRORemount(t *testing
 
 	require.NoError(t, l.Create(ctx, opts))
 	require.Equal(t, [][]string{
-		{hostDirMountBinary, "--rbind", hostRW, bindRW},
-		{hostDirMountBinary, "--rbind", hostRO, bindRO},
+		{hostDirMountBinary, "src=" + hostRW, "--no-canonicalize", "--rbind", hostDirMountFDSource, bindRW},
+		{hostDirMountBinary, "src=" + hostRO, "--no-canonicalize", "--rbind", hostDirMountFDSource, bindRO},
 		{hostDirMountBinary, "-o", "remount,bind,ro", bindRO},
 	}, cmds)
 
 	// Verify failed RO remount cleans up the half-built RW bind.
 	*unmountTargets = nil
-	call := 0
+	runHostDirMountWithFD = func(_ context.Context, _ string, _ *os.File, _ ...string) error {
+		return nil
+	}
 	runHostDirCommand = func(_ context.Context, _ string, _ ...string) error {
-		call++
-		if call == 1 {
-			return nil
-		}
 		return errors.New("ro remount failed")
 	}
-	err := bindHostDir(ctx, hostRO, bindRO, true)
+	srcRO, err := os.Open(hostRO)
+	require.NoError(t, err)
+	defer srcRO.Close()
+	err = bindHostDir(ctx, srcRO, bindRO, true)
 	require.Error(t, err)
 	require.Equal(t, []string{bindRO}, *unmountTargets)
+}
+
+func TestCreateRestartRejectsSymlinkedHostDirSource(t *testing.T) {
+	l, _, root, _, _ := setupRestartVolumeTestEnv(t)
+
+	const (
+		ns        = "ns-hostdir-link"
+		sandboxID = "sb-hd-link"
+	)
+	hostPath := filepath.Join(root, "src-link")
+	require.NoError(t, os.Symlink("/", hostPath))
+	bindDest := filepath.Join(hostDirBasePath, sandboxID, "rw", "data")
+
+	mounted := false
+	runHostDirMountWithFD = func(_ context.Context, _ string, _ *os.File, _ ...string) error {
+		mounted = true
+		return nil
+	}
+
+	ctx := namespaces.WithNamespace(t.Context(), ns)
+	require.NoError(t, l.writeBackendFileInfo(ctx, sandboxID, &StorageInfo{
+		SandboxID: sandboxID,
+		Namespace: ns,
+		HostDirBackendInfos: map[string]*HostDirBackendInfo{
+			"hd/data": {VolumeName: "hd", ShareDir: filepath.Dir(bindDest), BindPath: bindDest},
+		},
+	}))
+
+	opts := &workflow.CreateContext{
+		IsRestart:        true,
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: sandboxID},
+		ReqInfo: &cubebox.RunCubeSandboxRequest{
+			Volumes: []*cubebox.Volume{{
+				Name: "hd",
+				VolumeSource: &cubebox.VolumeSource{
+					HostDirVolumes: &cubebox.HostDirVolumeSources{
+						VolumeSources: []*cubebox.HostDirSource{{Name: "data", HostPath: hostPath}},
+					},
+				},
+			}},
+		},
+	}
+
+	err := l.Create(ctx, opts)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "without symlinks")
+	require.False(t, mounted)
 }
 
 func TestRestartPluginVolumeRORemountFailureCleansUpRWBind(t *testing.T) {

@@ -319,6 +319,17 @@ when off). They mount the configured allowed-prefix root read-write and a
 provisioned child read-only, then isolate payloads in UUID-named directories so
 parallel runs do not collide.
 
+`test_boundary.py` also covers symlink escapes. A symlink planted under the
+allowed prefix (or a nested prefix directory replaced by a symlink) must be
+rejected by Cubelet with a "without symlinks" error instead of exposing the
+link target. The overlapping-prefix cases require
+`SDK_E2E_HOST_MOUNT_NESTED_PREFIX` to name a prefix nested below
+`SDK_E2E_HOST_MOUNT_PREFIX`; they skip when it is unset. They also assert that
+Cubelet anchors the error at the broadest matching prefix. In
+`cases/lifecycle/test_cold_start_mounts.py`, `test_restart_rejects_symlinked_host_mount_source`
+replaces the host source with a symlink while the sandbox runs and asserts the
+cold restart fails instead of re-binding the link target.
+
 ## 3. Coverage Boundaries
 
 The current suite mainly validates synchronous Python SDK paths and the

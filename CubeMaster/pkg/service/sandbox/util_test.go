@@ -225,6 +225,9 @@ func Test_checkAndGetHostDirVolumeSource(t *testing.T) {
 			if !tt.wantErr && tt.args.src != nil {
 				assert.NotNil(t, tt.args.out.VolumeSource.HostDirVolumes)
 				assert.Equal(t, len(tt.args.src.VolumeSources), len(tt.args.out.VolumeSource.HostDirVolumes.VolumeSources))
+				if tt.name == "valid_single_source" {
+					assert.Equal(t, "/data/shared", tt.args.out.VolumeSource.HostDirVolumes.VolumeSources[0].AllowedRoot)
+				}
 			}
 		})
 	}

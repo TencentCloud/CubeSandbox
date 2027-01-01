@@ -574,7 +574,9 @@ tests/e2e/sdk_compat/
   更新（含存量连接重判，见 `test_policy_update.py`，仅 CubeSandbox）；
 - `cases/concurrency/`：同时运行多个 sandbox 时的数据隔离；
 - `cases/host-mount/`：宿主目录挂载扩展——happy path，以及创建时校验、
-  运行期 bind-mount 失败和跨 sandbox 共享等边界用例。要求被测集群开启
+  运行期 bind-mount 失败、符号链接逃逸拒绝和跨 sandbox 共享等边界用例。用
+  `SDK_E2E_HOST_MOUNT_PREFIX` 指定允许前缀；CubeMaster 配置了重叠前缀时，用
+  `SDK_E2E_HOST_MOUNT_NESTED_PREFIX` 指定嵌套前缀（未设置时重叠前缀用例跳过）。要求被测集群开启
   CubeMaster `extra_conf.enable_host_mount: true`（Helm：`hostMount.enabled=true`）；
   默认关闭时跳过真实挂载用例，仅运行空列表和开关关闭拒绝用例。
 - `cases/volume/`：Volume Plugin CRUD、sandbox `volumeMounts` 绑定/解绑、只读挂载，

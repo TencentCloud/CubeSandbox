@@ -623,8 +623,11 @@ Current capability domains:
   already-established connections (`test_policy_update.py`, CubeSandbox only).
 - `cases/concurrency/`: simultaneous multi-sandbox isolation.
 - `cases/host-mount/`: host-directory mount extension — happy path plus create-time
-  validation, runtime bind-mount failures, cross-sandbox sharing boundaries, and
-  multi-generation snapshot restore, rollback, and clone external-reference semantics.
+  validation, runtime bind-mount failures, symlink-escape rejection, cross-sandbox
+  sharing boundaries, and multi-generation snapshot restore, rollback, and clone
+  external-reference semantics. Set `SDK_E2E_HOST_MOUNT_PREFIX` to the allowed prefix
+  and, when CubeMaster lists overlapping prefixes, `SDK_E2E_HOST_MOUNT_NESTED_PREFIX`
+  to the nested one (overlapping-prefix cases skip when unset).
   Requires CubeMaster `extra_conf.enable_host_mount: true` (Helm: `hostMount.enabled=true`);
   when disabled (the default), mount cases skip while empty-list and disabled-rejection
   cases still run.

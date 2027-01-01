@@ -351,28 +351,65 @@ func TestPluginVolumeMountsEqual(t *testing.T) {
 
 func TestValidateHostPath(t *testing.T) {
 	tests := []struct {
-		name     string
-		path     string
-		wantErr  bool
-		wantPath string
+		name            string
+		path            string
+		wantErr         bool
+		wantPath        string
+		wantAllowedRoot string
 	}{
-		{"under allowed prefix", "/data/shared/foo", false, "/data/shared/foo"},
-		{"exact allowed dir", "/data/shared", false, "/data/shared"},
-		{"traversal escape", "/data/shared/../secret", true, ""},
-		{"unrelated path", "/tmp/data", true, ""},
-		{"prefix spoof", "/data/shared_hack/x", true, ""},
-		{"path with dots cleaned", "/data/shared/a/../b", false, "/data/shared/b"},
+		{"under allowed prefix", "/data/shared/foo", false, "/data/shared/foo", "/data/shared"},
+		{"exact allowed dir", "/data/shared", false, "/data/shared", "/data/shared"},
+		{"traversal escape", "/data/shared/../secret", true, "", ""},
+		{"unrelated path", "/tmp/data", true, "", ""},
+		{"prefix spoof", "/data/shared_hack/x", true, "", ""},
+		{"path with dots cleaned", "/data/shared/a/../b", false, "/data/shared/b", "/data/shared"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := validateHostPath(tt.path)
+			got, gotRoot, err := validateHostPath(tt.path)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("validateHostPath(%q) error = %v, wantErr %v", tt.path, err, tt.wantErr)
 			}
 			if !tt.wantErr && got != tt.wantPath {
 				t.Errorf("validateHostPath(%q) = %q, want %q", tt.path, got, tt.wantPath)
 			}
+			if !tt.wantErr && gotRoot != tt.wantAllowedRoot {
+				t.Errorf("validateHostPath(%q) allowedRoot = %q, want %q", tt.path, gotRoot, tt.wantAllowedRoot)
+			}
 		})
+	}
+}
+
+func TestValidateHostPathUsesBroadestMatchingPrefix(t *testing.T) {
+	cfg := ensureSandboxTestConfig(t)
+	if cfg.ExtraConf == nil {
+		cfg.ExtraConf = &config.ExtraConf{}
+	}
+	prev := cfg.ExtraConf.AllowedHostMountPrefixes
+	t.Cleanup(func() { cfg.ExtraConf.AllowedHostMountPrefixes = prev })
+
+	for _, prefixes := range [][]string{
+		{"/data/shared/a", "/data/shared/", "/data/shared/a/b/", "/mnt/nfs/"},
+		{"/data/shared/a/b/", "/mnt/nfs", "/data/shared/a/", "/data/shared"},
+	} {
+		cfg.ExtraConf.AllowedHostMountPrefixes = prefixes
+		tests := []struct {
+			path            string
+			wantAllowedRoot string
+		}{
+			{"/data/shared/a", "/data/shared"},
+			{"/data/shared/a/file", "/data/shared"},
+			{"/data/shared/a/b", "/data/shared"},
+			{"/data/shared/a/b/file", "/data/shared"},
+			{"/data/shared/other", "/data/shared"},
+			{"/mnt/nfs/x", "/mnt/nfs"},
+		}
+		for _, tt := range tests {
+			got, allowedRoot, err := validateHostPath(tt.path)
+			require.NoError(t, err, "prefixes=%v path=%s", prefixes, tt.path)
+			require.Equal(t, tt.path, got)
+			require.Equal(t, tt.wantAllowedRoot, allowedRoot, "prefixes=%v path=%s", prefixes, tt.path)
+		}
 	}
 }
 

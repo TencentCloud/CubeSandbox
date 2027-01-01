@@ -31,13 +31,25 @@ const hostDirMountTimeout = 3 * time.Second
 
 const hostDirMountBinary = "/usr/bin/mount"
 
+// hostDirMountFDSource is the fd the mount helper sees when it receives the
+// already-opened hostdir source through ExtraFiles.
+const hostDirMountFDSource = "/proc/self/fd/3"
+
 var runHostDirCommand = defaultRunHostDirCommand
+
+var runHostDirMountWithFD = defaultRunHostDirMountWithFD
 
 var (
 	listHostDirMounts = mountinfo.GetMounts
 	unmountHostDir    = unix.Unmount
 	lstatHostDir      = os.Lstat
+	openat2HostDir    = unix.Openat2
+	openHostDirFile   = openHostDirSource
 )
+
+// hostDirOpenTimeout bounds source path resolution, which runs in-process and
+// can block on an unhealthy FUSE or hard NFS mount just like the bind step.
+var hostDirOpenTimeout = hostDirMountTimeout
 
 // maxStackedHostDirMounts bounds the per-mountpoint unmount loop.
 const maxStackedHostDirMounts = 64
@@ -53,8 +65,21 @@ type HostDirBackendInfo struct {
 }
 
 func defaultRunHostDirCommand(ctx context.Context, name string, args ...string) error {
+	return runHostDirCommandWithExtraFile(ctx, nil, name, args...)
+}
+
+func defaultRunHostDirMountWithFD(ctx context.Context, name string, srcFile *os.File, args ...string) error {
+	return runHostDirCommandWithExtraFile(ctx, srcFile, name, args...)
+}
+
+func runHostDirCommandWithExtraFile(ctx context.Context, extra *os.File, name string, args ...string) error {
 	cmd := exec.Command(name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if extra != nil {
+		// ExtraFiles[0] becomes fd 3 in the child; the source path is then
+		// resolved through the open directory fd instead of a string path.
+		cmd.ExtraFiles = []*os.File{extra}
+	}
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -85,11 +110,198 @@ func defaultRunHostDirCommand(ctx context.Context, name string, args ...string) 
 	}
 }
 
-func bindHostDir(ctx context.Context, srcPath, bindDest string, readOnly bool) error {
+// openHostDirSource opens hostPath as a directory fd without following any
+// symbolic link below allowedRoot. allowedRoot is the operator-configured
+// host-mount prefix supplied by CubeMaster; opening the prefix itself may
+// follow operator-managed symlinks (for example /data -> /mnt/ssd/data), but
+// every path component under it is resolved without following symlinks. When
+// allowedRoot is empty (rolling upgrade from an older CubeMaster), validation
+// is anchored at "/" instead.
+//
+// Trust boundary: the allowed root path and its ancestors are trusted, operator
+// controlled locations. Sandboxes must not be able to rename or replace them;
+// CubeMaster anchors at the broadest matching prefix so a nested prefix that
+// another allowed prefix exposes is never used as the anchor.
+//
+// The returned fd is mounted through
+// /proc/self/fd/3 with --no-canonicalize, so replacing the path with a symlink
+// after this check can never change what gets bind mounted.
+func openHostDirSource(hostPath, allowedRoot string) (*os.File, error) {
+	if hostPath == "" || !filepath.IsAbs(hostPath) {
+		return nil, fmt.Errorf("hostPath %q must be an absolute path", hostPath)
+	}
+	for _, part := range strings.Split(hostPath, "/") {
+		if part == ".." {
+			return nil, fmt.Errorf("hostPath %q must not contain \"..\"", hostPath)
+		}
+	}
+	cleaned := filepath.Clean(hostPath)
+	if cleaned == "/" {
+		return nil, fmt.Errorf("hostPath must not be the filesystem root")
+	}
+
+	rootPath := "/"
+	rel := strings.TrimPrefix(cleaned, "/")
+	if allowedRoot != "" {
+		if !filepath.IsAbs(allowedRoot) {
+			return nil, fmt.Errorf("allowed root %q must be an absolute path", allowedRoot)
+		}
+		for _, part := range strings.Split(allowedRoot, "/") {
+			if part == ".." {
+				return nil, fmt.Errorf("allowed root %q must not contain \"..\"", allowedRoot)
+			}
+		}
+		cleanedRoot := filepath.Clean(allowedRoot)
+		if cleanedRoot == "/" {
+			return nil, fmt.Errorf("allowed root must not be the filesystem root")
+		}
+		var err error
+		rel, err = filepath.Rel(cleanedRoot, cleaned)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			return nil, fmt.Errorf("hostPath %q is not under allowed root %q", hostPath, cleanedRoot)
+		}
+		rootPath = cleanedRoot
+	}
+
+	rootFd, err := unix.Open(rootPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open allowed root %q: %w", rootPath, err)
+	}
+	defer unix.Close(rootFd)
+
+	fd, err := openHostDirBelow(rootFd, rel)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EXDEV) {
+			return nil, fmt.Errorf("hostPath %q must be reachable from allowed root %q without symlinks: %w", hostPath, rootPath, err)
+		}
+		if errors.Is(err, unix.ENOTDIR) {
+			return nil, fmt.Errorf("hostPath %q must be a directory: %w", hostPath, err)
+		}
+		return nil, fmt.Errorf("open hostPath %q: %w", hostPath, err)
+	}
+	return os.NewFile(uintptr(fd), cleaned), nil
+}
+
+const hostDirOpenFlags = unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC
+
+// openHostDirSourceBounded runs openHostDirSource under hostDirOpenTimeout and
+// ctx so an unhealthy mount under the allowed prefix cannot block sandbox
+// creation. On timeout or cancellation the lookup keeps running in the
+// background until the filesystem answers; a late successful fd is closed.
+func openHostDirSourceBounded(ctx context.Context, hostPath, allowedRoot string) (*os.File, error) {
+	type openResult struct {
+		file *os.File
+		err  error
+	}
+	open := openHostDirFile
+	done := make(chan openResult, 1)
+	go func() {
+		f, err := open(hostPath, allowedRoot)
+		done <- openResult{file: f, err: err}
+	}()
+
+	openCtx, cancel := context.WithTimeout(ctx, hostDirOpenTimeout)
+	defer cancel()
+
+	select {
+	case r := <-done:
+		return r.file, r.err
+	case <-openCtx.Done():
+		go func() {
+			if r := <-done; r.file != nil {
+				_ = r.file.Close()
+			}
+		}()
+		err := openCtx.Err()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("open hostPath %q timed out after %s: %w", hostPath, hostDirOpenTimeout, err)
+		}
+		return nil, fmt.Errorf("open hostPath %q canceled: %w", hostPath, err)
+	}
+}
+
+// openHostDirBelow opens rel below the pinned rootFd without following any
+// symbolic link. It uses openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) when
+// available, and falls back to walking each path component with
+// openat(O_NOFOLLOW) on kernels older than 5.6 (or where openat2 is blocked),
+// which provides the same guarantee with pre-5.6 primitives.
+func openHostDirBelow(rootFd int, rel string) (int, error) {
+	fd, err := openat2HostDir(rootFd, rel, &unix.OpenHow{
+		Flags:   hostDirOpenFlags,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err == nil {
+		return fd, nil
+	}
+	if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EPERM) {
+		return -1, err
+	}
+	return openHostDirBelowByComponent(rootFd, rel)
+}
+
+func openHostDirBelowByComponent(rootFd int, rel string) (int, error) {
+	if rel == "." {
+		return openHostDirComponent(rootFd, ".")
+	}
+	curFd := rootFd
+	owned := false
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			if owned {
+				unix.Close(curFd)
+			}
+			return -1, unix.EINVAL
+		}
+		nextFd, err := openHostDirComponent(curFd, part)
+		if owned {
+			unix.Close(curFd)
+		}
+		if err != nil {
+			return -1, err
+		}
+		curFd = nextFd
+		owned = true
+	}
+	if !owned {
+		return openHostDirComponent(rootFd, ".")
+	}
+	return curFd, nil
+}
+
+// openHostDirComponent opens one path component without O_DIRECTORY, so with
+// O_PATH|O_NOFOLLOW a symlink is opened as itself and fstat can report it as
+// ELOOP instead of the kernel's ambiguous ENOTDIR.
+func openHostDirComponent(dirFd int, name string) (int, error) {
+	fd, err := unix.Openat(dirFd, name, unix.O_PATH|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return -1, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return -1, err
+	}
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		return fd, nil
+	case unix.S_IFLNK:
+		unix.Close(fd)
+		return -1, unix.ELOOP
+	default:
+		unix.Close(fd)
+		return -1, unix.ENOTDIR
+	}
+}
+
+func bindHostDir(ctx context.Context, srcFile *os.File, bindDest string, readOnly bool) error {
+	srcPath := srcFile.Name()
 	mountCtx, cancel := context.WithTimeout(ctx, hostDirMountTimeout)
 	defer cancel()
 
-	if err := runHostDirCommand(mountCtx, hostDirMountBinary, "--rbind", srcPath, bindDest); err != nil {
+	if err := runHostDirMountWithFD(mountCtx, hostDirMountBinary, srcFile, "--no-canonicalize", "--rbind", hostDirMountFDSource, bindDest); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("bind mount %s -> %s timed out after %s: %w", srcPath, bindDest, hostDirMountTimeout, err)
 		}
@@ -252,7 +464,13 @@ func (l *local) ensureRetainedHostDirVolumes(ctx context.Context, opts *workflow
 				return dirty, fmt.Errorf("ensureRetainedHostDirVolumes: mkdir %s: %w", bindDest, err)
 			}
 			log.G(ctx).Infof("[hostdir] restart binding %s -> %s (ro=%v)", src.GetHostPath(), bindDest, readOnly)
-			if err := bindHostDir(ctx, src.GetHostPath(), bindDest, readOnly); err != nil {
+			srcFile, err := openHostDirSourceBounded(ctx, src.GetHostPath(), src.GetAllowedRoot())
+			if err != nil {
+				return dirty, fmt.Errorf("ensureRetainedHostDirVolumes: volume %q: %w", src.GetName(), err)
+			}
+			err = bindHostDir(ctx, srcFile, bindDest, readOnly)
+			srcFile.Close()
+			if err != nil {
 				return dirty, fmt.Errorf("ensureRetainedHostDirVolumes: %w", err)
 			}
 		}
@@ -285,40 +503,53 @@ func (l *local) prepareHostDirVolume(ctx context.Context, opts *workflow.CreateC
 			return fmt.Errorf("prepareHostDirVolume: volume %q has empty host_path", src.GetName())
 		}
 
-		roStr := "rw"
-		readOnly := false
-		for _, c := range opts.ReqInfo.GetContainers() {
-			for _, vm := range c.GetVolumeMounts() {
-				if vm.GetName() == v.GetName() && vm.GetReadonly() {
-					roStr = "ro"
-					readOnly = true
+		srcFile, err := openHostDirSourceBounded(ctx, src.GetHostPath(), src.GetAllowedRoot())
+		if err != nil {
+			return fmt.Errorf("prepareHostDirVolume: volume %q: %w", src.GetName(), err)
+		}
+
+		err = func() error {
+			defer srcFile.Close()
+
+			roStr := "rw"
+			readOnly := false
+			for _, c := range opts.ReqInfo.GetContainers() {
+				for _, vm := range c.GetVolumeMounts() {
+					if vm.GetName() == v.GetName() && vm.GetReadonly() {
+						roStr = "ro"
+						readOnly = true
+					}
 				}
 			}
+
+			shareDir := filepath.Join(hostDirBasePath, sandboxID, roStr)
+
+			bindDest := filepath.Join(shareDir, src.GetName())
+
+			if err := os.MkdirAll(bindDest, 0755); err != nil {
+				return fmt.Errorf("prepareHostDirVolume: mkdir %s: %w", bindDest, err)
+			}
+
+			key := v.GetName() + "/" + src.GetName()
+			result.HostDirBackendInfos[key] = &HostDirBackendInfo{
+				VolumeName: v.GetName(),
+				ShareDir:   shareDir,
+				BindPath:   bindDest,
+				ReadOnly:   readOnly,
+			}
+
+			log.G(ctx).Infof("[hostdir] binding %s -> %s (ro=%v)", src.GetHostPath(), bindDest, readOnly)
+			if err := bindHostDir(ctx, srcFile, bindDest, readOnly); err != nil {
+				return fmt.Errorf("prepareHostDirVolume: %w", err)
+			}
+
+			log.G(ctx).Infof("[hostdir] bound %s -> %s (ro=%v, shareDir=%s)",
+				src.GetHostPath(), bindDest, readOnly, shareDir)
+			return nil
+		}()
+		if err != nil {
+			return err
 		}
-
-		shareDir := filepath.Join(hostDirBasePath, sandboxID, roStr)
-
-		bindDest := filepath.Join(shareDir, src.GetName())
-
-		if err := os.MkdirAll(bindDest, 0755); err != nil {
-			return fmt.Errorf("prepareHostDirVolume: mkdir %s: %w", bindDest, err)
-		}
-
-		key := v.GetName() + "/" + src.GetName()
-		result.HostDirBackendInfos[key] = &HostDirBackendInfo{
-			VolumeName: v.GetName(),
-			ShareDir:   shareDir,
-			BindPath:   bindDest,
-			ReadOnly:   readOnly,
-		}
-
-		log.G(ctx).Infof("[hostdir] binding %s -> %s (ro=%v)", src.GetHostPath(), bindDest, readOnly)
-		if err := bindHostDir(ctx, src.GetHostPath(), bindDest, readOnly); err != nil {
-			return fmt.Errorf("prepareHostDirVolume: %w", err)
-		}
-
-		log.G(ctx).Infof("[hostdir] bound %s -> %s (ro=%v, shareDir=%s)",
-			src.GetHostPath(), bindDest, readOnly, shareDir)
 	}
 	return nil
 }
