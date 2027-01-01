@@ -109,17 +109,26 @@ func (s icmpConntrackState) String() string {
 }
 
 var (
-	once     sync.Once
+	once     = new(sync.Once)
 	vsEvents = make(chan Event, 1024)
 
 	cachedSessionUsage atomic.Pointer[sessionUsageSnapshot]
+
+	sessionReaperPrime = reapSessions
+	sessionReaperLoop  = doReap
 )
 
 type sessionUsageSnapshot struct {
 	snatPortUsageByNodeIP             map[uint32]snatPortUsage
 	sessionsBySandboxIPAndPacketClass map[sessionUsageKey]uint64
 	collectedAt                       time.Time
+	initializing                      bool
 }
+
+var (
+	errSessionUsageInitializing   = errors.New("session usage cache is initializing")
+	errSessionUsageNotInitialized = errors.New("session usage cache is not initialized")
+)
 
 type snatPortUsage struct {
 	portsInUse uint64
@@ -256,12 +265,33 @@ type ingressSessionValue struct {
 	Reserved   [5]uint8
 }
 
-// StartSessionReaper starts a goroutine that will periodically
-// check for sessions and DNS-learned policies that have expired and remove them.
+// markSessionUsageInitializing puts the cache into an explicit initializing
+// state. Metrics readers treat this state as unavailable without logging a
+// startup cache error or exporting synthetic session/SNAT values.
+func markSessionUsageInitializing() {
+	cachedSessionUsage.Store(&sessionUsageSnapshot{initializing: true})
+}
+
+// StartSessionReaper starts the session reaper loop. It marks the usage cache
+// as initializing before returning; the first full scan and the periodic loop
+// run in the background, avoiding a full map scan in Cubelet's startup path.
 func StartSessionReaper() <-chan Event {
 	once.Do(func() {
-		go doReap()
+		markSessionUsageInitializing()
+		prime := sessionReaperPrime
+		loop := sessionReaperLoop
+		go func() {
+			prime()
+			loop()
+		}()
 	})
+	return vsEvents
+}
+
+// SessionEvents returns the event channel without starting the reaper. Callers
+// that need to observe events emitted by the initial scan must start draining
+// before calling StartSessionReaper.
+func SessionEvents() <-chan Event {
 	return vsEvents
 }
 
@@ -324,7 +354,10 @@ func invalidateSessionUsage() {
 func loadCachedSessionUsage(now time.Time) (*sessionUsageSnapshot, error) {
 	snapshot := cachedSessionUsage.Load()
 	if snapshot == nil {
-		return nil, errors.New("session usage cache is not initialized")
+		return nil, errSessionUsageNotInitialized
+	}
+	if snapshot.initializing {
+		return nil, errSessionUsageInitializing
 	}
 	if age := now.Sub(snapshot.collectedAt); age > sessionUsageMaxAge {
 		return nil, fmt.Errorf("session usage cache is stale: age=%s max_age=%s", age, sessionUsageMaxAge)

@@ -2,6 +2,8 @@ package cubevs
 
 import (
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -222,4 +224,154 @@ func hashMapOrder[K comparable, V any](t *testing.T, m *ebpf.Map) []K {
 		t.Fatalf("iterate: %v", err)
 	}
 	return order
+}
+
+func withTestSessionReaper(t *testing.T, prime, loop func()) {
+	t.Helper()
+	origOnce := once
+	origPrime := sessionReaperPrime
+	origLoop := sessionReaperLoop
+	origCache := cachedSessionUsage.Load()
+	t.Cleanup(func() {
+		once = origOnce
+		sessionReaperPrime = origPrime
+		sessionReaperLoop = origLoop
+		cachedSessionUsage.Store(origCache)
+	})
+	once = new(sync.Once)
+	if prime != nil {
+		sessionReaperPrime = prime
+	}
+	if loop != nil {
+		sessionReaperLoop = loop
+	}
+	cachedSessionUsage.Store(nil)
+}
+
+func TestStartSessionReaperMarksInitializingAndScansAsync(t *testing.T) {
+	primeStarted := make(chan struct{})
+	releasePrime := make(chan struct{})
+	loopStarted := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releasePrime) }) }
+
+	var primeCalls, loopCalls atomic.Int32
+	var primeClose, loopClose sync.Once
+	withTestSessionReaper(t, func() {
+		primeCalls.Add(1)
+		primeClose.Do(func() { close(primeStarted) })
+		<-releasePrime
+		publishSessionUsage(map[uint32]snatPortUsage{
+			1: {portsInUse: 2},
+		}, map[sessionUsageKey]uint64{
+			{sandboxIP: 2, packetClass: packetClassSNAT}: 3,
+		}, time.Now())
+	}, func() {
+		loopCalls.Add(1)
+		loopClose.Do(func() { close(loopStarted) })
+	})
+	t.Cleanup(release)
+
+	returned := make(chan struct{})
+	go func() {
+		StartSessionReaper()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("StartSessionReaper blocked on initial scan")
+	}
+
+	if _, err := readCachedSessionUsage(time.Now()); !errors.Is(err, errSessionUsageInitializing) {
+		t.Fatalf("readCachedSessionUsage while initializing: %v", err)
+	}
+	if _, err := readCachedSNATPortUsage(time.Now()); !errors.Is(err, errSessionUsageInitializing) {
+		t.Fatalf("readCachedSNATPortUsage while initializing: %v", err)
+	}
+
+	select {
+	case <-primeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("session reaper prime did not start")
+	}
+	select {
+	case <-loopStarted:
+		t.Fatal("session reaper loop started before prime completed")
+	default:
+	}
+
+	release()
+	select {
+	case <-loopStarted:
+	case <-time.After(time.Second):
+		t.Fatal("session reaper loop did not start after prime")
+	}
+
+	sessions, err := readCachedSessionUsage(time.Now())
+	if err != nil {
+		t.Fatalf("readCachedSessionUsage after prime: %v", err)
+	}
+	sessionKey := sessionUsageKey{sandboxIP: 2, packetClass: packetClassSNAT}
+	if sessions[sessionKey] != 3 {
+		t.Fatalf("cached sessions=%v, want snat=3", sessions)
+	}
+	usage, err := readCachedSNATPortUsage(time.Now())
+	if err != nil {
+		t.Fatalf("readCachedSNATPortUsage after prime: %v", err)
+	}
+	if usage[1] != (snatPortUsage{portsInUse: 2}) {
+		t.Fatalf("cached SNAT usage=%+v, want ports=2", usage[1])
+	}
+
+	_ = StartSessionReaper()
+	time.Sleep(20 * time.Millisecond)
+	if got := primeCalls.Load(); got != 1 {
+		t.Fatalf("prime ran %d times, want 1", got)
+	}
+	if got := loopCalls.Load(); got != 1 {
+		t.Fatalf("loop ran %d times, want 1", got)
+	}
+}
+
+func TestStartSessionReaperInvalidatesInitializingCacheOnPrimeFailure(t *testing.T) {
+	origBPF := bpfFSPath
+	bpfFSPath = t.TempDir()
+	t.Cleanup(func() { bpfFSPath = origBPF })
+
+drain:
+	for {
+		select {
+		case <-vsEvents:
+		default:
+			break drain
+		}
+	}
+
+	loopStarted := make(chan struct{})
+	withTestSessionReaper(t, nil, func() {
+		close(loopStarted)
+	})
+
+	StartSessionReaper()
+	select {
+	case <-loopStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session reaper loop did not start after failed prime")
+	}
+
+	if _, err := readCachedSessionUsage(time.Now()); err == nil {
+		t.Fatal("expected cache to be unavailable after failed prime")
+	} else if errors.Is(err, errSessionUsageInitializing) {
+		t.Fatalf("cache remained initializing after failed prime: %v", err)
+	}
+
+	select {
+	case ev := <-vsEvents:
+		if ev.Error == nil {
+			t.Fatalf("expected error event after failed prime, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected failure event on session event channel")
+	}
 }

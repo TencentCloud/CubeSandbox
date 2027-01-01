@@ -258,6 +258,13 @@ policy change.
 The session and SNAT gauges reuse the existing session-reaper scan instead of
 traversing the session map during every Prometheus scrape:
 
+At startup, the reaper marks the cache as initializing. Until the background
+initial `egress_sessions` scan publishes its first real snapshot, scrapes
+report `exporter_up{source="session"} == 0` and
+`exporter_up{source="snat"} == 0` without exporting session/SNAT gauges and
+without logging a startup cache error. The initial scan and the 5-second loop
+run in the background.
+
 1. The reaper scans `egress_sessions` every 5 seconds.
 2. Expired sessions are removed using the existing safe delayed-delete
    iteration.
@@ -267,7 +274,7 @@ traversing the session map during every Prometheus scrape:
 5. Distinct source ports are deduplicated by `(snat_ip, source_port)`.
 6. A complete immutable snapshot is atomically published for scrapes.
 
-If any 5-second scan fails, the previous snapshot is invalidated immediately.
+If the initial scan or any 5-second scan fails, the cache is invalidated immediately.
 The next scrape omits session and SNAT gauges and reports both
 `exporter_up{source="session"} == 0` and `exporter_up{source="snat"} == 0`
 instead of presenting old occupancy as current. A snapshot older than 10
@@ -309,7 +316,7 @@ entries; session-map scanning remains in the background reaper.
 | Sandbox rollback with the same network assignment | Counters continue; they are not snapshot-aware | Stale sessions are removed and the next snapshot converges |
 | Sandbox deletion | Series is removed after TAP cleanup | Sessions disappear after removal/reaping |
 | Sandbox IP reuse | Ensure overwrites the entry with zero before registration; failure may carry residual counters into the new lifecycle | Sessions follow their own lifecycle |
-| CubeVS/Cubelet network initialization | The pinned map and its counters survive `Init`. Recovery ensure resets each recovered sandbox to zero on success, and leaves the previous counters on failure | The in-memory cache starts empty and is published by the reaper |
+| CubeVS/Cubelet network initialization | The pinned map and its counters survive `Init`. Recovery ensure resets each recovered sandbox to zero on success, and leaves the previous counters on failure | The cache starts in an initializing state; the background reaper publishes the first real snapshot after the startup scan |
 
 These counters are scoped to the pinned `sandbox_metrics` map and the current
 sandbox IP assignment. A CubeVS process restart does not by itself reset them.
