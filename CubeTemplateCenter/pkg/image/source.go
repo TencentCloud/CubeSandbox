@@ -17,7 +17,24 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 )
+
+// normalizeDockerSourceSpec strips any transport prefix from spec.ImageRef
+// once at the Docker boundary (see normalizeDockerImageRef), so the engine
+// inspect/pull, the CLI inspect/pull/login fallback, PreparedSource.LocalRef
+// and the Cleanup image rm all use the same bare reference. An explicit
+// http:// prefix cannot be honoured per request on this path, so warn
+// instead of silently dropping the plaintext intent.
+func normalizeDockerSourceSpec(ctx context.Context, spec SourceSpec) SourceSpec {
+	normalized, plainHTTP := normalizeDockerImageRef(spec.ImageRef)
+	if plainHTTP {
+		log.G(ctx).Warnf("image ref %q requests plain HTTP, but the Docker path cannot force plaintext per request; the Docker daemon must list %q in insecure-registries, otherwise the pull will use HTTPS",
+			spec.ImageRef, registryHostFromImageRef(normalized))
+	}
+	spec.ImageRef = normalized
+	return spec
+}
 
 func PrepareLocalSource(ctx context.Context, spec SourceSpec) (*PreparedSource, error) {
 	// Validate the reference up front so both the docker and dockerless branches
@@ -35,6 +52,9 @@ func PrepareLocalSource(ctx context.Context, spec SourceSpec) (*PreparedSource, 
 	if hasDockerlessRootfsExportTools() {
 		return prepareDockerlessSource(ctx, spec)
 	}
+	// Docker branch only: the native/dockerless paths above honour the
+	// transport prefix (plainHTTP included), so normalize after them.
+	spec = normalizeDockerSourceSpec(ctx, spec)
 	inspectOutput, err := dockerOutput(ctx, "", "image", "inspect", "--", spec.ImageRef)
 	if err != nil {
 		return nil, fmt.Errorf("redo requires source image %s to still exist locally: %w", spec.ImageRef, err)
@@ -215,6 +235,7 @@ func prepareDockerSource(ctx context.Context, spec SourceSpec) (*PreparedSource,
 	if err := ValidateImageRef(spec.ImageRef); err != nil {
 		return nil, err
 	}
+	spec = normalizeDockerSourceSpec(ctx, spec)
 	if source, err := prepareDockerSourceWithEngine(ctx, spec); err == nil {
 		return source, nil
 	}
