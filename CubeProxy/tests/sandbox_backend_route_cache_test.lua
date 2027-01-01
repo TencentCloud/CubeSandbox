@@ -298,4 +298,80 @@ resumed = nil
 host, port, status = resolve(sid)
 assert(status == 403 and wakes == 6, "Master denial on a missing route must propagate")
 
+-- 9. HTTP/2 requests (e.g. :9090 gRPC ingress) must wake via cosocket instead
+-- of ngx.location.capture (which raises "http2 requests not supported yet").
+local orig_getenv = os.getenv
+os.getenv = function(k)
+    if k == "CUBE_IDLE_MASTER_ADDR" then
+        return "127.0.0.1:8089"
+    end
+    return orig_getenv(k)
+end
+ngx.req = { http_version = function() return 2.0 end }
+ngx.location = { capture = function() error("http2 requests not supported yet") end }
+local cosocket_calls = 0
+local cosocket_reply = "HTTP/1.1 502 Bad Gateway"
+local cosocket_connect_ok = true
+local last_cosocket_req
+local cosocket_resumed
+ngx.socket = {
+    tcp = function()
+        return {
+            settimeouts = function() end,
+            connect = function(_, h, p)
+                assert(h == "127.0.0.1" and p == 8089)
+                if not cosocket_connect_ok then
+                    return nil, "connection refused"
+                end
+                return 1
+            end,
+            send = function(_, data)
+                cosocket_calls = cosocket_calls + 1
+                last_cosocket_req = data
+                if cosocket_resumed then routes[sid] = cosocket_resumed end
+                return #data
+            end,
+            receive = function(_, mode)
+                assert(mode == "*l")
+                return cosocket_reply
+            end,
+            close = function() end,
+        }
+    end,
+}
+
+-- Missing sandbox on HTTP/2: Master answers 502 -> E2B 502 not-found, no Lua crash.
+backend_cache.invalidate_sandbox(sid)
+routes[sid] = nil
+ngx.var.http_e2b_traffic_access_token = "h2-tok"
+ngx.ctx.cube_trace = { trace_id = string.rep("d", 32), span_id = string.rep("e", 16) }
+expect_sandbox_gone(sid, "8080")
+assert(cosocket_calls == 1, "HTTP/2 cold route must call cosocket wake")
+assert(last_cosocket_req:find("POST /internal/v1/idle/wake HTTP/1.1\r\n", 1, true))
+assert(last_cosocket_req:find("E2b-Traffic-Access-Token: h2-tok\r\n", 1, true))
+assert(last_cosocket_req:find("traceparent: 00-" .. string.rep("d", 32) .. "-" .. string.rep("e", 16) .. "-01\r\n", 1, true))
+
+-- Paused sandbox on HTTP/2: Master answers 200 -> resolves new route cleanly.
+cosocket_reply = "HTTP/1.1 200 OK"
+cosocket_resumed = { "HostID", "node-remote", "HostIP", "10.0.0.9", "SandboxIP", "192.168.0.12",
+    "AllowPublicTraffic", "false", "TrafficAccessToken", "h2-tok", "8080", "31001" }
+host, port, status = resolve(sid)
+assert(host == "10.0.0.9" and port == "31001" and cosocket_calls == 2,
+    "HTTP/2 wake 200 must resolve resumed backend")
+
+-- Forbidden wake on HTTP/2 -> 403.
+backend_cache.invalidate_sandbox(sid)
+routes[sid] = nil
+cosocket_resumed = nil
+cosocket_reply = "HTTP/1.1 403 Forbidden"
+host, port, status = resolve(sid)
+assert(status == 403 and cosocket_calls == 3, "HTTP/2 wake 403 must propagate")
+
+-- Connect failure on HTTP/2 -> 503 with Retry-After.
+cosocket_connect_ok = false
+ngx.header["Retry-After"] = nil
+host, port, status = resolve(sid)
+assert(status == 503 and ngx.header["Retry-After"] == "2", "HTTP/2 wake error must return 503")
+
+os.getenv = orig_getenv
 print("sandbox_backend route cache tests passed")

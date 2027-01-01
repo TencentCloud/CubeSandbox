@@ -8,7 +8,13 @@ import time
 import pytest
 
 from framework.assertions import assert_code_ok, assert_command_ok
-from framework.capabilities import LIFECYCLE, PAUSE_RESUME, PLATFORM_LIFECYCLE, RUN_CODE
+from framework.capabilities import (
+    LIFECYCLE,
+    PAUSE_RESUME,
+    PLATFORM_LIFECYCLE,
+    RESTART_POLICY,
+    RUN_CODE,
+)
 from framework.lifecycle import (
     assert_connect_fails,
     fetch_state,
@@ -50,6 +56,13 @@ print(f"hash_val={hash_val}")
 print(f"pi_approx={pi_approx:.10f}")
 """
 _CHECKPOINT = "/tmp/sdk-compat-auto-lifecycle.txt"
+_IDLE_LIVENESS_PROBE = {
+    "httpGet": {"path": "/health", "port": 49983},
+    "initialDelaySecond": 1,
+    "periodSecond": 3,
+    "failureThreshold": 3,
+    "probeTimeoutSecond": 2,
+}
 
 
 def _assert_manual_pause_survives_lifecycle_timeout(
@@ -119,6 +132,30 @@ def test_inbound_commands_prevent_pause_until_idle(sdk_sandbox, sdk_e2e_config):
         time.sleep(min(idle / 3, remaining))
 
     assert fetch_state(sdk_sandbox) == "running"
+    wait_for_platform_pause(sdk_sandbox, sdk_e2e_config)
+
+
+@pytest.mark.requires_capability(PLATFORM_LIFECYCLE)
+@pytest.mark.requires_capability(RESTART_POLICY)
+@pytest.mark.sandbox_create_options(
+    lifecycle={"on_timeout": "pause", "auto_resume": False},
+    restartPolicy="OnFailure",
+    livenessProbe=_IDLE_LIVENESS_PROBE,
+)
+def test_internal_liveness_probe_does_not_prevent_auto_pause(
+    sdk_sandbox, sdk_e2e_config
+):
+    """Cubelet's internal liveness probe carries SO_MARK and must not delay auto-pause (#2918)."""
+    result = sdk_sandbox.run_command(
+        "printf probe-active",
+        timeout=sdk_e2e_config.command_timeout,
+    )
+    assert_command_ok(result)
+    assert result.stdout == "probe-active"
+    assert fetch_state(sdk_sandbox) == "running"
+
+    # Stop sending user traffic; periodic internal Cubelet liveness probes
+    # keep hitting /health:49983, yet the sandbox must still auto-pause.
     wait_for_platform_pause(sdk_sandbox, sdk_e2e_config)
 
 
