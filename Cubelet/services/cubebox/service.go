@@ -234,6 +234,7 @@ func init() {
 			// pick it up without taking a hard dependency on this package.
 			resourcesource.Set(cb)
 			restarts.bind(s)
+			s.settleInterruptedPauses(ic.Context)
 			restarts.Recover()
 			go s.rollbacks.Run()
 			restarts.startStatusReporter()
@@ -455,6 +456,11 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		}
 		defer unlock()
 		if s.rejectIfResumeRollbackPending(rsp.Ret, resumeID) {
+			return rsp, nil
+		}
+		if sb, getErr := s.cubeboxMgr.cubeboxManger.Get(ctx, resumeID); getErr == nil && sb != nil && !s.settlePauseAttempt(ctx, sb) {
+			rsp.Ret.RetMsg = "an interrupted pause of this sandbox is being settled; retry Resume after 2 seconds"
+			rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
 			return rsp, nil
 		}
 	}
@@ -1077,7 +1083,9 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 	pauseSnapToGC := ""
 	abortedPauseSnapToGC := ""
 	restoreBaseToDetach := ""
+	var openPause *cubeboxstore.PauseAttempt
 	if getErr == nil {
+		openPause = sb.PauseAttemptCopy()
 		pauseSnapToGC = pauseSnapIDToGCOnDestroy(req, sb)
 		if sb != nil && !isPauseKeepTombstone(req) && !isPauseDeleteTombstone(req) {
 			abortedPauseSnapToGC = abortedPauseSnapshotID(sb)
@@ -1130,6 +1138,10 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 	rsp.Ret.RetCode = err.Code()
 	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && s.idle != nil && sb != nil {
 		s.idle.Disarm(sb)
+	}
+	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && openPause != nil && !openPause.Committed {
+		// An interrupted pause that was never settled: its work dir has no other owner.
+		discardPauseWorkDir(openPause.Backend, openPause.SnapshotID)
 	}
 	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && isPauseKeepTombstone(req) {
 		// Storage CDP required UserMarkDeletedTime during Destroy; clear it now so
@@ -1521,7 +1533,7 @@ func (s *service) destroyDeadContainers() {
 	ctx = log.WithLogger(ctx, log.NewWrapperLogEntry(log.AuditLogger.WithContext(ctx)))
 	for range s.cleaner.heartbeat.C() {
 		dc := slices.DeleteFunc(s.cubeboxMgr.cubeboxManger.List(), func(sb *cubeboxstore.CubeBox) bool {
-			return s.resumeRollbackPending(sb.ID)
+			return s.resumeRollbackPending(sb.ID) || s.settleInterruptedPause(ctx, sb)
 		})
 		if len(dc) == 0 {
 			continue
