@@ -248,7 +248,12 @@ controlPlane:
   enabled: true
   namespaceScoped: true
   # Emit control-plane business logs to stdout/stderr for `kubectl logs` and
-  # CRI log collection; set to false to restore local file logging.
+  # `/var/log/pods` CRI collection (recommended for both bundled and external
+  # collectors; compute-node components log to hostPaths.dataLog files plus
+  # their container logs in /var/log/pods, e.g. cubestord stderr).
+  # Setting enabled=false disables stdout output and writes container-local
+  # rolling files (emptyDir for Master/TemplateCenter, container filesystem for
+  # API/Ops — NOT host /data/log; only CubeProxy retains legacy cubeProxy.logs.hostPath).
   logs:
     console:
       enabled: true
@@ -1184,6 +1189,10 @@ cubeProxy:
       initialDelaySeconds: 30
       periodSeconds: 20
       failureThreshold: 6
+  # Retained for backward compatibility with pre-console external log shippers
+  # when controlPlane.logs.console.enabled=false (other control-plane components
+  # write container-local files in that mode). With replicas > 1 on the same
+  # node, Pods share this directory; keep console.enabled=true instead.
   logs:
     hostPath: /data/log/cube-proxy
   resources: {}
