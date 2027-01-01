@@ -20,9 +20,11 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
@@ -43,6 +45,8 @@ var (
 	getStorageMetricsFn              = cubelet.GetStorageMetrics
 	releaseSnapshotRuntimeRefsFn     = templatecenter.ReleaseSnapshotRuntimeRefsByNode
 	cleanupDeletedNodeFn             = templatecenter.CleanupDeletedNode
+	getAuthoritativeNodeFn           = nodemeta.GetAuthoritativeNode
+	evacuateNodeFn                   = sandbox.EvacuateNode
 )
 
 // RegisterInternalOwnershipRoutes mounts the internal ownership, evacuation
@@ -195,12 +199,18 @@ func handleNodeDestroySandboxes(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "node_id is required"})
 		return
 	}
-	node, ok := localcache.GetNode(nodeID)
-	if !ok || node == nil {
+	ctx := c.Request.Context()
+	n, ok, err := getAuthoritativeNodeFn(ctx, nodeID)
+	if err != nil {
+		log.G(ctx).Warnf("destroy-sandboxes: authoritative node lookup failed: node=%s: %v", nodeID, err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": fmt.Sprintf("failed to verify node disposition: %v", err)})
+		return
+	}
+	if !ok || n == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "node is not registered"})
 		return
 	}
-	if !node.IsMarkedDown() {
+	if !n.IsMarkedDown() {
 		c.JSON(http.StatusConflict, gin.H{"error": "node is not marked down/lost"})
 		return
 	}
@@ -211,8 +221,7 @@ func handleNodeDestroySandboxes(c *gin.Context) {
 			return
 		}
 	}
-	ctx := c.Request.Context()
-	results, err := destroyNodeSandboxesForNode(ctx, nodeID, node.HostIP(), body)
+	results, err := destroyNodeSandboxesForNode(ctx, nodeID, n.HostIP(), body)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -527,12 +536,16 @@ func handleNodeEvacuate(c *gin.Context) {
 			return
 		}
 	}
-	// A long evacuation must not be cancelled by a client/gateway disconnect;
-	// it is idempotent and the result is logged by the caller's audit trail.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 30*time.Minute)
-	defer cancel()
-	src, ok := localcache.GetNode(nodeID)
+	var src *node.Node
 	if !body.DryRun {
+		var ok bool
+		var err error
+		src, ok, err = getAuthoritativeNodeFn(c.Request.Context(), nodeID)
+		if err != nil {
+			log.G(c.Request.Context()).Warnf("evacuate: authoritative node lookup failed: node=%s: %v", nodeID, err)
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": fmt.Sprintf("failed to verify source node disposition: %v", err)})
+			return
+		}
 		if !ok || src == nil || !src.IsMarkedDown() {
 			// Refusing an evacuation whose source is not known-lost prevents two
 			// writers on one disk when the control plane's view is stale.
@@ -542,8 +555,13 @@ func handleNodeEvacuate(c *gin.Context) {
 			return
 		}
 	}
-	result, err := sandbox.EvacuateNode(ctx, sandbox.EvacuateOptions{
+	// A long evacuation must not be cancelled by a client/gateway disconnect;
+	// it is idempotent and the result is logged by the caller's audit trail.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 30*time.Minute)
+	defer cancel()
+	result, err := evacuateNodeFn(ctx, sandbox.EvacuateOptions{
 		SourceNodeID: nodeID,
+		SourceNode:   src,
 		SandboxIDs:   body.SandboxIDs,
 		DryRun:       body.DryRun,
 	})

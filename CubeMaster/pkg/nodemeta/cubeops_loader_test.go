@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 )
 
 func TestCubeOpsLoader_LoadNodes(t *testing.T) {
@@ -285,5 +287,145 @@ func TestCubeOpsLoader_DefaultNoRetry(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Errorf("expected exactly 1 server call, got %d", calls)
+	}
+}
+
+func TestCubeOpsLoader_LoadNode(t *testing.T) {
+	t.Run("ok_with_disposition_and_escaped_id", func(t *testing.T) {
+		var gotPath string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.EscapedPath()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"InstanceID":"node/1","IP":"10.0.0.1","SchedulingDisabled":true,"NodeLabels":{"cube.ops/disposition":"down"}}`))
+		}))
+		defer server.Close()
+
+		loader := NewCubeOpsLoader(server.URL + "/")
+		n, ok, err := loader.LoadNode(context.Background(), "node/1")
+		if err != nil {
+			t.Fatalf("LoadNode failed: %v", err)
+		}
+		if !ok || n == nil {
+			t.Fatalf("expected node found, got ok=%v n=%v", ok, n)
+		}
+		if gotPath != "/internal/v1/nodes/node%2F1" {
+			t.Errorf("path=%s, want /internal/v1/nodes/node%%2F1", gotPath)
+		}
+		if !n.IsMarkedDown() {
+			t.Errorf("expected IsMarkedDown=true")
+		}
+		if n.SchedulingAllowed() {
+			t.Errorf("expected SchedulingAllowed=false")
+		}
+	})
+
+	t.Run("not_found", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+
+		loader := NewCubeOpsLoader(server.URL)
+		n, ok, err := loader.LoadNode(context.Background(), "missing")
+		if err != nil {
+			t.Fatalf("expected nil error on 404, got %v", err)
+		}
+		if ok || n != nil {
+			t.Fatalf("expected (nil, false), got (%v, %v)", n, ok)
+		}
+	})
+
+	t.Run("server_error_is_single_shot", func(t *testing.T) {
+		calls := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer server.Close()
+
+		// Even when boot retries are configured on the loader, LoadNode must stay single-shot.
+		loader := NewCubeOpsLoader(server.URL).WithBootRetry(3, time.Second)
+		_, ok, err := loader.LoadNode(context.Background(), "node-1")
+		if err == nil {
+			t.Fatal("expected error on 500")
+		}
+		if ok {
+			t.Fatal("expected ok=false on 500")
+		}
+		if calls != 1 {
+			t.Errorf("expected 1 attempt, got %d", calls)
+		}
+	})
+
+	t.Run("malformed_payload_and_empty_id", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer server.Close()
+
+		loader := NewCubeOpsLoader(server.URL)
+		if _, _, err := loader.LoadNode(context.Background(), ""); err == nil {
+			t.Fatal("expected error for empty node id")
+		}
+		if _, _, err := loader.LoadNode(context.Background(), "node-1"); err == nil {
+			t.Fatal("expected error when InstanceID is missing")
+		}
+	})
+}
+
+func TestGetAuthoritativeNode(t *testing.T) {
+	restoreCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreCache)
+	origLoader := activeCubeOpsLoader.Load()
+	t.Cleanup(func() { activeCubeOpsLoader.Store(origLoader) })
+
+	// Seed localcache with a stale healthy, uncordoned node.
+	localcache.SetNodeForTest(&node.Node{
+		InsID:   "node-1",
+		IP:      "10.0.0.1",
+		Healthy: true,
+	})
+
+	// Without CubeOps configured, falls back to localcache.
+	activeCubeOpsLoader.Store(nil)
+	got, ok, err := GetAuthoritativeNode(context.Background(), "node-1")
+	if err != nil || !ok || got == nil || got.IsMarkedDown() {
+		t.Fatalf("fallback got=(%v, %v, %v), want healthy cached node", got, ok, err)
+	}
+
+	// With CubeOps configured, returns authoritative state without mutating localcache.
+	status := http.StatusOK
+	body := `{"InstanceID":"node-1","IP":"10.0.0.1","SchedulingDisabled":true,"NodeLabels":{"` +
+		constants.NodeDispositionLabel + `":"` + constants.NodeDispositionDown + `"}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+	activeCubeOpsLoader.Store(NewCubeOpsLoader(server.URL))
+
+	got, ok, err = GetAuthoritativeNode(context.Background(), "node-1")
+	if err != nil || !ok || got == nil || !got.IsMarkedDown() || got.SchedulingAllowed() {
+		t.Fatalf("authoritative got=(%v, %v, %v), want down+cordoned node", got, ok, err)
+	}
+	cached, exists := localcache.GetNode("node-1")
+	if !exists || cached.IsMarkedDown() {
+		t.Fatalf("GetAuthoritativeNode must not mutate localcache, got cached=%+v", cached)
+	}
+
+	// CubeOps 404 overrides a stale cached entry.
+	status = http.StatusNotFound
+	body = `{"error":"not found"}`
+	got, ok, err = GetAuthoritativeNode(context.Background(), "node-1")
+	if err != nil || ok || got != nil {
+		t.Fatalf("404 got=(%v, %v, %v), want (nil, false, nil)", got, ok, err)
+	}
+
+	// CubeOps 500 fails closed instead of falling back to localcache.
+	status = http.StatusInternalServerError
+	body = "unavailable"
+	got, ok, err = GetAuthoritativeNode(context.Background(), "node-1")
+	if err == nil || ok || got != nil {
+		t.Fatalf("500 got=(%v, %v, %v), want fail-closed error", got, ok, err)
 	}
 }

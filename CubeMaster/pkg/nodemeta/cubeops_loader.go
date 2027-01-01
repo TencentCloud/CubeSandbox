@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
@@ -111,6 +112,56 @@ func (l *CubeOpsLoader) loadOnce(ctx context.Context) ([]*node.Node, error) {
 
 	log.G(ctx).Debugf("cubeops_loader nodes=%d", len(nodes))
 	return nodes, nil
+}
+
+// LoadNode fetches the authoritative single-node view from CubeOps
+// /internal/v1/nodes/{id} in a single request (without boot retries).
+// Returns (nil, false, nil) when CubeOps responds with 404.
+func (l *CubeOpsLoader) LoadNode(ctx context.Context, nodeID string) (*node.Node, bool, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return nil, false, fmt.Errorf("node id is required")
+	}
+
+	u, err := url.Parse(strings.TrimRight(l.baseURL, "/") + "/internal/v1/nodes/" + url.PathEscape(nodeID))
+	if err != nil {
+		return nil, false, fmt.Errorf("invalid cubeops url: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, false, fmt.Errorf("new request: %w", err)
+	}
+
+	resp, err := l.client.Do(req)
+	if err != nil {
+		return nil, false, fmt.Errorf("cubeops request failed: %w", err)
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, false, nil
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, false, fmt.Errorf("read cubeops response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, fmt.Errorf("cubeops returned %d: %s", resp.StatusCode, string(body))
+	}
+
+	var n node.Node
+	if err := json.Unmarshal(body, &n); err != nil {
+		return nil, false, fmt.Errorf("unmarshal cubeops node: %w", err)
+	}
+	if strings.TrimSpace(n.InsID) == "" {
+		return nil, false, fmt.Errorf("cubeops returned node without instance id")
+	}
+	return &n, true, nil
 }
 
 // cubeopsNodeLoader wraps LoadNodes to match localcache.RegisterNodeLoader.

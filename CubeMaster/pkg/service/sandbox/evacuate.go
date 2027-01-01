@@ -36,6 +36,10 @@ import (
 type EvacuateOptions struct {
 	// SourceNodeID is the node whose sandboxes are being rebuilt elsewhere.
 	SourceNodeID string
+	// SourceNode, when supplied by a caller that already fetched the
+	// authoritative node state (such as handleNodeEvacuate), is used for the
+	// source cordon check instead of re-reading localcache.
+	SourceNode *node.Node
 	// SandboxIDs limits the run; empty means every eligible sandbox.
 	SandboxIDs []string
 	// DryRun builds the plan and returns it without creating anything.
@@ -111,8 +115,15 @@ func EvacuateNode(ctx context.Context, opts EvacuateOptions) (*EvacuateResult, e
 	}
 
 	if !opts.DryRun {
-		src, ok := localcache.GetNode(sourceID)
-		if !ok || src == nil {
+		src := opts.SourceNode
+		if src == nil {
+			var ok bool
+			src, ok = localcache.GetNode(sourceID)
+			if !ok {
+				src = nil
+			}
+		}
+		if src == nil {
 			return nil, fmt.Errorf("evacuate: source node %s is not registered", sourceID)
 		}
 		if src.SchedulingAllowed() {

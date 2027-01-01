@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
@@ -38,7 +39,13 @@ var (
 	// release-manifest.json), and CubeMaster runs fine there, so an empty
 	// declaredVersions map must not report the subsystem as down.
 	initialized atomic.Bool
+	// activeCubeOpsLoader holds the CubeOps loader initialized in Init so
+	// decision-time safety checks can read authoritative node state directly
+	// without adding a second writer to localcache.
+	activeCubeOpsLoader atomic.Pointer[CubeOpsLoader]
 )
+
+const authoritativeNodeTimeout = 5 * time.Second
 
 // Init loads declared component versions and registers the CubeOps node
 // loader into localcache.
@@ -59,8 +66,10 @@ func Init(ctx context.Context) error {
 		if _, err := loader.LoadNodes(ctx); err != nil {
 			return fmt.Errorf("CubeOps unreachable at boot (addr=%s): %w; start CubeOps first, then CubeMaster", addr, err)
 		}
+		activeCubeOpsLoader.Store(loader)
 		localcache.RegisterNodeLoader(cubeopsNodeLoader(loader))
 	} else {
+		activeCubeOpsLoader.Store(nil)
 		log.G(ctx).Warnf("nodemeta: cube_ops_addr not configured; localcache will fall back to its own DB loader")
 	}
 
@@ -79,6 +88,21 @@ func Init(ctx context.Context) error {
 // scan input only; their absence must not fail readiness.
 func Ready() bool {
 	return initialized.Load()
+}
+
+// GetAuthoritativeNode returns the authoritative view of nodeID for
+// decision-time admission checks (such as node destroy/evacuate). When
+// CubeOps is configured, it queries CubeOps directly with a bounded timeout
+// without mutating localcache and fails closed on errors. When CubeOps is not
+// configured (standalone/DB mode), it falls back to localcache.
+func GetAuthoritativeNode(ctx context.Context, nodeID string) (*node.Node, bool, error) {
+	if loader := activeCubeOpsLoader.Load(); loader != nil {
+		checkCtx, cancel := context.WithTimeout(ctx, authoritativeNodeTimeout)
+		defer cancel()
+		return loader.LoadNode(checkCtx, nodeID)
+	}
+	n, ok := localcache.GetNode(nodeID)
+	return n, ok, nil
 }
 
 // DeclaredVersions returns a snapshot of the release-declared component versions.
