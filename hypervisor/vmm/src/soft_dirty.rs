@@ -23,16 +23,16 @@
 //! Requires `CONFIG_MEM_SOFT_DIRTY=y`. On kernels without this config the
 //! caller is expected to silently fall back to the pagemap_anon path.
 
-use crate::pagemap_anon::{self, coalesce_pages_to_ranges, get_anon_pages, host_page_size};
+#[cfg(test)]
+use crate::pagemap_anon::get_anon_pages;
+use crate::pagemap_anon::{self, coalesce_pages_to_ranges, host_page_size};
 use log::{debug, info, trace};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::time::Instant;
 use thiserror::Error;
 use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
-#[cfg(test)]
-use vm_migration::protocol::MemoryRange;
-use vm_migration::protocol::MemoryRangeTable;
+use vm_migration::protocol::{MemoryRange, MemoryRangeTable};
 
 /// Size of a pagemap entry in bytes
 const PAGEMAP_ENTRY_SIZE: u64 = 8;
@@ -396,6 +396,12 @@ pub fn filter_memory_ranges_by_soft_dirty<B: vm_memory::bitmap::Bitmap + 'static
     Ok((filtered_ranges, stats))
 }
 
+// Swapped pages must be saved even if the kernel lost the soft-dirty bit.
+fn is_dirty_anon(entry: u64) -> bool {
+    pagemap_anon::pagemap_entry_is_cow_anon(entry)
+        && entry & (PAGEMAP_SWAPPED_BIT | PAGEMAP_SOFT_DIRTY_BIT) != 0
+}
+
 /// Filter memory ranges by the **intersection** of anonymous (CoW) pages
 /// and soft-dirty pages.
 ///
@@ -423,6 +429,18 @@ pub fn filter_memory_ranges_by_anon_and_soft_dirty<B: vm_memory::bitmap::Bitmap 
     guest_memory: &GuestMemoryMmap<B>,
     ranges: &MemoryRangeTable,
 ) -> Result<(MemoryRangeTable, SoftDirtyStats)> {
+    filter_dirty_anon_batches(
+        guest_memory,
+        ranges,
+        pagemap_anon::PAGEMAP_STREAM_BATCH_PAGES,
+    )
+}
+
+fn filter_dirty_anon_batches<B: vm_memory::bitmap::Bitmap + 'static>(
+    guest_memory: &GuestMemoryMmap<B>,
+    ranges: &MemoryRangeTable,
+    batch_pages: usize,
+) -> Result<(MemoryRangeTable, SoftDirtyStats)> {
     let mut filtered_ranges = MemoryRangeTable::default();
     let mut stats = SoftDirtyStats::default();
     let page_size = host_page_size();
@@ -432,6 +450,11 @@ pub fn filter_memory_ranges_by_anon_and_soft_dirty<B: vm_memory::bitmap::Bitmap 
         ranges.regions().len()
     );
 
+    if ranges.regions().is_empty() {
+        return Ok((filtered_ranges, stats));
+    }
+    let mut pagemap = pagemap_anon::open_pagemap()?;
+    let mut raw_buf = Vec::new();
     for range in ranges.regions() {
         let gpa = range.gpa;
         let length = range.length;
@@ -449,27 +472,36 @@ pub fn filter_memory_ranges_by_anon_and_soft_dirty<B: vm_memory::bitmap::Bitmap 
             .get_host_address(GuestAddress(gpa))
             .map_err(|_| SoftDirtyError::GetHostAddressFailed)?;
 
-        let anon_pages = get_anon_pages(host_addr as u64, length)?;
-        let dirty_pages = get_soft_dirty_pages(host_addr as u64, length)?;
-
-        debug_assert_eq!(anon_pages.len(), dirty_pages.len());
-
-        // A page must be saved only when it is both anonymous (CoW) and
-        // soft-dirty in the current window.
-        let must_save: Vec<bool> = anon_pages
-            .iter()
-            .zip(dirty_pages.iter())
-            .map(|(&is_anon, &is_dirty)| is_anon && is_dirty)
-            .collect();
-
-        let (region_ranges, save_count) = coalesce_pages_to_ranges(gpa, &must_save, page_size);
-        stats.dirty_pages += save_count;
-        stats.saved_bytes += save_count * page_size;
-        for r in region_ranges {
-            filtered_ranges.push(r);
+        // Keep a run open across batches, but never across guest regions.
+        let mut pending: Option<MemoryRange> = None;
+        pagemap_anon::stream_pagemap_raw_batches(
+            &mut pagemap,
+            host_addr as u64,
+            length,
+            batch_pages,
+            &mut raw_buf,
+            |first_page, raw| {
+                for (i, bytes) in raw.chunks_exact(PAGEMAP_ENTRY_SIZE as usize).enumerate() {
+                    let entry = u64::from_ne_bytes(bytes.try_into().unwrap());
+                    if is_dirty_anon(entry) {
+                        let run = pending.get_or_insert_with(|| MemoryRange {
+                            gpa: gpa + (first_page + i) as u64 * page_size,
+                            length: 0,
+                        });
+                        run.length += page_size;
+                        stats.dirty_pages += 1;
+                    } else if let Some(run) = pending.take() {
+                        filtered_ranges.push(run);
+                    }
+                }
+            },
+        )?;
+        if let Some(run) = pending {
+            filtered_ranges.push(run);
         }
     }
 
+    stats.saved_bytes = stats.dirty_pages * page_size;
     debug!(
         "anon ∩ soft-dirty filtering complete: {} ranges, {} total pages, {} pages to save",
         filtered_ranges.regions().len(),
@@ -501,6 +533,63 @@ mod tests {
     /// spurious failures. Serialize every test that calls `clear_soft_dirty`
     /// or reads the pagemap of pages we just dirtied through this lock.
     static CLEAR_REFS_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn dirty_anon_requires_both_flags_except_for_swap() {
+        let file = 1_u64 << 61;
+        let dirty = PAGEMAP_SOFT_DIRTY_BIT;
+        let present = PAGEMAP_PRESENT_BIT;
+        assert!(is_dirty_anon(PAGEMAP_SWAPPED_BIT));
+        assert!(is_dirty_anon(present | dirty));
+        assert!(!is_dirty_anon(present | file | dirty));
+        assert!(!is_dirty_anon(present));
+        assert!(!is_dirty_anon(dirty));
+    }
+
+    #[test]
+    fn dirty_run_crosses_batch_but_stops_at_region_boundary() {
+        let _guard = CLEAR_REFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !probe_soft_dirty_support() {
+            eprintln!("kernel has no soft-dirty support; skipping batch boundary test");
+            return;
+        }
+
+        const BATCH_PAGES: usize = 2;
+        let page = host_page_size();
+        let boundary = BATCH_PAGES as u64 * page;
+        let end = boundary + 2 * page;
+        let memory =
+            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), end as usize)]).unwrap();
+        // A huge page could mark untouched neighbors dirty as well.
+        let base = memory.get_host_address(GuestAddress(0)).unwrap();
+        // SAFETY: the mapping spans [base, base + end) and is still owned by memory.
+        let ret = unsafe { libc::madvise(base.cast(), end as usize, libc::MADV_NOHUGEPAGE) };
+        // Kernels built without THP do not recognize MADV_NOHUGEPAGE.
+        if ret != 0 {
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::EINVAL)
+            );
+        }
+        let mut ranges = MemoryRangeTable::default();
+        ranges.push(MemoryRange {
+            gpa: 0,
+            length: boundary + page,
+        });
+        ranges.push(MemoryRange {
+            gpa: boundary + page,
+            length: page,
+        });
+        clear_soft_dirty().expect("clear_soft_dirty failed");
+        for offset in [boundary - page, boundary, boundary + page] {
+            memory.write_slice(&[1], GuestAddress(offset)).unwrap();
+        }
+        let (result, stats) = filter_dirty_anon_batches(&memory, &ranges, BATCH_PAGES).unwrap();
+        let runs: Vec<_> = result.regions().iter().map(|r| (r.gpa, r.length)).collect();
+        assert_eq!(runs, [(boundary - page, 2 * page), (boundary + page, page)]);
+        assert_eq!(stats.dirty_pages, 3);
+        assert_eq!(stats.saved_bytes, 3 * page);
+    }
 
     #[test]
     fn test_soft_dirty_stats_savings_percentage() {
