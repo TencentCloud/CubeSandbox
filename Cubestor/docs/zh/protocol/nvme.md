@@ -19,7 +19,7 @@ NVMe 前端同样把块命令换成卷上的一段字节。它走 NVMe over Fabr
 
 卷名无法放进这个 NQN 时，`attach` 直接失败。Discovery 和 I/O 控制器分开连接。I/O 控制器固定暴露 nsid 1，对应这一个导出。
 
-`cubestorcli attach` 在 overlay 上会先补齐 local 文件，再直接通过内核 `/dev/nvme-fabrics` 连接（等价于 `nvme connect -t tcp -a <ip> -s <port> -n <nqn>`，不依赖外部 `nvme-cli`）。`--reconnect-delay`、`--ctrl-loss-tmo`、`--keep-alive-tmo`、`--io-queues` 分别对应内核参数 `reconnect_delay`、`ctrl_loss_tmo`、`keep_alive_tmo`、`nr_io_queues`。`--readonly` 在命名空间出现之后对该块设备 `BLKROSET`。卸载通过 sysfs `delete_controller` 断开对应控制器。
+`cubestorcli attach` 在 overlay 上会先补齐 local 文件，再直接通过内核 `/dev/nvme-fabrics` 连接，不依赖外部 `nvme-cli`。`--reconnect-delay`、`--ctrl-loss-tmo`、`--keep-alive-tmo`、`--io-queues` 分别对应内核参数 `reconnect_delay`、`ctrl_loss_tmo`、`keep_alive_tmo`、`nr_io_queues`。`--readonly` 在命名空间出现之后对该块设备 `BLKROSET`。卸载通过 sysfs `delete_controller` 断开对应控制器。
 
 ## Fabrics 与属性
 
@@ -27,7 +27,7 @@ NVMe 前端同样把块命令换成卷上的一段字节。它走 NVMe over Fabr
 
 控制线程以非阻塞方式收发握手和 Admin 报文。未完成的握手最多占用 `accept-queue` 加控制线程数个名额。握手的 30 秒期限从服务端接受连接时算起，包含等待控制线程的时间，因此可能在读取首个报文前就已超时。正在执行的后端打开操作不能被强制中断，超期后返回的结果会被丢弃。
 
-Keep Alive 超时由 KATO 决定，0 表示禁用。收到命令会更新活动时间。超时时若同一控制器的 I/O 套接字上已有完整的命令报文等待处理，最多宽限一个额外的 KATO。检查不会消费报文或刷新活动时间，半包不能获得宽限。到期后关闭控制器及其 I/O 队列。
+`cubestorcli attach` 默认向内核传入 `keep_alive_tmo=30`（秒），可用 `--keep-alive-tmo` 覆盖。Keep Alive 超时由连接时协商的 KATO 决定，0 表示禁用。收到命令会更新活动时间。超时时若同一控制器的 I/O 套接字上已有完整的命令报文等待处理，最多宽限一个额外的 KATO。检查不会消费报文或刷新活动时间，半包不能获得宽限。到期后关闭控制器及其 I/O 队列。
 
 定时器每秒触发一次握手和保活超时检查。如果所有控制线程都阻塞在打开卷的操作上，两类检查都可能推迟，其他控制器的卷锁也可能延迟释放。
 

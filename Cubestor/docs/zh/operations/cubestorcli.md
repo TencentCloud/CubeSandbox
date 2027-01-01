@@ -357,7 +357,7 @@ NVMe：
 | `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
 | `--reconnect-delay` | 内核默认 | 写入 `reconnect_delay`（秒） |
 | `--ctrl-loss-tmo` | 内核默认 | 写入 `ctrl_loss_tmo`（秒，`-1` 不限） |
-| `--keep-alive-tmo` | 内核默认 | 写入 `keep_alive_tmo`（秒） |
+| `--keep-alive-tmo` | 30 | 新建连接时传给内核的 `keep_alive_tmo`（秒） |
 | `--io-queues` | 配置里的 `io-queues`（默认 4） | 写入 `nr_io_queues`（`1..=128`，运行时上限为 `min(在线 CPU 数, threads)`）。`--nr-io-queues` 相同 |
 
 NVMe 直接通过内核 `/dev/nvme-fabrics` 和 `/sys/class/nvme` 连接与断开（需要加载 `nvme_tcp` / `nvme_fabrics` 内核模块，不依赖外部 `nvme-cli`）。NBD 的 `--device` 不能用在 NVMe 上。

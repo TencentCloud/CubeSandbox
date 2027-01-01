@@ -9490,6 +9490,7 @@ fn scan_nvme_namespaces(
 }
 
 const NVME_FABRICS_DEV: &str = "/dev/nvme-fabrics";
+const DEFAULT_NVME_KEEP_ALIVE_TMO_SECS: u32 = 30;
 
 struct NvmeConnectOpts<'a> {
     traddr: &'a str,
@@ -9522,9 +9523,10 @@ fn format_nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> String {
     if let Some(tmo) = opts.ctrl_loss_tmo {
         s.push_str(&format!(",ctrl_loss_tmo={tmo}"));
     }
-    if let Some(kato) = opts.keep_alive_tmo {
-        s.push_str(&format!(",keep_alive_tmo={kato}"));
-    }
+    let kato = opts
+        .keep_alive_tmo
+        .unwrap_or(DEFAULT_NVME_KEEP_ALIVE_TMO_SECS);
+    s.push_str(&format!(",keep_alive_tmo={kato}"));
     if let Some(queues) = opts.nr_io_queues {
         s.push_str(&format!(",nr_io_queues={queues}"));
     }
@@ -12299,7 +12301,7 @@ NVMe:
   --reclaimable         Mark the attached overlay volume READONLY | RECLAIMABLE via the daemon control socket (requires --readonly).
   --reconnect-delay SEC
   --ctrl-loss-tmo SEC
-  --keep-alive-tmo SEC
+  --keep-alive-tmo SEC  NVMe keep-alive timeout in seconds (default 30).
   --io-queues N         Number of I/O queues (1..=128; default from config, else 4; capped at runtime to min(online CPUs, threads)). --nr-io-queues is the same flag.
 
 ublk:
@@ -15617,7 +15619,7 @@ end
 
     #[test]
     fn nvme_fabrics_connect_format_and_reply_parsing() {
-        let minimal = format_nvme_fabrics_connect(&NvmeConnectOpts {
+        let minimal = NvmeConnectOpts {
             traddr: "127.0.0.1",
             trsvcid: 4420,
             nqn: "nqn.2026-11.io.cubestor:disk",
@@ -15627,11 +15629,16 @@ end
             ctrl_loss_tmo: None,
             keep_alive_tmo: None,
             nr_io_queues: None,
-        });
+        };
         assert_eq!(
-            minimal,
-            "transport=tcp,traddr=127.0.0.1,trsvcid=4420,nqn=nqn.2026-11.io.cubestor:disk"
+            format_nvme_fabrics_connect(&minimal),
+            "transport=tcp,traddr=127.0.0.1,trsvcid=4420,nqn=nqn.2026-11.io.cubestor:disk,keep_alive_tmo=30"
         );
+        assert!(format_nvme_fabrics_connect(&NvmeConnectOpts {
+            keep_alive_tmo: Some(0),
+            ..minimal
+        })
+        .ends_with(",keep_alive_tmo=0"));
 
         let full = format_nvme_fabrics_connect(&NvmeConnectOpts {
             traddr: "::1",

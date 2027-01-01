@@ -357,7 +357,7 @@ NVMe options:
 | `--reclaimable` | false | Mark the attached overlay volume `READONLY \| RECLAIMABLE` via the daemon control socket while the daemon holds the file lock (requires `--readonly`) |
 | `--reconnect-delay` | kernel default | `reconnect_delay` (seconds) |
 | `--ctrl-loss-tmo` | kernel default | `ctrl_loss_tmo` (seconds, `-1` = unlimited) |
-| `--keep-alive-tmo` | kernel default | `keep_alive_tmo` (seconds) |
+| `--keep-alive-tmo` | 30 | `keep_alive_tmo` passed to the kernel for new connections (seconds) |
 | `--io-queues` | configured `io-queues` (default 4) | `nr_io_queues` (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
 
 NVMe connects and disconnects directly via `/dev/nvme-fabrics` and `/sys/class/nvme` (requires `nvme_tcp` / `nvme_fabrics` kernel modules; does not depend on external `nvme-cli`). NBD's `--device` is rejected for NVMe.
