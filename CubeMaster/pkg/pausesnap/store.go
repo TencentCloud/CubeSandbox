@@ -38,12 +38,15 @@ const (
 	// StatusResuming records a possible Create dispatch. It has no timeout:
 	// an expired operation lock is not evidence that the target did not start.
 	StatusResuming = "RESUMING"
-	// StatusCreating marks a pause in flight: the binding is written before the
-	// node call and completed or failed after it.
+	// StatusCreating marks a pause in flight or an indeterminate pause whose
+	// final metadata write did not succeed yet; the next Pause/Resume
+	// reconciles it against live Cubelet state.
 	StatusCreating = "CREATING"
 	statusCreating = StatusCreating
-	// StatusFailed is a terminal Pause failure. Binding and sandbox proxy are
-	// kept so the user can see the failure; Resume is rejected until Delete.
+	// StatusFailed is a terminal Pause failure (legacy timeout-marked rows
+	// remain reconcilable on Pause/Resume for rolling-upgrade compatibility).
+	// Binding and sandbox proxy are kept so the user can see the failure;
+	// unrecoverable failures are rejected for Resume until Delete.
 	StatusFailed = "FAILED"
 	statusFailed = StatusFailed
 	// StatusDeleteFailed marks a Delete whose node-side cleanup failed: the
@@ -316,7 +319,9 @@ func FinishResume(ctx context.Context, id, snap, marker string) error {
 	return nil
 }
 
-// Complete marks the pause snapshot READY and records the node + plugin volumes.
+// Complete marks the pause snapshot READY, records the node, and updates
+// plugin_volume_ids only when pluginVolumeIDs contains non-empty IDs so
+// existing volume IDs are never overwritten with JSON null.
 // JFS and cubestor track writeback readiness without UUIDs because their
 // namespace is shared. CubeMaster does not query Cubelet here.
 func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instanceType string, pluginVolumeIDs []string) error {
@@ -449,7 +454,7 @@ func MarkDeleteFailed(ctx context.Context, sandboxID, snapshotID, errMsg string)
 // Abort removes a CREATING pause binding. Prefer MarkFailed for terminal
 // Pause failures where Cubelet work may have started. Abort is for cases where
 // the sandbox is still RUNNING and Pause can be retried: stale bindings after
-// resume (see clearStalePauseBindingIfRunning), and busy rejects (open exec
+// resume (see reconcileExistingPauseBindingBeforePause), and busy rejects (open exec
 // sessions) before the MicroVM is frozen.
 func Abort(ctx context.Context, sandboxID, snapshotID string) {
 	client := getDB()

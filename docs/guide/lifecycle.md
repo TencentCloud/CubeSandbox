@@ -130,6 +130,7 @@ sandbox.run_code("print('back!')")
 
 - **State fidelity**: CPU registers, process memory, filesystem changes, and internal sockets are preserved across pause/resume. **Outbound TCP connections initiated by the sandbox are dropped on pause** and must be reconnected by the application after resume.
 - **When pause is blocked**: Open `cubecli exec` or interactive sessions reject pause while leaving the sandbox `running` (not failed). Pause succeeds (and auto-pause retries) once those sessions close.
+- **Retrying pause**: Retrying pause is safe — if a previous pause already finished on the node before the control plane recorded completion, retrying completes the record and returns success. If a pause is still in progress on the node, the request returns `HTTP 409`; retry shortly.
 - **`connect(timeout=...)` renewal rules**: Works on both `paused` and `running` sandboxes. For a running sandbox, a positive `N` starts a `max(remaining, N)` window from now (**never shortens** an existing timeout — use `set_timeout()` to shorten it). `None` keeps the current timeout, `-1` sets never-timeout, and `0` or `< -1` returns `400`.
 - **Concurrency responses**: If another pause/resume/delete operation holds the sandbox lock, connect returns `HTTP 503` + `Retry-After: 2`. If a concurrent request already finished resuming, `connect()` succeeds normally while the deprecated `POST /sandboxes/<id>/resume` returns `409`.
 

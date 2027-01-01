@@ -585,7 +585,7 @@ func TestRunningBatchReentersTrackedCreatingPaused(t *testing.T) {
 		{ID: "tracked-ready", Status: sandboxPaused, PauseStatus: "READY", RemoteStatus: "ready"},
 		{ID: "prepaused-ready", Status: sandboxPaused, PauseStatus: "READY", RemoteStatus: "ready"},
 	}
-	batch, inFlight, err := runningBatch(inventory, []string{"tracked-creating", "tracked-ready"})
+	batch, reconcile, inFlight, err := runningBatch(inventory, []string{"tracked-creating", "tracked-ready"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -593,7 +593,10 @@ func TestRunningBatchReentersTrackedCreatingPaused(t *testing.T) {
 		t.Fatal("expected inFlight=false")
 	}
 	if !slices.Equal(batch, []string{"tracked-creating"}) {
-		t.Fatalf("expected only tracked CREATING paused sandbox to re-enter pause, got %v", batch)
+		t.Fatalf("expected tracked CREATING paused sandbox in batch, got %v", batch)
+	}
+	if !slices.Equal(reconcile, []string{"prepaused-creating"}) {
+		t.Fatalf("expected untracked CREATING paused sandbox in reconcile, got %v", reconcile)
 	}
 }
 
@@ -636,7 +639,7 @@ func TestPauseResumePrepareHealsCreatingPausedSandbox(t *testing.T) {
 					sandboxStatus = sandboxPaused
 					pauseStatus = "CREATING"
 					remoteStatus = "pending"
-					write(map[string]any{"ret": masterStatus{Code: 130500, Message: "pause ok on cubelet but master meta failed"}})
+					write(map[string]any{"ret": masterStatus{Code: 130594, Message: "pause ok on cubelet but master meta failed"}})
 					return
 				}
 				// Re-entered idempotent pause reconciles CREATING -> READY and unlocks upload.
@@ -696,5 +699,124 @@ func TestPauseResumePrepareHealsCreatingPausedSandbox(t *testing.T) {
 	mu.Unlock()
 	if gotCalls != 2 {
 		t.Fatalf("expected 2 pause calls (initial + reconcile), got %d", gotCalls)
+	}
+}
+
+func TestPauseResumePrepareReconcilesUntrackedCreatingSandboxWithoutResuming(t *testing.T) {
+	var mu sync.Mutex
+	isolated := false
+	pausedActions := map[string]int{}
+	resumedActions := map[string]int{}
+	runStatus := sandboxRunning
+	runPauseStatus := ""
+	runRemoteStatus := ""
+	prePauseStatus := "CREATING"
+	preRemoteStatus := "pending"
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		write := func(v any) { _ = json.NewEncoder(writer).Encode(v) }
+		switch req.URL.Path {
+		case "/internal/v1/nodes/node-one":
+			write(upgradeNode{IP: "pod-address", Healthy: true, SchedulingDisabled: isolated})
+		case "/internal/v1/nodes/node-one/isolation":
+			isolated = req.Method == http.MethodPut
+			writer.WriteHeader(http.StatusOK)
+		case "/cube/sandbox/inventory":
+			write(map[string]any{
+				"ret": masterStatus{Code: masterSuccess},
+				"data": []upgradeSandbox{
+					{ID: "run-1", Status: runStatus, Backend: "cubestor", PauseStatus: runPauseStatus, RemoteStatus: runRemoteStatus},
+					{ID: "pre-1", Status: sandboxPaused, Backend: "cubestor", PauseStatus: prePauseStatus, RemoteStatus: preRemoteStatus},
+				},
+			})
+		case "/cube/sandbox/update":
+			var body map[string]any
+			_ = json.NewDecoder(req.Body).Decode(&body)
+			id, _ := body["sandbox_id"].(string)
+			action, _ := body["action"].(string)
+			if action == "pause" {
+				pausedActions[id]++
+				if id == "run-1" {
+					runStatus = sandboxPaused
+					runPauseStatus = "READY"
+					runRemoteStatus = "ready"
+				} else if id == "pre-1" {
+					prePauseStatus = "READY"
+					preRemoteStatus = "ready"
+				}
+			} else if action == "resume" {
+				resumedActions[id]++
+				if id == "run-1" {
+					runStatus = sandboxRunning
+					runPauseStatus = ""
+					runRemoteStatus = ""
+				}
+			}
+			write(map[string]any{"ret": masterStatus{Code: masterSuccess}})
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := fake.NewSimpleClientset(&core.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "cube-node-node-one-0", Namespace: "cube-system", OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "cube-node-node-one", UID: "set-uid", Controller: ptr.To(true)}}},
+		Status:     core.PodStatus{PodIP: "pod-address", Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}},
+	})
+	now := time.Unix(1700000000, 0)
+	strategy := &pauseResumeStrategy{
+		api:     upgradeAPI{client: server.Client(), ops: server.URL, master: server.URL},
+		configs: client.CoreV1().ConfigMaps("cube-system"),
+		pods:    client.CoreV1().Pods("cube-system"),
+		config:  pauseResumeConfig{DrainTimeoutSeconds: 60, PauseConcurrency: 2, ResumeConcurrency: 2, UploadPolicy: uploadPolicyUpload, UploadTimeoutSeconds: 60},
+		now:     func() time.Time { return now },
+	}
+	node := &core.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-one"}}
+	set := &apps.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "cube-node-node-one", Namespace: "cube-system", UID: "set-uid", Annotations: map[string]string{targetNode: "node-one", upgradePhaseKey: preparingPhase}},
+		Status:     apps.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "r1", UpdateRevision: "r1"},
+	}
+
+	ctx := context.Background()
+	if ready, _, err := strategy.Prepare(ctx, node, set, []string{"cubestor"}); ready || err != nil {
+		t.Fatalf("isolate step: ready=%v err=%v", ready, err)
+	}
+	now = now.Add(schedulerSync)
+	// Step 2: pause running sandbox run-1 (tracked)
+	if ready, phase, err := strategy.Prepare(ctx, node, set, []string{"cubestor"}); ready || phase != "pausing" || err != nil {
+		t.Fatalf("pause running step: ready=%v phase=%s err=%v", ready, phase, err)
+	}
+	// Step 3: reconcile untracked pre-paused CREATING sandbox pre-1 (must NOT be tracked)
+	if ready, phase, err := strategy.Prepare(ctx, node, set, []string{"cubestor"}); ready || phase != "pausing" || err != nil {
+		t.Fatalf("reconcile untracked step: ready=%v phase=%s err=%v", ready, phase, err)
+	}
+	// Step 4: drain completes now that both sandboxes are READY+ready
+	if ready, phase, err := strategy.Prepare(ctx, node, set, []string{"cubestor"}); !ready || phase != "resuming" || err != nil {
+		t.Fatalf("drain completion step: ready=%v phase=%s err=%v", ready, phase, err)
+	}
+	state, err := strategy.loadState(ctx, set)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if !slices.Equal(state.paused, []string{"run-1"}) {
+		t.Fatalf("expected only run-1 tracked in state.paused, got %v", state.paused)
+	}
+	// Step 5: Finalize unisolates first, then resumes only run-1, never pre-1
+	if done, phase, err := strategy.Finalize(ctx, node, set); done || phase != "unisolating" || err != nil {
+		t.Fatalf("finalize unisolate step: done=%v phase=%s err=%v", done, phase, err)
+	}
+	now = now.Add(schedulerSync)
+	if done, _, err := strategy.Finalize(ctx, node, set); !done || err != nil {
+		t.Fatalf("finalize resume step: done=%v err=%v", done, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if pausedActions["pre-1"] != 1 || pausedActions["run-1"] != 1 {
+		t.Fatalf("unexpected pause calls: %v", pausedActions)
+	}
+	if resumedActions["run-1"] != 1 || resumedActions["pre-1"] != 0 {
+		t.Fatalf("pre-paused sandbox must never be resumed: %v", resumedActions)
 	}
 }

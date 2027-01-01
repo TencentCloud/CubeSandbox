@@ -150,12 +150,15 @@ func (s *pauseResumeStrategy) Prepare(ctx context.Context, node *core.Node, set 
 			}
 			return false, phase, err
 		}
-		running, inFlight, err := runningBatch(inventory, state.paused)
+		running, reconcile, inFlight, err := runningBatch(inventory, state.paused)
 		if err != nil {
 			return false, "pausing", err
 		}
 		if len(running) != 0 {
-			return false, "pausing", s.pauseBatch(ctx, drainCtx, state, running)
+			return false, "pausing", s.pauseBatch(ctx, drainCtx, state, running, true)
+		}
+		if len(reconcile) != 0 {
+			return false, "pausing", s.pauseBatch(ctx, drainCtx, state, reconcile, false)
 		}
 		if inFlight {
 			return false, "pausing", nil
@@ -189,12 +192,12 @@ func (s *pauseResumeStrategy) Prepare(ctx context.Context, node *core.Node, set 
 	return true, "resuming", drainCtx.Err()
 }
 
-func runningBatch(inventory []upgradeSandbox, paused []string) ([]string, bool, error) {
+func runningBatch(inventory []upgradeSandbox, paused []string) ([]string, []string, bool, error) {
 	tracked := make(map[string]bool, len(paused))
 	for _, id := range paused {
 		tracked[id] = true
 	}
-	var running, retry []string
+	var running, retry, reconcile []string
 	var inFlight bool
 	for _, sandbox := range inventory {
 		switch sandbox.Status {
@@ -203,12 +206,18 @@ func runningBatch(inventory []upgradeSandbox, paused []string) ([]string, bool, 
 		case sandboxUnknown:
 			inFlight = inFlight || tracked[sandbox.ID]
 		case sandboxPaused:
-			if sandbox.PauseStatus == "CREATING" && tracked[sandbox.ID] && len(retry) < upgradeBatchSize {
-				retry = append(retry, sandbox.ID)
+			if sandbox.PauseStatus == "CREATING" && sandbox.ID != "" {
+				if tracked[sandbox.ID] {
+					if len(retry) < upgradeBatchSize {
+						retry = append(retry, sandbox.ID)
+					}
+				} else if len(reconcile) < upgradeBatchSize {
+					reconcile = append(reconcile, sandbox.ID)
+				}
 			}
 		case sandboxRunning:
 			if sandbox.ID == "" {
-				return nil, false, fmt.Errorf("inventory returned a running sandbox without an ID")
+				return nil, nil, false, fmt.Errorf("inventory returned a running sandbox without an ID")
 			}
 			if tracked[sandbox.ID] {
 				if len(retry) < upgradeBatchSize {
@@ -219,20 +228,22 @@ func runningBatch(inventory []upgradeSandbox, paused []string) ([]string, bool, 
 			}
 		}
 	}
-	return append(running, retry[:min(len(retry), upgradeBatchSize-len(running))]...), inFlight, nil
+	return append(running, retry[:min(len(retry), upgradeBatchSize-len(running))]...), reconcile, inFlight, nil
 }
 
-func (s *pauseResumeStrategy) pauseBatch(ctx, drainCtx context.Context, state *pauseResumeState, ids []string) error {
-	added := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		if !slices.Contains(state.paused, id) {
-			added[id] = true
+func (s *pauseResumeStrategy) pauseBatch(ctx, drainCtx context.Context, state *pauseResumeState, ids []string, track bool) error {
+	added := make(map[string]bool)
+	if track {
+		for _, id := range ids {
+			if !slices.Contains(state.paused, id) {
+				added[id] = true
+			}
 		}
-	}
-	if len(added) != 0 {
-		state.recordPaused(ids...)
-		if err := s.saveState(ctx, state, false); err != nil {
-			return err
+		if len(added) != 0 {
+			state.recordPaused(ids...)
+			if err := s.saveState(ctx, state, false); err != nil {
+				return err
+			}
 		}
 	}
 	batchCtx, cancel := context.WithTimeout(drainCtx, updateTimeout)
