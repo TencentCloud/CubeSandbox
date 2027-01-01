@@ -1407,7 +1407,7 @@ fn open_directory_volume(
     mode: u32,
 ) -> cubestor::Result<OwnedFd> {
     let store = DirectoryShared::open(Path::new(dir))?;
-    Ok(store.open_file(name, flags, mode)?.into_fd())
+    Ok(store.open_file(name, flags, mode)?.into_fd()?)
 }
 
 fn open_directory_volume_or_die(dir: &str, name: &str, flags: i32) -> OwnedFd {
@@ -1415,6 +1415,7 @@ fn open_directory_volume_or_die(dir: &str, name: &str, flags: i32) -> OwnedFd {
         .unwrap_or_else(|error| die_error(context(error, format!("open {dir}/{name}"))));
     store
         .open_file(name, flags, 0)
+        .and_then(|vol| vol.into_fd())
         .unwrap_or_else(|error| {
             let mut err = context(error, format!("open {dir}/{name}"));
             if err.errno == libc::ENOENT && err.code.is_none() {
@@ -1422,7 +1423,6 @@ fn open_directory_volume_or_die(dir: &str, name: &str, flags: i32) -> OwnedFd {
             }
             die_error(err)
         })
-        .into_fd()
 }
 
 fn create_sparse_image(
