@@ -148,8 +148,9 @@ func stampedPauseSnapshotID(sb *cubeboxstore.CubeBox) string {
 }
 
 // restorePauseSnapshotStamp rolls the pause.snapshot.id stamp back after a
-// pre-freeze busy reject so the CubeBox still names the live restore base
-// (prevLiveSnap). An empty prevLiveSnap clears the stamp entirely.
+// failed Pause that left the sandbox as it was, so the CubeBox still names the
+// live restore base (prevLiveSnap). An empty prevLiveSnap clears the stamp
+// entirely.
 func restorePauseSnapshotStamp(sb *cubeboxstore.CubeBox, prevLiveSnap string) {
 	if sb == nil {
 		return
@@ -166,7 +167,7 @@ func clearPauseSnapshotStamp(sb *cubeboxstore.CubeBox) {
 	clearCubeBoxMetaKey(sb, constants.MasterAnnotationPauseSnapshotID)
 }
 
-// stampAbortedPauseSnapshotID records a busy-reject pause attempt whose CoW
+// stampAbortedPauseSnapshotID records a rolled-back pause attempt whose CoW
 // cleanup failed, so Destroy can still GC tpl-<snapID>-memory after the live
 // pause.snapshot.id stamp is rolled back to the restore base.
 func stampAbortedPauseSnapshotID(sb *cubeboxstore.CubeBox, snapID string) {
@@ -396,12 +397,14 @@ func (s *service) updateWithPauseCow(
 
 	snapID, err := resolvePauseSnapshotID(req)
 	if err != nil {
+		markPauseRolledBack(rsp)
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
 	}
 	backend, err := storageBackendFromAnnotations(req.GetAnnotations())
 	if err != nil {
+		markPauseRolledBack(rsp)
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
@@ -417,14 +420,28 @@ func (s *service) updateWithPauseCow(
 	stampPauseSnapshotID(sb, snapID)
 	_ = s.cubeboxMgr.cubeboxManger.SyncByID(ctx, sb.ID)
 
+	// A failure before preStop has not touched the guest: the sandbox is as it
+	// was. Roll the pause.snapshot.id stamp back as a busy reject does, and
+	// carry the retryable marker so Master aborts the binding instead of
+	// marking it FAILED. cleanupOK false keeps the aborted snap id for Destroy GC.
+	failBeforeFreeze := func(code errorcode.ErrorCode, msg string, cleanupOK bool) (*cubebox.UpdateCubeSandboxResponse, error) {
+		restorePauseSnapshotStamp(sb, prevLiveSnap)
+		if !cleanupOK {
+			stampAbortedPauseSnapshotID(sb, snapID)
+		}
+		_ = s.cubeboxMgr.cubeboxManger.SyncByID(ctx, sb.ID)
+		markPauseRolledBack(rsp)
+		rsp.Ret.RetCode = code
+		rsp.Ret.RetMsg = msg
+		return rsp, nil
+	}
+
 	// Pause allows host-mount / host_dir / plugin_volume (same host path is
 	// re-bound on Resume). User snapshot CommitSandbox still rejects those
 	// via validateCommitSandboxTarget.
 	rootVolumeName, err := validatePauseSandboxTarget(sb)
 	if err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
-		rsp.Ret.RetMsg = err.Error()
-		return rsp, nil
+		return failBeforeFreeze(errorcode.ErrorCode_PreConditionFailed, err.Error(), true)
 	}
 	// Probes would see a frozen guest as dead and restart it mid-pause.
 	// A failed pause resumes them; a successful pause leaves them stopped
@@ -460,28 +477,21 @@ func (s *service) updateWithPauseCow(
 
 	spec, err := pauseSnapshotSpec(s, ctx, req.SandboxID)
 	if err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		rsp.Ret.RetMsg = fmt.Sprintf("failed to get cubebox spec: %v", err)
-		return rsp, nil
+		return failBeforeFreeze(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to get cubebox spec: %v", err), true)
 	}
 	var resourceSpec ResourceSpec
 	if err := json.Unmarshal(spec.Resource, &resourceSpec); err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		rsp.Ret.RetMsg = fmt.Sprintf("failed to parse resource spec: %v", err)
-		return rsp, nil
+		return failBeforeFreeze(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to parse resource spec: %v", err), true)
 	}
 	if resourceSpec.CPU <= 0 || resourceSpec.Memory <= 0 {
-		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
-		rsp.Ret.RetMsg = fmt.Sprintf("invalid resource spec: cpu=%d, memory=%d", resourceSpec.CPU, resourceSpec.Memory)
-		return rsp, nil
+		return failBeforeFreeze(errorcode.ErrorCode_InvalidParamFormat,
+			fmt.Sprintf("invalid resource spec: cpu=%d, memory=%d", resourceSpec.CPU, resourceSpec.Memory), true)
 	}
 
 	specDir := fmt.Sprintf("%dC%dM", resourceSpec.CPU, resourceSpec.Memory)
 	layout, err := pauseSnapshotLayout(backend, storage.SnapshotKindPause, snapID, "", specDir)
 	if err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
-		rsp.Ret.RetMsg = fmt.Sprintf("invalid pause snapshot path: %v", err)
-		return rsp, nil
+		return failBeforeFreeze(errorcode.ErrorCode_InvalidParamFormat, fmt.Sprintf("invalid pause snapshot path: %v", err), true)
 	}
 	snapshotPath := layout.Home
 
@@ -490,9 +500,7 @@ func (s *service) updateWithPauseCow(
 	// disk snapshot matches the frozen memory (guest cannot write after pause).
 	sourceRootfs, err := pauseSnapshotRootfs(ctx, backend, req.SandboxID, rootVolumeName)
 	if err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
-		rsp.Ret.RetMsg = fmt.Sprintf("failed to resolve sandbox rootfs: %v", err)
-		return rsp, nil
+		return failBeforeFreeze(errorcode.ErrorCode_PreConditionFailed, fmt.Sprintf("failed to resolve sandbox rootfs: %v", err), true)
 	}
 
 	// Metadata layout creation and the memory base clone touch independent
@@ -525,23 +533,18 @@ func (s *service) updateWithPauseCow(
 	if err != nil {
 		cleanupPreparedLayout(ctx)
 		if errors.Is(err, storage.ErrCowObjectAlreadyExists) {
-			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
-			rsp.Ret.RetMsg = fmt.Sprintf("pause memory object already exists: %v", err)
-			return rsp, nil
+			// The object stays in place: keep its id for Destroy GC.
+			return failBeforeFreeze(errorcode.ErrorCode_PreConditionFailed, fmt.Sprintf("pause memory object already exists: %v", err), false)
 		}
 		// cubecow may have left a partial tpl-<snapID>-memory after ENOSPC.
-		s.bestEffortCleanupPauseSnapshot(ctx, req.RequestID, snapID, backend)
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		rsp.Ret.RetMsg = fmt.Sprintf("failed to prepare pause memory artifact: %v", err)
-		return rsp, nil
+		cleanupOK := s.bestEffortCleanupPauseSnapshot(ctx, req.RequestID, snapID, backend)
+		return failBeforeFreeze(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to prepare pause memory artifact: %v", err), cleanupOK)
 	}
 	if err := validateSnapshotMemoryObject(memoryObject, memorySizeBytes); err != nil {
 		cleanupPreparedLayout(ctx)
-		pauseCleanupObjects(ctx, stepLog, backend, memoryObject, nil)
-		s.bestEffortCleanupPauseSnapshot(ctx, req.RequestID, snapID, backend)
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		rsp.Ret.RetMsg = err.Error()
-		return rsp, nil
+		objectsOK := pauseCleanupObjects(ctx, stepLog, backend, memoryObject, nil)
+		catalogOK := s.bestEffortCleanupPauseSnapshot(ctx, req.RequestID, snapID, backend)
+		return failBeforeFreeze(errorcode.ErrorCode_Unknown, err.Error(), objectsOK && catalogOK)
 	}
 
 	var rootfsObject *storage.CowSnapshotObject
@@ -554,10 +557,8 @@ func (s *service) updateWithPauseCow(
 	}
 
 	if layoutErr != nil {
-		cleanupArtifacts(ctx)
-		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
-		rsp.Ret.RetMsg = fmt.Sprintf("failed to create pause snapshot dir: %v", layoutErr)
-		return rsp, nil
+		cleanupOK := cleanupArtifacts(ctx)
+		return failBeforeFreeze(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to create pause snapshot dir: %v", layoutErr), cleanupOK)
 	}
 
 	// Capture recreate payload before PauseToSnapshot. Shim recreate_dir wipes
@@ -605,10 +606,7 @@ func (s *service) updateWithPauseCow(
 			s.idle.RearmAfterRollback(sb)
 			applyPauseBusyRejectLocalState(sb, prevLiveSnap, snapID, cleanupOK)
 			_ = s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
-			if rsp.ExtInfo == nil {
-				rsp.ExtInfo = map[string][]byte{}
-			}
-			rsp.ExtInfo[cubebox.ExtPauseRolledBack] = []byte("true")
+			markPauseRolledBack(rsp)
 			rsp.Ret.RetCode = code
 			rsp.Ret.RetMsg = msg
 			return rsp, nil
@@ -694,10 +692,7 @@ func (s *service) updateWithPauseCow(
 			// carries the same retryable marker (busy rejects are already
 			// recognised by their message).
 			if rolledBack || notFrozen {
-				if rsp.ExtInfo == nil {
-					rsp.ExtInfo = map[string][]byte{}
-				}
-				rsp.ExtInfo[cubebox.ExtPauseRolledBack] = []byte("true")
+				markPauseRolledBack(rsp)
 			}
 		} else {
 			markLocalPauseFailed(sb, err)
@@ -991,6 +986,15 @@ func (s *service) preflightPauseNotBusy(ctx context.Context, sb *cubeboxstore.Cu
 // preflightPauseNotBusyForTest, when set, replaces the shim Update preflight
 // so busy-path unit tests do not need a live containerd task.
 var preflightPauseNotBusyForTest func(ctx context.Context, sb *cubeboxstore.CubeBox) error
+
+// markPauseRolledBack tells Master that a failed Pause left the sandbox as it
+// was, so it aborts the pause binding instead of marking it FAILED.
+func markPauseRolledBack(rsp *cubebox.UpdateCubeSandboxResponse) {
+	if rsp.ExtInfo == nil {
+		rsp.ExtInfo = map[string][]byte{}
+	}
+	rsp.ExtInfo[cubebox.ExtPauseRolledBack] = []byte("true")
+}
 
 // applyPauseBusyRejectLocalState rolls local pause bookkeeping back after a
 // pre-freeze busy reject. cleanupOK false means CoW/catalog delete failed, so

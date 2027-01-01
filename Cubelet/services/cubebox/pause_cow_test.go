@@ -213,7 +213,8 @@ func TestUpdateWithPauseCowPreflightUnknownActionFallsThrough(t *testing.T) {
 	require.NotEqual(t, errorcode.ErrorCode_TaskPauseFailed, rsp.Ret.RetCode)
 	require.Contains(t, rsp.Ret.RetMsg, "failed to get cubebox")
 	require.NotContains(t, rsp.Ret.RetMsg, "CheckPauseAllowed")
-	require.Equal(t, attempt, stampedPauseSnapshotID(sb), "fall-through keeps the in-flight stamp")
+	require.Equal(t, prev, stampedPauseSnapshotID(sb), "a failure before the freeze restores the live stamp")
+	require.Equal(t, "true", string(rsp.ExtInfo[cubebox.ExtPauseRolledBack]))
 }
 
 func TestUpdateWithPauseCowSkipsPreflightTheShimDoesNotRoute(t *testing.T) {
