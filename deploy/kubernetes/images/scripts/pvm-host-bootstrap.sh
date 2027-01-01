@@ -329,6 +329,7 @@ configure_bootloader() {
   mkdir -p "$(host_path /etc/modules-load.d)" "$(host_path /etc/udev/rules.d)"
   printf 'kvm_pvm\n' > "$(host_path /etc/modules-load.d/kvm-pvm.conf)"
   printf 'KERNEL=="kvm", MODE="0666"\n' > "$(host_path /etc/udev/rules.d/99-kvm.rules)"
+  host_run /bin/sh -s < "${SCRIPT_DIR}/cubestor-nvme-udev.sh" || log "WARNING: failed to configure Cubestor NVMe udev rules"
 }
 
 reboot_count_name() {

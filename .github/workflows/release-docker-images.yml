@@ -652,7 +652,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p cube-node-init-ctx/scripts
-          for s in cube-node-init.sh wait-pvm-host.sh node-prep-lib.sh prepare-shared-mounts.sh; do
+          for s in cube-node-init.sh wait-pvm-host.sh node-prep-lib.sh prepare-shared-mounts.sh cubestor-nvme-udev.sh; do
             install -m 0755 "deploy/kubernetes/images/scripts/${s}" \
               "cube-node-init-ctx/scripts/${s}"
           done
@@ -681,7 +681,7 @@ jobs:
 
           scripts_src=deploy/kubernetes/images/scripts
           for script in \
-            pvm-host-bootstrap.sh \
+            pvm-host-bootstrap.sh cubestor-nvme-udev.sh \
             node-prep-lib.sh \
             pvm-startup-gate-lib.sh \
             pvm-startup-gate-reconcile.sh \

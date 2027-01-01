@@ -3,6 +3,8 @@ set -eu
 
 REPO_ROOT="$(CDPATH= cd -- "$(dirname "$0")/../../../.." && pwd)"
 SCRIPT="$REPO_ROOT/deploy/kubernetes/images/scripts/pvm-host-bootstrap.sh"
+TEST_UDEV_HELPER="$(dirname "$SCRIPT")/cubestor-nvme-udev.sh"
+export TEST_UDEV_HELPER
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -83,6 +85,11 @@ while [ "$1" != "chroot" ]; do shift; done
 shift
 host_root="$1"
 shift
+if [ "${1:-}" = /bin/sh ] && [ "${2:-}" = -s ]; then
+  cmp -s "$TEST_UDEV_HELPER" -
+  echo cubestor-nvme-udev >> "$TEST_LOG"
+  exit 0
+fi
 if [ "${1:-}" = /bin/sh ] && [ "${2:-}" = -c ]; then
   cmd="$3"
   case "$cmd" in
@@ -213,6 +220,7 @@ REBOOT_MAX_COUNT=0 \
   exit 1
 }
 grep -q "expected kernel from packaged artifact: ${OC9_RELEASE}" "$TMP_DIR/output.log"
+grep -Fxq cubestor-nvme-udev "$TMP_DIR/bootstrap.log"
 grep -q 'rpm -ivh --oldpackage --replacepkgs' "$TMP_DIR/bootstrap.log"
 grep -q '/tmp/cube-pvm-host-kernel.rpm' "$TMP_DIR/bootstrap.log"
 grep -q '/tmp/cube-pvm-host-kernel-meta.rpm' "$TMP_DIR/bootstrap.log"
@@ -404,6 +412,7 @@ STARTUP_GATE_TAINT_KEY=cube.tencent.com/pvm-not-ready \
 STARTUP_GATE_TAINT_EFFECT=NoSchedule \
 CUBE_RELEASE=test-release \
   sh "$SCRIPT" >"$TMP_DIR/output.log" 2>&1 || true
+grep -Fxq cubestor-nvme-udev "$TMP_DIR/bootstrap.log"
 grep -q 'ignoring baked RPM' "$TMP_DIR/output.log"
 if grep -q 'rpm -ivh' "$TMP_DIR/bootstrap.log"; then
   echo "debUrl installed the baked RPM" >&2
