@@ -322,7 +322,7 @@ class Commands:
             headers["X-Access-Token"] = access_token
         headers.update(_user_headers(user))
 
-        url = f"http://{self._sandbox.get_host(ENVD_PORT)}/process.Process/Start"
+        url = self._sandbox._data_url(ENVD_PORT, "/process.Process/Start")
         with self._sandbox._client.stream(
             "POST",
             url,

@@ -9,6 +9,19 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 
+def _normalize_proxy_scheme(scheme: str | None, port: int) -> str:
+    """Normalize data-plane scheme to ``"http"`` or ``"https"``.
+
+    Mirrors the Go and Node SDKs' ``normalizeProxyScheme``: an empty or
+    unrecognized value falls back to ``"https"`` when ``port == 443`` and
+    ``"http"`` otherwise.
+    """
+    normalized = scheme.strip().lower() if isinstance(scheme, str) else ""
+    if normalized in ("http", "https"):
+        return normalized
+    return "https" if port == 443 else "http"
+
+
 @dataclass
 class Config:
     """SDK configuration. All fields can be set via environment variables."""
@@ -34,6 +47,9 @@ class Config:
     proxy_port: int = field(
         default_factory=lambda: int(os.environ.get("CUBE_PROXY_PORT_HTTP", "80"))
     )
+    proxy_scheme: str = field(
+        default_factory=lambda: os.environ.get("CUBE_PROXY_SCHEME", "")
+    )
     sandbox_domain: str = field(
         default_factory=lambda: os.environ.get("CUBE_SANDBOX_DOMAIN", "cube.app")
     )
@@ -47,6 +63,7 @@ class Config:
 
     def __post_init__(self) -> None:
         self.api_url = self.api_url.rstrip("/")
+        self.proxy_scheme = _normalize_proxy_scheme(self.proxy_scheme, self.proxy_port)
         self._warn_if_api_key_sent_in_cleartext()
 
     def _warn_if_api_key_sent_in_cleartext(self) -> None:
@@ -81,6 +98,7 @@ class Config:
             f"template_id={self.template_id!r}, "
             f"mcp_template_id={self.mcp_template_id!r}, "
             f"proxy_node_ip={self.proxy_node_ip!r}, proxy_port={self.proxy_port!r}, "
+            f"proxy_scheme={self.proxy_scheme!r}, "
             f"sandbox_domain={self.sandbox_domain!r}, timeout={self.timeout!r}, "
             f"request_timeout={self.request_timeout!r})"
         )
