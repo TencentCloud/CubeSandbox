@@ -49,7 +49,7 @@ use cubestor::backend::overlay::format::{
     CUBESTOR_L_F_WRITE_ERROR_SEEN, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
     CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY,
     CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED,
-    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO, IMPORT_PREFIX,
+    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO, IMPORT_PREFIX, PREPARE_PREFIX,
 };
 use cubestor::backend::overlay::shared::{
     read_volume_header, volume_read, volume_write, DirectoryShared, SharedStore, SharedVolume,
@@ -8883,37 +8883,24 @@ fn try_materialize_local(
         fsync_dir(Path::new(local_dir)).map_err(|e| io_error(format!("fsync {local_dir}"), e))?;
     }
 
-    let local_fd = match open_path(
-        Path::new(&local_path),
+    // A cold template can be prepared by several CLI processes while other
+    // sandboxes clone it. Publish only a complete inode: O_EXCL on the final
+    // path would let a losing prepare or clone read a zero-filled header.
+    let uuid = new_volume_uuid().map_err(|e| io_error("uuid", e))?;
+    // Use the reserved staging namespace so a crash cannot leave a usable export.
+    let staging = Path::new(local_dir).join(format!(
+        "{PREPARE_PREFIX}{:032x}",
+        u128::from_be_bytes(uuid)
+    ));
+    let local_fd = open_path(
+        &staging,
         libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
         0o644,
-    ) {
-        Ok(fd) => fd,
-        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-            let fd = open_path(Path::new(&local_path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
-                .map_err(|err| io_error(format!("open {local_path}"), err))?;
-            let info = read_header(fd.as_raw_fd()).map_err(|err| context(err, &local_path))?;
-            if info.local_header_present && info.name_str() == name {
-                try_check_prepared_options(&local_path, &info, cache, extra_local_flags)?;
-                advise_map_and_alloc(fd.as_raw_fd(), &info);
-                advise_map_and_alloc(shared_fd.as_raw_fd(), &shared_info);
-                return Ok(());
-            }
-            return Err(
-                Error::new(libc::EEXIST, format!("{local_path} already exists"))
-                    .with_code(ErrorCode::VolumeAlreadyExists),
-            );
-        }
-        Err(e) => return Err(io_error(format!("create {local_path}"), e)),
-    };
-    if let Err(e) = lock_file_ex(local_fd.as_raw_fd()) {
-        return Err(io_error(format!("flock {local_path}"), e));
-    }
-    let abandon = |msg: Error| -> Error {
-        let _ = fs::remove_file(&local_path);
-        let _ = fsync_dir(Path::new(local_dir));
-        msg
-    };
+    )
+    .map_err(|e| io_error(format!("create {}", staging.display()), e))?;
+    let mut cleanup = UnlinkOnDrop(Some(staging.clone()));
+    lock_file_ex(local_fd.as_raw_fd())
+        .map_err(|e| io_error(format!("flock {}", staging.display()), e))?;
     let end = volume_image_len(
         shared_info.chunk_meta_offset,
         shared_info.chunk_meta_bytes,
@@ -8923,10 +8910,10 @@ fn try_materialize_local(
     );
     // SAFETY: `local_fd` is a valid open writable local image descriptor.
     if unsafe { libc::ftruncate(local_fd.as_raw_fd(), end as libc::off_t) } < 0 {
-        return Err(abandon(context(
+        return Err(context(
             io::Error::last_os_error(),
-            format!("ftruncate {local_path}"),
-        )));
+            format!("ftruncate {}", staging.display()),
+        ));
     }
     // Allocation pages and the delta bitmap stay holes. alloc_loaded_pages
     // starts at 0; the daemon fills a prefix from shared the first time it
@@ -8944,7 +8931,7 @@ fn try_materialize_local(
             hdr_tail_from,
             hdr_tail_end - hdr_tail_from,
         ) {
-            return Err(abandon(e));
+            return Err(e);
         }
         copied_prefix = true;
     }
@@ -8958,7 +8945,7 @@ fn try_materialize_local(
             prefix_from,
             shared_info.chunk_meta_offset - prefix_from,
         ) {
-            return Err(abandon(e));
+            return Err(e);
         }
         copied_prefix = true;
     } else {
@@ -8969,7 +8956,7 @@ fn try_materialize_local(
                 prefix_from,
                 shared_info.journal_size,
             ) {
-                return Err(abandon(e));
+                return Err(e);
             }
             copied_prefix = true;
         }
@@ -8980,7 +8967,7 @@ fn try_materialize_local(
                 shared_info.global_meta_offset,
                 shared_info.global_meta_bytes,
             ) {
-                return Err(abandon(e));
+                return Err(e);
             }
             copied_prefix = true;
         }
@@ -9001,21 +8988,21 @@ fn try_materialize_local(
                 crc_begin,
                 crc_bytes(shared_info.chunk_blocks),
             ) {
-                return Err(abandon(e));
+                return Err(e);
             }
         }
         copied_prefix = true;
     }
     if copied_prefix {
         if let Err(e) = fdatasync_fd(local_fd.as_raw_fd()) {
-            return Err(abandon(context(e, format!("fdatasync {local_path}"))));
+            return Err(context(e, format!("fdatasync {}", staging.display())));
         }
     }
     // Tests stop here to prove a crash cannot publish the header first.
     crash_at("prepare-before-header");
     let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
     if let Err(e) = pread_full(shared_fd.as_raw_fd(), &mut raw, 0) {
-        return Err(abandon(context(e, format!("read header {shared_path}"))));
+        return Err(context(e, format!("read header {shared_path}")));
     }
     // Keep every byte this version does not define. A prepared local is not a
     // published baseline, and it has not itself been synced.
@@ -9026,7 +9013,7 @@ fn try_materialize_local(
         .resolve(&shared_info)
         .initialize_local(&mut local_info);
     set_name(&mut local_info.name, name);
-    local_info.uuid = new_volume_uuid().map_err(|e| abandon(io_error("uuid", e)))?;
+    local_info.uuid = uuid;
     local_info.base_uuid = [0u8; CUBESTOR_ID_HASH_LEN];
     local_info.base_name = [0u8; cubestor::backend::overlay::format::CUBESTOR_UUID_SIZE];
     local_info.alloc_loaded_pages = 0;
@@ -9054,16 +9041,35 @@ fn try_materialize_local(
     // Write local header before publishing CUBESTOR_MAGIC at offset 0 so an
     // interrupted prepare never exposes a magic-stamped file missing local metadata.
     if let Err(e) = pwrite_full(local_fd.as_raw_fd(), &local, local_info.local_header_begin) {
-        return Err(abandon(context(
+        return Err(context(
             e,
-            format!("write local header {local_path}"),
-        )));
+            format!("write local header {}", staging.display()),
+        ));
     }
     if let Err(e) = pwrite_full(local_fd.as_raw_fd(), &raw, 0) {
-        return Err(abandon(context(e, format!("write header {local_path}"))));
+        return Err(context(e, format!("write header {}", staging.display())));
     }
     if let Err(e) = fdatasync_fd(local_fd.as_raw_fd()) {
-        return Err(abandon(context(e, format!("fdatasync {local_path}"))));
+        return Err(context(e, format!("fdatasync {}", staging.display())));
+    }
+    // RENAME_NOREPLACE preserves a concurrent winner. Reuse its local image
+    // only if it has the identity and policy requested by this caller.
+    match cubestor::io_util::rename_noreplace(&staging, Path::new(&local_path)) {
+        Ok(()) => cleanup.0 = None,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let winner = open_path(Path::new(&local_path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+                .map_err(|e| io_error(format!("open {local_path}"), e))?;
+            let info = read_header(winner.as_raw_fd()).map_err(|e| context(e, &local_path))?;
+            if !info.local_header_present || info.name_str() != name {
+                return Err(
+                    Error::new(libc::EEXIST, format!("{local_path} already exists"))
+                        .with_code(ErrorCode::VolumeAlreadyExists),
+                );
+            }
+            try_check_prepared_options(&local_path, &info, cache, extra_local_flags)?;
+            return Ok(());
+        }
+        Err(e) => return Err(io_error(format!("publish {local_path}"), e)),
     }
     drop(local_fd);
     fsync_dir(Path::new(local_dir)).map_err(|e| io_error(format!("fsync {local_dir}"), e))?;
