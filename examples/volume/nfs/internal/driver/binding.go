@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Tencent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-package main
+package driver
 
 import (
 	"crypto/rand"
@@ -46,7 +46,7 @@ func claimVolume(root, id string) (string, error) {
 	for _, target := range []string{dir, filepath.Join(dir, dataDirName)} {
 		if err := requireDirectory(target); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return "", &invalidArgumentError{message: "provision the NFS volume data directory before registering it with an explicit name", cause: err}
+				return "", &InvalidArgumentError{message: "provision the NFS volume data directory before registering it with an explicit name", cause: err}
 			}
 			return "", err
 		}
@@ -73,7 +73,7 @@ func claimVolume(root, id string) (string, error) {
 	// Publish the complete binding without replacing anyone else's claim.
 	if err := os.Link(file.Name(), filepath.Join(dir, bindingFile)); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return "", &invalidArgumentError{message: "provision a fresh NFS volume directory instead of reusing an existing claim", cause: err}
+			return "", &InvalidArgumentError{message: "provision a fresh NFS volume directory instead of reusing an existing claim", cause: err}
 		}
 		return "", err
 	}

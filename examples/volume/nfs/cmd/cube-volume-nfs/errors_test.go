@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/tencentcloud/CubeSandbox/examples/volume/nfs/internal/driver"
 )
 
 func TestHookErrorsHideInternalDetails(t *testing.T) {
@@ -35,6 +37,10 @@ func TestCreateErrorClassification(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			id := "volume-1"
+			if name == "missing-root" {
+				root = filepath.Join(root, "not-mounted")
+			}
+			t.Setenv("CUBE_NFS_CONTROL_ROOT", root)
 			switch name {
 			case "invalid-id":
 				id = "../private"
@@ -43,20 +49,17 @@ func TestCreateErrorClassification(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "claimed":
-				if err := os.MkdirAll(filepath.Join(root, id, dataDirName), 0700); err != nil {
+				if err := os.MkdirAll(filepath.Join(root, id, "data"), 0700); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := claimVolume(root, id); err != nil {
+				if _, err := driver.New(driver.Options{}).Create(context.Background(), driver.CreateParams{VolumeID: id}); err != nil {
 					t.Fatal(err)
 				}
-			case "missing-root":
-				root = filepath.Join(root, "not-mounted")
 			case "invalid-directory":
 				if err := os.WriteFile(filepath.Join(root, id), nil, 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			t.Setenv("CUBE_NFS_CONTROL_ROOT", root)
 			_, err := run(context.Background(), options{op: "create", id: id})
 			if err == nil {
 				t.Fatal("expected registration error")

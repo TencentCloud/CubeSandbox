@@ -1,30 +1,31 @@
 // Copyright (c) 2026 Tencent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// cube-volume-nfs attaches NFS directories through the binary Volume hook.
+// cube-volume-nfs attaches NFS directories through the Volume plugin
+// framework, with two entries sharing one driver core:
+//
+//	binary 协议（CubeMaster/Cubelet fork，每 Hook 一进程）:
+//	    cube-volume-nfs --op <create|destroy|attach|detach> [--<key> <value> ...]
+//	rpc 协议（长驻 gRPC daemon，经 socket_path 连接）:
+//	    cube-volume-nfs serve
+//
+// All hook semantics live in internal/driver; the rpc entry is a thin adapter
+// in internal/grpcsrv.
 package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"os"
-	"os/exec"
-	"path"
-	"path/filepath"
-	"regexp"
-	"strings"
+	"os/signal"
+	"syscall"
 	"time"
-)
 
-var (
-	volumeIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
-	// The path after the colon may be empty for the NFSv4 pseudoroot (server:/).
-	exportPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*:(/[a-zA-Z0-9/_.-]*)$`)
-	unescapeMount = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, "\\")
+	"github.com/tencentcloud/CubeSandbox/examples/volume/nfs/internal/driver"
+	"github.com/tencentcloud/CubeSandbox/examples/volume/nfs/internal/grpcsrv"
 )
 
 type options struct {
@@ -42,6 +43,16 @@ type result struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "serve" {
+		serve()
+		return
+	}
+	cli()
+}
+
+// cli runs one binary-protocol hook: flags in, a single JSON line out
+// (stdout), diagnostics to stderr.
+func cli() {
 	var o options
 	flag.StringVar(&o.op, "op", "", "create, destroy, attach or detach")
 	flag.StringVar(&o.id, "volume-id", "", "CubeSandbox volume ID")
@@ -68,256 +79,54 @@ func main() {
 }
 
 func run(ctx context.Context, o options) (result, error) {
-	if !volumeIDPattern.MatchString(o.id) {
-		return result{}, &invalidArgumentError{message: "invalid NFS volume ID"}
-	}
+	d := driver.New(driver.Options{})
 	switch o.op {
 	case "create":
-		binding, err := claimVolume(os.Getenv("CUBE_NFS_CONTROL_ROOT"), o.id)
+		res, err := d.Create(ctx, driver.CreateParams{VolumeID: o.id})
 		if err != nil {
 			return result{}, err
 		}
-		return result{PrivateData: binding}, nil
+		return result{PrivateData: res.PrivateData}, nil
 	case "destroy":
-		// Leave the external data and its claim together. A new registration
-		// must use an unclaimed directory, even after this record is removed.
-		return result{}, nil
+		return result{}, d.Destroy(ctx, driver.DestroyParams{VolumeID: o.id, PrivateData: o.privateData})
 	case "attach":
-		if !bindingPattern.MatchString(o.privateData) {
-			return result{}, errors.New("NFS volume registration has no valid binding")
+		res, err := d.Attach(ctx, driver.AttachParams{
+			SandboxID:   "",
+			Namespace:   o.namespace,
+			VolumeID:    o.id,
+			RefCount:    o.refCount,
+			BaseDir:     o.baseDir,
+			PrivateData: o.privateData,
+		})
+		if err != nil {
+			return result{}, err
 		}
-		return attach(ctx, o)
+		return result{HostPath: res.HostPath, Metadata: res.Metadata}, nil
 	case "detach":
-		return result{}, detach(ctx, o)
+		var meta map[string]string
+		if err := json.Unmarshal([]byte(o.metadata), &meta); err != nil {
+			return result{}, fmt.Errorf("invalid NFS attachment metadata: %w", err)
+		}
+		return result{}, d.Detach(ctx, driver.DetachParams{
+			Namespace: o.namespace,
+			VolumeID:  o.id,
+			RefCount:  o.refCount,
+			Metadata:  meta,
+		})
 	default:
 		return result{}, fmt.Errorf("unknown hook operation %q", o.op)
 	}
 }
 
-// nfsVersion resolves CUBE_NFS_VERSION: 3, 4, 4.0, 4.1, or 4.2. The default
-// stays 3 so existing deployments keep their protocol and mount semantics.
-// Pinning the version instead of letting mount.nfs negotiate keeps the
-// mountinfo check able to expect one exact filesystem type and option set.
-// Only Attach reads it: Create and Destroy run on CubeMaster where the
-// version is irrelevant, and Detach uses the version recorded at attach time.
-func nfsVersion() (string, error) {
-	switch v := os.Getenv("CUBE_NFS_VERSION"); v {
-	case "":
-		return "3", nil
-	case "4":
-		return "4.0", nil
-	case "3", "4.0", "4.1", "4.2":
-		return v, nil
-	default:
-		return "", fmt.Errorf("CUBE_NFS_VERSION must be 3, 4.0, 4.1 or 4.2 (got %q)", v)
-	}
-}
+// serve runs the rpc entry until SIGINT/SIGTERM.
+func serve() {
+	log.SetPrefix("[cube-volume-nfs-rpc] ")
+	log.SetFlags(0)
 
-// recordedVersion validates the protocol version an attachment was mounted
-// with. Attachments from before this field existed mounted NFSv3, so an
-// absent version defaults to 3 instead of failing the detach.
-func recordedVersion(v string) (string, error) {
-	switch v {
-	case "":
-		return "3", nil
-	case "3", "4.0", "4.1", "4.2":
-		return v, nil
-	default:
-		return "", fmt.Errorf("invalid NFS attachment metadata: unsupported recorded version %q", v)
-	}
-}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-// mountFSType is the filesystem type the kernel registers the mount under.
-// NFSv4.0 and later minors mount as nfs4; v3 mounts as nfs.
-func mountFSType(version string) string {
-	if version == "3" {
-		return "nfs"
+	if err := grpcsrv.Serve(ctx, driver.New(driver.Options{})); err != nil {
+		log.Fatalf("serve: %v", err)
 	}
-	return "nfs4"
-}
-
-// mountOptions pins the protocol version; every other flag is shared.
-func mountOptions(version string) string {
-	return "rw,nosuid,nodev,vers=" + version + ",proto=tcp,hard,fg,retry=0"
-}
-
-func volumeSource(export, id string) (string, error) {
-	server, exportPath, _ := strings.Cut(export, ":")
-	if !exportPattern.MatchString(export) || path.Clean(exportPath) != exportPath {
-		return "", errors.New("CUBE_NFS_EXPORT must be a canonical NFS server:/export path")
-	}
-	// path.Join keeps the spelling canonical for the NFSv4 pseudoroot too:
-	// server:/ plus a volume ID mounts server:/<id> below the export.
-	return server + ":" + path.Join(exportPath, id), nil
-}
-
-func mountPath(base, namespace, id string) (string, error) {
-	if !filepath.IsAbs(base) || filepath.Clean(base) != base || namespace == "" {
-		return "", errors.New("invalid volume base directory or namespace")
-	}
-	ns := sha256.Sum256([]byte(namespace))
-	return filepath.Join(base, fmt.Sprintf("nfs-%x", ns[:8]), id), nil
-}
-
-func attachmentPaths(baseDir, namespace, id string) (base, target, hostPath string, err error) {
-	logical, err := mountPath(filepath.Clean(baseDir), namespace, id)
-	if err != nil {
-		return "", "", "", err
-	}
-	base, err = filepath.EvalSymlinks(baseDir)
-	if err != nil {
-		return "", "", "", fmt.Errorf("resolve Cubelet volume base: %w", err)
-	}
-	target, err = mountPath(base, namespace, id)
-	// mountinfo uses the resolved path. Cubelet checks the returned path
-	// against the configured spelling of its volume base directory.
-	return base, target, filepath.Join(logical, dataDirName), err
-}
-
-func attach(ctx context.Context, o options) (_ result, err error) {
-	version, err := nfsVersion()
-	if err != nil {
-		return result{}, err
-	}
-	source, err := volumeSource(os.Getenv("CUBE_NFS_EXPORT"), o.id)
-	if err != nil {
-		return result{}, err
-	}
-	base, target, hostPath, err := attachmentPaths(o.baseDir, o.namespace, o.id)
-	if err != nil {
-		return result{}, err
-	}
-	mounted, err := verifyMount(target, source, version)
-	if err != nil {
-		return result{}, err
-	}
-	if !mounted {
-		// The manager serializes Attach/Detach. Use namespace-specific
-		// mountpoints because its persisted reference count is namespaced.
-		for _, dir := range []string{filepath.Dir(target), target} {
-			if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-				return result{}, err
-			}
-			if err := requireDirectory(dir); err != nil {
-				return result{}, err
-			}
-		}
-		// Run the NFS helper directly so a timeout stops the helper itself.
-		// The node mount is shared. Cubelet sets read-only on the per-sandbox bind mount.
-		if err := command(ctx, "mount.nfs", source, target, "-o", mountOptions(version)); err != nil {
-			return result{}, err
-		}
-		defer func() {
-			if err != nil {
-				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-				defer cancel()
-				err = errors.Join(err, command(cleanup, "umount", "-i", "--", target))
-			}
-		}()
-		if ok, err := verifyMount(target, source, version); err != nil || !ok {
-			return result{}, errors.Join(errors.New("NFS mount verification failed"), err)
-		}
-	}
-	if err := validateBinding(target, o.privateData); err != nil {
-		return result{}, err
-	}
-	if err := requireDirectory(filepath.Join(target, dataDirName)); err != nil {
-		return result{}, err
-	}
-	return result{HostPath: hostPath, Metadata: map[string]string{"base_dir": base, "source": source, "nfs_vers": version}}, nil
-}
-
-func detach(ctx context.Context, o options) error {
-	return detachWith(ctx, o, verifyMount, command)
-}
-
-func detachWith(ctx context.Context, o options, verify func(string, string, string) (bool, error), unmount func(context.Context, string, ...string) error) error {
-	if o.refCount > 0 {
-		return nil
-	}
-	var meta map[string]string
-	if err := json.Unmarshal([]byte(o.metadata), &meta); err != nil {
-		return fmt.Errorf("invalid NFS attachment metadata: %w", err)
-	}
-	// Detach must unmount what Attach actually mounted, not what the current
-	// environment would mount: a Cubelet may change or drop CUBE_NFS_VERSION
-	// while attachments from the old version are still live.
-	version, err := recordedVersion(meta["nfs_vers"])
-	if err != nil {
-		return err
-	}
-	target, err := mountPath(meta["base_dir"], o.namespace, o.id)
-	if err != nil {
-		return err
-	}
-	// A worker may still need to detach a mount made before bindings were
-	// introduced. Those attachments recorded the data subdirectory as source.
-	volumeDir := meta["source"]
-	if strings.HasSuffix(volumeDir, "/"+o.id+"/"+dataDirName) {
-		volumeDir = strings.TrimSuffix(volumeDir, "/"+dataDirName)
-	}
-	// Recover the export by dropping the ID path component. path.Dir keeps
-	// the NFSv4 pseudoroot intact: TrimSuffix would strip its only slash
-	// together with the ID and leave an invalid "server:" spelling behind.
-	server, exportPath, _ := strings.Cut(volumeDir, ":")
-	export := server + ":" + path.Dir(exportPath)
-	source, err := volumeSource(export, o.id)
-	if err != nil || source != volumeDir {
-		return errors.New("invalid NFS attachment source")
-	}
-	mounted, err := verify(target, meta["source"], version)
-	if err != nil {
-		return err
-	}
-	if mounted {
-		if err := unmount(ctx, "umount", "-i", "--", target); err != nil {
-			return err
-		}
-	}
-	// Remove only the empty local mountpoint. The published data stays in NFS.
-	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove empty NFS mountpoint: %w", err)
-	}
-	return nil
-}
-
-func verifyMount(target, source, version string) (bool, error) {
-	data, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil {
-		return false, err
-	}
-	return matchMount(string(data), target, source, version)
-}
-
-func matchMount(data, target, source, version string) (bool, error) {
-	fstype := mountFSType(version)
-	found := false
-	for line := range strings.Lines(data) {
-		before, after, ok := strings.Cut(line, " - ")
-		left, right := strings.Fields(before), strings.Fields(after)
-		if !ok || len(left) < 6 || len(right) < 3 || unescapeMount.Replace(left[4]) != target {
-			continue
-		}
-		// The pinned version shows up both as the filesystem type (nfs4 for
-		// every 4.x minor) and as the superblock vers= option, so a mount
-		// made with vers=4.0 is never reused when 4.1 was pinned.
-		if found || right[0] != fstype || unescapeMount.Replace(right[1]) != source ||
-			!strings.Contains(","+left[5]+",", ",rw,") ||
-			!strings.Contains(","+right[2]+",", ",rw,") ||
-			!strings.Contains(","+right[2]+",", ",vers="+version+",") {
-			return false, errors.New("NFS mountpoint does not match the expected read-write mount")
-		}
-		found = true
-	}
-	return found, nil
-}
-
-func command(ctx context.Context, binary string, args ...string) error {
-	cmd := exec.CommandContext(ctx, binary, args...)
-	cmd.WaitDelay = time.Second
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s failed: %w (%s)", filepath.Base(binary), err, strings.TrimSpace(string(out)))
-	}
-	return nil
 }

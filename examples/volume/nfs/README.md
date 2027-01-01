@@ -48,6 +48,52 @@ NFSv4 needs only the server's TCP port 2049 from Workers; the `mountd` and portm
 
 NFSv4 maps file ownership through string principals resolved by `rpc.idmapd` on each Worker. A broken idmapd configuration surfaces as `nobody` ownership inside mounted volumes and breaks unprivileged sandbox access; verify uid resolution on every Worker before registering volumes. After an NFSv4 server restart, client I/O blocks for the server's grace period even though the mount stays valid; plan recovery time accordingly.
 
+### RPC mode
+
+The same binary also serves the rpc plugin protocol. `cube-volume-nfs serve` starts a long-running gRPC daemon implementing both `VolumeControllerService` (Create/Destroy, called by CubeMaster) and `VolumePluginService` (Attach/Detach, called by Cubelet) over the shared driver core, so both entries expose identical semantics: claiming, version pinning, mount verification, and attachment metadata recording. Pick one entry per driver name; the binary and rpc entries may also be registered side by side under different names.
+
+The daemon listens on `CUBE_NFS_LISTEN` (a full `unix://` or `tcp://` address, or `host:port`) or `CUBE_NFS_SOCKET` (a plain socket path), defaulting to `/run/cube-volume-nfs.sock`; the value must equal the `socket_path` configured on both sides. `CUBE_NFS_CONTROL_ROOT` (control-plane daemon) and `CUBE_NFS_EXPORT` / `CUBE_NFS_VERSION` (compute daemon) are read from the daemon's environment and fixed for its lifetime; restart the service after changing them.
+
+```yaml
+volume_plugins:
+  - name: nfs
+    type: rpc
+    socket_path: /run/cube-volume-nfs.sock
+```
+
+```toml
+[[plugins."io.cubelet.internal.v1.storage".volume_plugins]]
+  name = "nfs"
+  type = "rpc"
+  socket_path = "/run/cube-volume-nfs.sock"
+```
+
+The framework dials the socket lazily and does not supervise the daemon; run it as a systemd unit or DaemonSet with restart-on-failure. Caller errors keep their public-safe message with gRPC `codes.InvalidArgument`, context cancellations keep their status, and every other failure is reported as a generic internal message while the full detail goes to the daemon's stderr log — mirroring the binary entry's privacy discipline. Deadlines come from the caller; the 20-second hook budget stays specific to the binary entry.
+
+One framework-side classification gap remains for now: CubeMaster's rpc controller driver does not yet translate `codes.InvalidArgument` into its parameter-error type, so until that mapping lands, caller errors from this entry surface as a generic 500 (`130593`) at the CubeAPI layer instead of the binary entry's 400 (`130400` via `error_kind: invalid_argument`). The plugin side of the mapping is complete; closing the gap belongs to the CubeMaster rpc driver.
+
+> **Mount namespace caveat.** The rpc daemon performs kernel NFS mounts in its own mount namespace, while Cubelet always runs in its own separate mount namespace, a slave of the host's shared tree. The daemon must therefore run in the host mount namespace — its mounts then propagate one-way into Cubelet's rslave namespace — or join Cubelet's namespace itself, as the [Volume plugin guide](../../../docs/guide/volume-plugin.md) describes for rpc plugins. The propagation path requires the host's `/` to be a shared mount (the systemd default) and breaks when the daemon's unit hands it a private mount namespace (for example `PrivateMounts=yes`); containerized Cubelet deployments likewise need the daemon and Cubelet to share one namespace or explicit propagation. The binary entry is unaffected because Cubelet forks it directly into its own namespace.
+
+A systemd unit covering a combined control-plane and compute node (a control-plane node needs only `CUBE_NFS_CONTROL_ROOT`; a compute node needs only `CUBE_NFS_EXPORT` and `CUBE_NFS_VERSION`):
+
+```ini
+[Unit]
+Description=CubeSandbox NFS volume plugin (rpc)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/cube-plugins/cube-volume-nfs serve
+Environment=CUBE_NFS_CONTROL_ROOT=/mnt/nfs-volumes
+Environment=CUBE_NFS_EXPORT=nfs.example:/exports/volumes
+Environment=CUBE_NFS_VERSION=4.1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
 ## Register and mount a volume
 
 An explicit volume name is required and must match the provisioned directory name. Use 1 to 128 ASCII letters, digits, underscores, or hyphens. Omitting the name makes CubeMaster generate a UUID, for which no directory has been provisioned. Before registering a volume, provision its `data` directory on the NFS server and assign the intended filesystem permissions. For this example, use `/exports/volumes/session-1/data` and register `session-1`.

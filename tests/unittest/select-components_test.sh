@@ -120,7 +120,7 @@ assert_set "cubelog consumers" \
 
 files=(pkgs/proto/api.proto)
 assert_set "proto consumers" \
-	CubeMaster CubeTemplateCenter cubelet proto volume-cos-rpc volume-juicefs
+	CubeMaster CubeTemplateCenter cubelet proto volume-cos-rpc volume-juicefs volume-nfs
 
 files=(pkgs/sandboxrestart/policy.go)
 assert_set "sandboxrestart consumers" \
@@ -251,7 +251,7 @@ assert_set "makefile plus host and builder" CubeProxy cubelet
 
 files=(Makefile pkgs/proto/api.proto)
 assert_set "makefile plus proto fanout" \
-	CubeMaster CubeTemplateCenter cubelet proto volume-cos-rpc volume-juicefs
+	CubeMaster CubeTemplateCenter cubelet proto volume-cos-rpc volume-juicefs volume-nfs
 
 files=(Makefile pkgs/cubedb/dao/dao.go)
 assert_set "makefile plus cubedb fanout" \
