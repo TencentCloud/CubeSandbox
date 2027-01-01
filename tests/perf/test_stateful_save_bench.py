@@ -34,7 +34,7 @@ class FakeResponse:
     def __exit__(self, *args):
         return False
 
-    def read(self):
+    def read(self, _size=-1):
         return self.text.encode()
 
 
@@ -105,6 +105,9 @@ class StatefulSaveBenchTests(unittest.TestCase):
             "poll_interval": 0.01,
             "ready_timeout": 30.0,
             "setup_timeout": 30.0,
+            "quiet_seconds": 0.01,
+            "quiet_timeout": 1.0,
+            "quiet_poll_interval": 0.01,
             "metrics_url": "http://127.0.0.1:19092/metrics",
             "local_capture_timing_dir": Path("/run/cube-local-capture-timings"),
         }
@@ -126,6 +129,19 @@ cubestor_backend_written_bytes_total_extra 999
         ):
             self.assertEqual(bench.uploaded_bytes("http://127.0.0.1:19092/metrics"), 20)
         self.assertIsNone(bench.uploaded_bytes(""))
+
+    def test_uploaded_bytes_redacts_credentials_on_failure(self):
+        err = io.StringIO()
+        url = "https://user:password@example.test/metrics?token=secret#fragment"
+        with (
+            patch("sys.stderr", err),
+            patch.object(bench.urllib.request, "urlopen", side_effect=OSError("secret detail")),
+        ):
+            self.assertIsNone(bench.uploaded_bytes(url))
+        message = err.getvalue()
+        self.assertIn("https://example.test/metrics", message)
+        for secret in ("user", "password", "token", "secret", "fragment"):
+            self.assertNotIn(secret, message)
 
     def test_uploaded_bytes_rejects_non_http_scheme(self):
         err = io.StringIO()
@@ -374,6 +390,7 @@ cubestor_backend_written_bytes_total_extra 999
                 side_effect=deleted.append,
                 create=True,
             ),
+            patch.object(bench, "wait_backend_quiet", return_value=None),
             patch.object(bench, "prepare_state", side_effect=fake_prepare),
             patch.object(bench, "snapshot_remote_status", return_value="ready"),
             patch.object(bench, "local_capture_timing", side_effect=lambda _dir, _op, snapshot_id="", **_kw: {"operation": "snapshot", "snapshot_id": snapshot_id, "sandbox_id": snapshot_id.removeprefix("snap-"), "request_id": "req", "success": True, "local_capture_ms": 5.0}),
@@ -401,10 +418,11 @@ cubestor_backend_written_bytes_total_extra 999
         with (
             patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
             patch.object(bench.Sandbox, "delete_snapshot", return_value=None, create=True),
+            patch.object(bench, "wait_backend_quiet", return_value=None),
             patch.object(bench, "prepare_state", return_value=None),
             patch.object(bench, "snapshot_remote_status", return_value="ready"),
             patch.object(bench, "local_capture_timing", return_value=None),
-            patch.object(bench, "uploaded_bytes", return_value=None),
+            patch.object(bench, "uploaded_bytes", return_value=500),
             patch("sys.stderr", io.StringIO()),
             self.assertRaisesRegex(RuntimeError, "cleanup failed: kill sb-0"),
         ):
@@ -417,6 +435,7 @@ cubestor_backend_written_bytes_total_extra 999
         stderr = io.StringIO()
         with (
             patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
+            patch.object(bench, "wait_backend_quiet", return_value=None),
             patch.object(bench, "prepare_state", return_value=None),
             patch.object(bench, "uploaded_bytes", side_effect=RuntimeError("primary boom")),
             patch("sys.stderr", stderr),
@@ -424,6 +443,30 @@ cubestor_backend_written_bytes_total_extra 999
         ):
             bench.run_batch(self._args(), "snapshot", 1)
         self.assertIn("WARN: cleanup failed: kill sb-0: kill failed", stderr.getvalue())
+
+    def test_run_batch_settle_failure_still_deletes_snapshot(self):
+        created = []
+        deleted = []
+
+        def fake_create(template, timeout=None, distribution_scope=None):
+            sb = FakeSandbox("sb-0")
+            created.append(sb)
+            return sb
+
+        with (
+            patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
+            patch.object(bench.Sandbox, "delete_snapshot", side_effect=deleted.append, create=True),
+            patch.object(bench, "wait_backend_quiet", return_value=None),
+            patch.object(bench, "prepare_state", return_value=None),
+            patch.object(bench, "wait_remote_ready", side_effect=TimeoutError("timed out")),
+            patch.object(bench, "wait_remote_settled", side_effect=RuntimeError("settle failed")),
+            patch.object(bench, "uploaded_bytes", return_value=500),
+            patch("sys.stderr", io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "snapshot settle snap-sb-0"),
+        ):
+            bench.run_batch(self._args(), "snapshot", 1)
+        self.assertEqual(deleted, ["snap-sb-0"])
+        self.assertTrue(created[0].killed)
 
     def test_run_batch_timed_out_snapshot_waits_for_settle_before_delete(self):
         created = []
@@ -443,6 +486,7 @@ cubestor_backend_written_bytes_total_extra 999
                 side_effect=deleted.append,
                 create=True,
             ),
+            patch.object(bench, "wait_backend_quiet", return_value=None),
             patch.object(bench, "prepare_state", return_value=None),
             patch.object(
                 bench, "wait_remote_ready", side_effect=TimeoutError("timed out")
@@ -452,7 +496,7 @@ cubestor_backend_written_bytes_total_extra 999
                 "wait_remote_settled",
                 side_effect=lambda sid, *_: settled.append(sid),
             ),
-            patch.object(bench, "uploaded_bytes", return_value=None),
+            patch.object(bench, "uploaded_bytes", return_value=500),
             patch("sys.stderr", io.StringIO()),
         ):
             batch = bench.run_batch(self._args(), "snapshot", 1)
@@ -496,6 +540,7 @@ cubestor_backend_written_bytes_total_extra 999
             with (
                 patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
                 patch.object(bench.Sandbox, "connect", create=True) as mock_connect,
+                patch.object(bench, "wait_backend_quiet", return_value=None),
                 patch.object(bench, "prepare_state", return_value=None),
                 patch.object(bench, "pause_remote_status_by_sandbox", side_effect=fake_pause_status) as mock_status,
                 patch.object(bench, "uploaded_bytes", return_value=500),
@@ -527,6 +572,7 @@ cubestor_backend_written_bytes_total_extra 999
                 with (
                     patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
                     patch.object(bench.Sandbox, "delete_snapshot", return_value=None, create=True),
+                    patch.object(bench, "wait_backend_quiet", return_value=None),
                     patch.object(bench, "prepare_state", return_value=None),
                     patch.object(bench, "snapshot_remote_status", return_value="ready"),
                     patch.object(
@@ -561,6 +607,7 @@ cubestor_backend_written_bytes_total_extra 999
 
         with (
             patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
+            patch.object(bench, "wait_backend_quiet", return_value=None),
             patch.object(bench, "prepare_state", side_effect=fake_prepare),
             patch("sys.stderr", io.StringIO()),
         ):
@@ -633,15 +680,16 @@ cubestor_backend_written_bytes_total_extra 999
             {"status": "failed", "failure_kind": "failed"},
             {"status": "timeout", "failure_kind": "timeout"},
         ]
-        result = bench.finish_batch(args, "pause", 3, rows, 400, 100)
-        self.assertFalse(result["complete"])
-        self.assertEqual(
-            (result["success"], result["failed"], result["timed_out"]), (1, 1, 1)
-        )
-        self.assertIsNone(result["api_batch_ms"])
-        self.assertIsNone(result["remote_ready_batch_ms"])
-        self.assertIsNone(result["api_throughput_s"])
-        self.assertIsNone(result["uploaded_bytes"])
+        for before, after in ((400, 100), (100, 400)):
+            result = bench.finish_batch(args, "pause", 3, rows, before, after)
+            self.assertFalse(result["complete"])
+            self.assertEqual(
+                (result["success"], result["failed"], result["timed_out"]), (1, 1, 1)
+            )
+            self.assertIsNone(result["api_batch_ms"])
+            self.assertIsNone(result["remote_ready_batch_ms"])
+            self.assertIsNone(result["api_throughput_s"])
+            self.assertIsNone(result["uploaded_bytes"])
 
     def test_print_row_emits_16_columns_starting_with_numeric_concurrency(self):
         summary = {"avg": None, "p95": None, "max": None}
@@ -686,6 +734,8 @@ cubestor_backend_written_bytes_total_extra 999
                 ["tpl", "--node-ip", "127.0.0.1", "--poll-interval", "nan", "--out", str(out_path)],
                 ["tpl", "--node-ip", "127.0.0.1", "--state-dir", "relative/dir", "--out", str(out_path)],
                 ["tpl", "--node-ip", "127.0.0.1", "--local-capture-timing-dir", "relative/dir", "--out", str(out_path)],
+                ["tpl", "--node-ip", "127.0.0.1", "--metrics-url", "ftp://bad/metrics", "--out", str(out_path)],
+                ["tpl", "--node-ip", "127.0.0.1", "--quiet-seconds", "5", "--quiet-timeout", "2", "--out", str(out_path)],
             ):
                 with (
                     patch("sys.stderr", io.StringIO()),
@@ -715,6 +765,7 @@ cubestor_backend_written_bytes_total_extra 999
             stdout = io.StringIO()
             with (
                 patch.object(bench, "run_batch", return_value=fake_batch),
+                patch.object(bench, "wait_backend_quiet"),
                 patch("sys.stdout", stdout),
                 patch("sys.stderr", io.StringIO()),
             ):
@@ -737,6 +788,137 @@ cubestor_backend_written_bytes_total_extra 999
             self.assertEqual(len(saved["batches"]), 2)
             self.assertIn("finished", saved)
             self.assertFalse(out_path.with_suffix(".json.tmp").exists())
+
+    def test_wait_backend_quiet_resets_window_when_counter_moves(self):
+        clock = [0.0]
+        samples = iter([10, 20, 20, 20])
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with (
+            patch.object(bench, "uploaded_bytes", side_effect=lambda _: next(samples)),
+            patch.object(bench.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(bench.time, "sleep", side_effect=sleep),
+        ):
+            bench.wait_backend_quiet("http://node/metrics", 2.0, 10.0, 1.0)
+        self.assertEqual(clock[0], 3.0)
+
+    def test_main_waits_between_batches_but_not_after_last(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "out.json"
+            summary = {"avg": 1.0, "p95": 1.0, "max": 1.0}
+            fake_batch = {
+                "operation": "snapshot", "concurrency": 1, "success": 1,
+                "failed": 0, "timed_out": 0, "complete": True,
+                "api_latency_ms": summary, "remote_ready_ms": summary,
+                "post_return_wait_ms": summary, "api_batch_ms": 1.0,
+                "remote_ready_batch_ms": 1.0, "api_throughput_s": 1.0,
+                "remote_ready_throughput_s": 1.0, "uploaded_bytes": 1,
+                "local_capture_ms": summary,
+            }
+            with (
+                patch.object(bench, "run_batch", return_value=fake_batch),
+                patch.object(bench, "wait_backend_quiet") as quiet,
+                patch("sys.stdout", io.StringIO()),
+                patch("sys.stderr", io.StringIO()),
+            ):
+                rc = bench.main([
+                    "tpl", "--node-ip", "127.0.0.1", "--concurrency", "1",
+                    "--metrics-url", "", "--quiet-seconds", "0.01",
+                    "--quiet-timeout", "1", "--out", str(out_path),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(quiet.call_count, 1)
+
+    def test_run_batch_rejects_unavailable_or_reset_upload_metric(self):
+        for label, side_effect, pattern in (
+            ("missing before", [None], "unavailable before save batch"),
+            ("missing after", [100, None], "unavailable after save batch"),
+            ("counter reset", [500, 100], "decreased during save batch"),
+        ):
+            with self.subTest(case=label):
+                created = []
+
+                def fake_create(template, timeout=None, distribution_scope=None, created=created):
+                    sb = FakeSandbox("sb-0")
+                    created.append(sb)
+                    return sb
+
+                samples = iter(side_effect)
+                with (
+                    patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
+                    patch.object(bench.Sandbox, "delete_snapshot", return_value=None, create=True),
+                    patch.object(bench, "wait_backend_quiet", return_value=None),
+                    patch.object(bench, "prepare_state", return_value=None),
+                    patch.object(bench, "snapshot_remote_status", return_value="ready"),
+                    patch.object(bench, "local_capture_timing", return_value=None),
+                    patch.object(bench, "uploaded_bytes", side_effect=lambda _, samples=samples: next(samples)),
+                    patch("sys.stderr", io.StringIO()),
+                    self.assertRaisesRegex(RuntimeError, pattern),
+                ):
+                    bench.run_batch(self._args(), "snapshot", 1)
+                self.assertTrue(created[0].killed)
+
+    def test_wait_backend_quiet_fails_fast_on_unavailable_and_times_out(self):
+        with (
+            patch.object(bench, "uploaded_bytes", return_value=None),
+            patch.object(bench.time, "sleep") as sleep,
+            self.assertRaisesRegex(RuntimeError, "unavailable during quiet check"),
+        ):
+            bench.wait_backend_quiet("http://node/metrics", 2.0, 10.0, 1.0)
+        sleep.assert_not_called()
+
+        clock = [0.0]
+        counter = [0]
+
+        def moving(_):
+            counter[0] += 1
+            return counter[0]
+
+        def advance(seconds):
+            self.assertGreaterEqual(seconds, 0.0)
+            clock[0] += seconds
+
+        with (
+            patch.object(bench, "uploaded_bytes", side_effect=moving),
+            patch.object(bench.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(bench.time, "sleep", side_effect=advance),
+            self.assertRaises(TimeoutError),
+        ):
+            bench.wait_backend_quiet("http://node/metrics", 2.0, 3.0, 1.0)
+
+        with patch.object(bench.time, "sleep") as fixed_sleep:
+            bench.wait_backend_quiet("", 5.0, 60.0, 1.0)
+        fixed_sleep.assert_called_once_with(5.0)
+
+    def test_main_redacts_metrics_url_in_saved_config(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "out.json"
+            summary = {"avg": 1.0, "p95": 1.0, "max": 1.0}
+            fake_batch = {
+                "operation": "snapshot", "concurrency": 1, "success": 1,
+                "failed": 0, "timed_out": 0, "complete": True,
+                "api_latency_ms": summary, "remote_ready_ms": summary,
+                "post_return_wait_ms": summary, "api_batch_ms": 1.0,
+                "remote_ready_batch_ms": 1.0, "api_throughput_s": 1.0,
+                "remote_ready_throughput_s": 1.0, "uploaded_bytes": 1,
+                "local_capture_ms": summary,
+            }
+            with (
+                patch.object(bench, "run_batch", return_value=fake_batch),
+                patch.object(bench, "wait_backend_quiet"),
+                patch("sys.stdout", io.StringIO()),
+                patch("sys.stderr", io.StringIO()),
+            ):
+                rc = bench.main([
+                    "tpl", "--node-ip", "127.0.0.1", "--concurrency", "1",
+                    "--metrics-url", "https://user:secret@10.0.0.2:19092/metrics?token=xyz",
+                    "--quiet-seconds", "0.01", "--quiet-timeout", "1", "--out", str(out_path),
+                ])
+            self.assertEqual(rc, 0)
+            saved = json.loads(out_path.read_text())
+            self.assertEqual(saved["config"]["metrics_url"], "https://10.0.0.2:19092/metrics")
 
 
 if __name__ == "__main__":

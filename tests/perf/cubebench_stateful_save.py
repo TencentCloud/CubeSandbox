@@ -23,12 +23,14 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 
@@ -43,6 +45,7 @@ Sandbox = _SDK()
 
 
 MIB = 1024 * 1024
+MAX_METRICS_BYTES = 8 * MIB
 DEFAULT_METRICS_URL = "http://127.0.0.1:19092/metrics"
 DEFAULT_LOCAL_CAPTURE_TIMING_DIR = Path("/run/cube-local-capture-timings")
 UPLOAD_METRIC = "cubestor_backend_written_bytes_total"
@@ -327,6 +330,45 @@ def is_local_node_ip(node_ip: str) -> bool:
         return False
 
 
+def wait_backend_quiet(
+    metrics_url: str,
+    quiet_seconds: float,
+    timeout: float,
+    poll_interval: float,
+) -> None:
+    """Wait until backend writes remain unchanged for a full quiet window."""
+    if not metrics_url:
+        time.sleep(quiet_seconds)
+        return
+    deadline = time.monotonic() + timeout
+    previous = uploaded_bytes(metrics_url)
+    if previous is None:
+        raise RuntimeError("Cubestor written-byte metric unavailable during quiet check")
+    quiet_since = time.monotonic()
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            raise TimeoutError(
+                f"backend writes did not remain idle for {quiet_seconds:g}s "
+                f"within {timeout:g}s"
+            )
+        sleep_s = max(
+            0.0,
+            min(poll_interval, deadline - now, quiet_seconds - (now - quiet_since)),
+        )
+        time.sleep(sleep_s)
+        scrape_started = time.monotonic()
+        current = uploaded_bytes(metrics_url)
+        if current is None:
+            raise RuntimeError("Cubestor written-byte metric unavailable during quiet check")
+        sampled_at = time.monotonic()
+        if current != previous:
+            previous = current
+            quiet_since = sampled_at
+        elif scrape_started - quiet_since >= quiet_seconds:
+            return
+
+
 def resolve_metrics_url(metrics_url: str | None, node_ip: str) -> str:
     """Resolve the Cubestor Prometheus endpoint safely for single- and multi-node runs.
 
@@ -386,33 +428,52 @@ def resolve_local_capture_timing_dir(
     return None
 
 
+def public_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if parsed.port:
+        host += f":{parsed.port}"
+    return urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+
+
 def uploaded_bytes(url: str) -> int | None:
     if not url:
         return None
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         print(
-            f"WARN: unsupported metrics URL {url!r}; only http/https endpoints are allowed",
+            f"WARN: unsupported metrics URL {public_url(url)!r}; only http/https endpoints are allowed",
             file=sys.stderr,
         )
         return None
     try:
         with urllib.request.urlopen(url, timeout=5) as response:
-            body = response.read().decode("utf-8", "replace")
-        total = 0.0
+            raw = response.read(MAX_METRICS_BYTES + 1)
+        if len(raw) > MAX_METRICS_BYTES:
+            raise RuntimeError("metrics response exceeds 8 MiB")
+        body = raw.decode("utf-8", "replace")
+        total = Decimal(0)
         found = False
         for line in body.splitlines():
             match = UPLOAD_SAMPLE_RE.match(line)
             if not match:
                 continue
-            value = float(match.group(1))
-            if not math.isfinite(value):
+            try:
+                value = Decimal(match.group(1))
+            except InvalidOperation:
+                continue
+            if not value.is_finite():
                 continue
             total += value
             found = True
-        return round(total) if found else None
+        return int(total.to_integral_value()) if found else None
     except Exception as exc:  # noqa: BLE001 - metric failures degrade to unavailable
-        print(f"WARN: cannot read upload metric from {url}: {exc}", file=sys.stderr)
+        print(
+            f"WARN: cannot read upload metric from {public_url(url)}: {type(exc).__name__}",
+            file=sys.stderr,
+        )
         return None
 
 
@@ -489,9 +550,17 @@ def summarize(values: list[float]) -> dict:
 
 def save_result(path: Path, result: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(result, indent=2) + "\n")
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(result, stream, indent=2)
+            stream.write("\n")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def run_batch(args, operation: str, concurrency: int) -> dict:
@@ -529,11 +598,20 @@ def run_batch(args, operation: str, concurrency: int) -> dict:
         snapshot_id = row.get("snapshot_id")
         if snapshot_id:
             if row.get("status") != "success":
-                wait_remote_settled(
-                    snapshot_id,
-                    min(args.ready_timeout, SETTLE_CLEANUP_TIMEOUT_S),
-                    args.poll_interval,
-                )
+                try:
+                    wait_remote_settled(
+                        snapshot_id,
+                        min(args.ready_timeout, SETTLE_CLEANUP_TIMEOUT_S),
+                        args.poll_interval,
+                    )
+                except Exception as exc:  # noqa: BLE001 - deletion must still be attempted
+                    row.setdefault("cleanup_errors", []).append(
+                        f"snapshot settle {snapshot_id}: {exc}"
+                    )
+                    print(
+                        f"WARN: cleanup snapshot settle failed for {snapshot_id}: {exc}",
+                        file=sys.stderr,
+                    )
             try:
                 Sandbox.delete_snapshot(snapshot_id)
             except Exception as exc:  # noqa: BLE001 - SDK/cleanup failures must be recorded
@@ -571,9 +649,19 @@ def run_batch(args, operation: str, concurrency: int) -> dict:
                     row["error"] = "batch cancelled because peer setup failed"
             return finish_batch(args, operation, concurrency, rows, None, None)
 
+        # State preparation performs durable writes. Establish a fresh quiet
+        # window after setup so delayed writeback cannot enter the save delta.
+        wait_backend_quiet(
+            args.metrics_url,
+            args.quiet_seconds,
+            args.quiet_timeout,
+            args.quiet_poll_interval,
+        )
         barrier = threading.Barrier(concurrency + 1)
-        metric_before = uploaded_bytes(args.metrics_url)
         metric_started_s = time.monotonic()
+        metric_before = uploaded_bytes(args.metrics_url)
+        if args.metrics_url and metric_before is None:
+            raise RuntimeError("Cubestor written-byte metric unavailable before save batch")
 
         def save(i: int) -> None:
             row, sb = rows[i], sandboxes[i]
@@ -692,6 +780,17 @@ def run_batch(args, operation: str, concurrency: int) -> dict:
 
         metric_after = uploaded_bytes(args.metrics_url)
         metric_finished_s = time.monotonic()
+        if args.metrics_url and metric_after is None:
+            raise RuntimeError("Cubestor written-byte metric unavailable after save batch")
+        if (
+            metric_before is not None
+            and metric_after is not None
+            and metric_after < metric_before
+        ):
+            raise RuntimeError(
+                f"{UPLOAD_METRIC} decreased during save batch "
+                f"({metric_before} -> {metric_after}; counter reset)"
+            )
         return finish_batch(
             args,
             operation,
@@ -767,7 +866,7 @@ def finish_batch(
     )
     delta = (
         after - before
-        if before is not None and after is not None and after >= before
+        if complete and before is not None and after is not None and after >= before
         else None
     )
     api_values = [r["api_latency_ms"] for r in success]
@@ -861,6 +960,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--poll-interval", type=float, default=0.3)
     parser.add_argument("--ready-timeout", type=float, default=600)
     parser.add_argument("--setup-timeout", type=float, default=600)
+    parser.add_argument("--quiet-seconds", type=float, default=5.0)
+    parser.add_argument("--quiet-timeout", type=float, default=60.0)
+    parser.add_argument("--quiet-poll-interval", type=float, default=1.0)
     parser.add_argument(
         "--local-capture-timing-dir",
         default=None,
@@ -886,15 +988,22 @@ def main(argv: list[str] | None = None) -> int:
         or not (args.poll_interval > 0 and math.isfinite(args.poll_interval))
         or not (args.ready_timeout > 0 and math.isfinite(args.ready_timeout))
         or not (args.setup_timeout > 0 and math.isfinite(args.setup_timeout))
+        or not (args.quiet_seconds > 0 and math.isfinite(args.quiet_seconds))
+        or not (args.quiet_timeout >= args.quiet_seconds and math.isfinite(args.quiet_timeout))
+        or not (args.quiet_poll_interval > 0 and math.isfinite(args.quiet_poll_interval))
         or any(c <= 0 for c in args.concurrency)
     ):
         parser.error(
-            "state size, polling interval, timeouts, and concurrency must be finite and positive"
+            "state size, polling/quiet intervals, timeouts, and concurrency must be finite and positive; quiet timeout must cover the quiet interval"
         )
     if not args.state_dir or not args.state_dir.startswith("/"):
         parser.error("--state-dir must be a non-empty absolute path")
 
     args.metrics_url = resolve_metrics_url(args.metrics_url, args.node_ip)
+    if args.metrics_url:
+        parsed_metrics = urllib.parse.urlsplit(args.metrics_url)
+        if parsed_metrics.scheme not in ("http", "https") or not parsed_metrics.hostname:
+            parser.error("--metrics-url must be an HTTP(S) URL with a host or empty")
     try:
         args.local_capture_timing_dir = resolve_local_capture_timing_dir(
             args.local_capture_timing_dir, args.node_ip
@@ -902,24 +1011,39 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    if config.get("metrics_url"):
+        config["metrics_url"] = public_url(config["metrics_url"])
     result = {
         "suite": "stateful-concurrent-save",
         "started": time.strftime("%FT%T%z"),
-        "config": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+        "config": config,
         "batches": [],
     }
     out = Path(args.out)
     rc = 0
+    plans = [
+        (operation, concurrency)
+        for operation in ("snapshot", "pause")
+        for concurrency in args.concurrency
+    ]
     try:
-        for operation in ("snapshot", "pause"):
-            for concurrency in args.concurrency:
-                print(f"RUN: {operation} concurrency={concurrency}", file=sys.stderr)
-                batch = run_batch(args, operation, concurrency)
-                result["batches"].append(batch)
-                save_result(out, result)
-                print_row(batch)
-                if not batch["complete"]:
-                    rc = 1
+        for index, (operation, concurrency) in enumerate(plans):
+            print(f"RUN: {operation} concurrency={concurrency}", file=sys.stderr)
+            batch = run_batch(args, operation, concurrency)
+            result["batches"].append(batch)
+            save_result(out, result)
+            print_row(batch)
+            if not batch["complete"]:
+                rc = 1
+            if index + 1 < len(plans):
+                print("WAIT: establishing backend performance-idle window", file=sys.stderr)
+                wait_backend_quiet(
+                    args.metrics_url,
+                    args.quiet_seconds,
+                    args.quiet_timeout,
+                    args.quiet_poll_interval,
+                )
     finally:
         result["finished"] = time.strftime("%FT%T%z")
         save_result(out, result)

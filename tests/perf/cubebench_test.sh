@@ -81,6 +81,32 @@ trap 'rm -rf "$tmp_root"' EXIT
 ) 2>/dev/null
 printf 'PASS: template backend reporting\n'
 
+# Cubestor must be selected only through the explicit workload opt-in; default
+# 3.2-4.6 runs retain the normal template backend while 4.7-4.9 require it.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	tpl_args="${tmp_root}/create_tpl_args.txt"
+	cubemaster() {
+		printf '%s\n' "$@" >"$tpl_args"
+		printf '{"job":{"template_id":"tpl-123"}}\n'
+	}
+	CUBE_BENCH_USE_CUBESTOR=0
+	tpl_id="$(create_tpl "img:default")"
+	[ "$tpl_id" = "tpl-123" ] || exit 1
+	if grep -Fxq -- '--backend' "$tpl_args"; then
+		printf 'FAIL: create_tpl should not pass --backend by default\n' >&2
+		exit 1
+	fi
+	CUBE_BENCH_USE_CUBESTOR=1
+	tpl_id="$(create_tpl "img:cubestor")"
+	[ "$tpl_id" = "tpl-123" ] || exit 1
+	grep -Fxq -- '--backend' "$tpl_args" || exit 1
+	grep -Fxq -- 'cubestor' "$tpl_args" || exit 1
+)
+printf 'PASS: opt-in Cubestor template backend\n'
+
+
 # Args: dir online present then one "cpu:package:core_cpus_list" per on-line CPU.
 make_cpu_sysfs() {
 	local dir="$1" online="$2" present="$3" spec cpu pkg core
@@ -249,6 +275,67 @@ printf 'PASS: missing sysfs lscpu fallback report\n'
 
 # ---- Section 4.7 stateful concurrent save integration checks ----
 
+for wsec in 4.7 4.8 4.9; do
+	err_msg="$(parse_sections "$wsec" 2>&1)" && {
+		printf 'FAIL: workload section %s should be disabled by default\n' "$wsec" >&2
+		exit 1
+	}
+	case "$err_msg" in
+	*"requires both --has-workload and --use-cubestor"*) ;;
+	*)
+		printf 'FAIL: unexpected error for disabled workload section %s: %s\n' "$wsec" "$err_msg" >&2
+		exit 1
+		;;
+	esac
+done
+case " $(parse_sections 4) " in
+*" 4.7 "* | *" 4.8 "* | *" 4.9 "*)
+	printf 'FAIL: chapter 4 should omit workload sections by default\n' >&2
+	exit 1
+	;;
+esac
+# Mismatched --has-workload / --use-cubestor flags must exit non-zero before running.
+if bash "${SCRIPT_DIR}/cubebench.sh" run --has-workload 4.7 >/dev/null 2>&1; then
+	printf 'FAIL: --has-workload without --use-cubestor must fail\n' >&2
+	exit 1
+fi
+if bash "${SCRIPT_DIR}/cubebench.sh" run --use-cubestor 4.7 >/dev/null 2>&1; then
+	printf 'FAIL: --use-cubestor without --has-workload must fail\n' >&2
+	exit 1
+fi
+# performance_reset must fail immediately if a sandbox appears during the quiet wait.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	env_reset() { return 0; }
+	get_sandbox_count() { printf '1\n'; }
+	wait_sandboxes_gone() {
+		printf 'FAIL: performance_reset must not wait_sandboxes_gone on post-quiet contamination\n' >&2
+		return 0
+	}
+	CUBE_BENCH_QUIET_SECONDS=0.01
+	CUBE_BENCH_QUIET_TIMEOUT=1
+	CUBE_BENCH_QUIET_POLL_INTERVAL=0.01
+	SECTION_FAIL_REASON=""
+	if performance_reset "" >/dev/null 2>&1; then
+		printf 'FAIL: performance_reset should fail when SANDBOX_COUNT != 0 after quiet window\n' >&2
+		exit 1
+	fi
+	case "$SECTION_FAIL_REASON" in
+	*"cluster changed while establishing the performance-idle window"*) ;;
+	*)
+		printf 'FAIL: unexpected SECTION_FAIL_REASON: %s\n' "$SECTION_FAIL_REASON" >&2
+		exit 1
+		;;
+	esac
+	get_sandbox_count() { printf '0\n'; }
+	if ! performance_reset "" >/dev/null 2>&1; then
+		printf 'FAIL: performance_reset should succeed when cluster stays empty\n' >&2
+		exit 1
+	fi
+)
+printf 'PASS: workload opt-in gating and performance_reset post-check\n'
+CUBE_BENCH_WORKLOAD_ENABLED=1
 if [ "$(parse_sections 4.7)" != "4.7" ]; then
 	printf 'FAIL: parse_sections 4.7\n' >&2
 	exit 1
@@ -311,6 +398,7 @@ printf 'PASS: section 4.7 fails fast without node IP\n'
 
 	prepare_snapshot_bench() { return 0; }
 	env_reset() { return 0; }
+	performance_reset() { env_reset; }
 	require_cmds() { return 0; }
 	docker() { return 0; }
 	python() {
@@ -358,6 +446,7 @@ printf 'PASS: section 4.7 partial report and dotted output path\n'
 
 	prepare_snapshot_bench() { return 0; }
 	env_reset() { return 0; }
+	performance_reset() { env_reset; }
 	require_cmds() { return 0; }
 	docker() { return 0; }
 	python() {
@@ -459,7 +548,24 @@ printf 'PASS: sections 4.8 and 4.9 registration\n'
 		exit 1
 	fi
 
+	# Unknown source/target absent from CUBE_NODES must fail fast.
+	CUBE_BENCH_ALLOW_SAME_NODE="0"
+	CUBE_BENCH_TARGET_NODE="unlisted-node"
+	SECTION_FAIL_REASON=""
+	if section_4_8; then
+		printf 'FAIL: section_4_8 should reject node absent from CUBE_NODES\n' >&2
+		exit 1
+	fi
+	case "$SECTION_FAIL_REASON" in
+	*"resolve through CUBE_NODES"*) ;;
+	*)
+		printf 'FAIL: unexpected SECTION_FAIL_REASON for unlisted node: %s\n' "$SECTION_FAIL_REASON" >&2
+		exit 1
+		;;
+	esac
+
 	# Explicit same-node mode (including aliases) passes validation and proceeds.
+	CUBE_BENCH_ALLOW_SAME_NODE="1"
 	CUBE_BENCH_TARGET_NODE="local-alias"
 	prepare_snapshot_bench() { prep_called=$((prep_called + 1)); return 1; }
 	SECTION_FAIL_REASON=""
@@ -499,6 +605,7 @@ printf 'PASS: sections 4.8 and 4.9 same-node precondition handling\n'
 
 	prepare_snapshot_bench() { return 0; }
 	env_reset() { return 0; }
+	performance_reset() { env_reset; }
 	require_cmds() { return 0; }
 	python() {
 		printf '%s\n' "$@" >>"$args_log"
@@ -511,7 +618,7 @@ printf 'PASS: sections 4.8 and 4.9 same-node precondition handling\n'
 			esac
 			shift
 		done
-		if [ "$res" = "memory" ] && [ "$conc" = "16" ]; then
+		if [ "$res" = "memory" ] && [ "$conc" = "8" ]; then
 			return 1
 		fi
 		printf '%s %s %s 25 512 128 100.000 10.000 20.000 100.000 134217728 200.000 1.500\n' "$conc" "$mode" "$res"
@@ -532,7 +639,40 @@ printf 'PASS: sections 4.8 and 4.9 same-node precondition handling\n'
 		exit 1
 	fi
 	assert_report_line '| 1 | multi | disk | 25 | 512 | 128 | 100.000 | 10.000 | 20.000 | 100.000 | 134217728 | 200.000 | 1.500 |' "$OUTPUT_MD" || exit 1
-	assert_report_line '> Partial: 1 of 10 tier(s) failed; the rows above are incomplete, see the terminal output.' "$OUTPUT_MD" || exit 1
+	assert_report_line '> Partial: 1 of 8 tier(s) failed; the rows above are incomplete, see the terminal output.' "$OUTPUT_MD" || exit 1
+	if grep -Eq -- '-multi-(disk|memory)-c16\.json' "$args_log"; then
+		printf 'FAIL: section 4.8 must not run concurrency 16\n' >&2
+		exit 1
+	fi
+	assert_report_line "${s48_dir}/report-cross-resume-multi-memory-c8.json" "$args_log" || exit 1
+	# Verify all 8 tiers use strictly disjoint per-sandbox seed ranges (seed .. seed + concurrency - 1).
+	"${PYTHON_BIN}" - "$args_log" <<'PYEOF' || exit 1
+import sys
+lines = [line.strip() for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+used = set()
+tiers = 0
+i = 0
+while i < len(lines):
+    if lines[i].endswith("bench_cross_node_resume.py"):
+        conc = seed = None
+        j = i + 1
+        while j < len(lines) and not lines[j].endswith("bench_cross_node_resume.py"):
+            if lines[j] == "--concurrency":
+                conc = int(lines[j + 1])
+            elif lines[j] == "--seed":
+                seed = int(lines[j + 1])
+            j += 1
+        assert conc is not None and seed is not None, (conc, seed)
+        tier_seeds = set(range(seed, seed + conc))
+        overlap = used & tier_seeds
+        assert not overlap, f"overlapping seeds across 4.8 tiers: {overlap}"
+        used |= tier_seeds
+        tiers += 1
+        i = j
+    else:
+        i += 1
+assert tiers == 8, f"expected 8 tiers, got {tiers}"
+PYEOF
 	assert_report_line "> Per-tier monotonic timestamps, scrape overheads, storage/TCP-connect probes, and checksums are stored in \`${s48_dir}/report-cross-resume-multi-*.json\`. The backend-byte value is a target-node-wide Cubestor counter delta and requires an otherwise idle target node." "$OUTPUT_MD" || exit 1
 )
 printf 'PASS: section 4.8 cross-node partial report and persistent JSON path\n'
@@ -564,6 +704,7 @@ printf 'PASS: section 4.8 cross-node partial report and persistent JSON path\n'
 
 	prepare_snapshot_bench() { return 0; }
 	env_reset() { return 0; }
+	performance_reset() { env_reset; }
 	require_cmds() { return 0; }
 	python() {
 		printf '%s\n' "$@" >>"$args_log"
@@ -616,6 +757,7 @@ printf 'PASS: section 4.8 same-node baseline report and JSON path\n'
 
 	prepare_snapshot_bench() { return 0; }
 	env_reset() { return 0; }
+	performance_reset() { env_reset; }
 	require_cmds() { return 0; }
 	python() { printf '%s\n' "$@" >>"$args_log"; return 1; }
 
@@ -746,6 +888,7 @@ printf 'PASS: density stall classification and small cap handling\n'
 
 # shellcheck disable=SC2031 # PYTHON_BIN was only overridden inside a test subshell.
 "${PYTHON_BIN:-python3}" -m unittest \
+	"${SCRIPT_DIR}/test_cubebench_quiesce_bench.py" \
 	"${SCRIPT_DIR}/test_stateful_save_bench.py" \
 	"${SCRIPT_DIR}/test_cross_node_resume_bench.py" \
 	"${SCRIPT_DIR}/../../examples/snapshot-rollback-clone/test_bench_concurrency.py"

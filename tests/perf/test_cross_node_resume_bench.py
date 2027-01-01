@@ -38,7 +38,7 @@ class FakeResponse:
     def __exit__(self, *args):
         return False
 
-    def read(self) -> bytes:
+    def read(self, _size=-1) -> bytes:
         return self.text.encode()
 
 
@@ -130,6 +130,13 @@ cubestor_backend_read_bytes_total_extra 9999
         self.assertNotIn("secret", str(ctx.exception))
         self.assertNotIn("pw", str(ctx.exception))
 
+        oversized = "x" * (bench.MAX_METRICS_BYTES + 1)
+        with (
+            patch.object(bench.urllib.request, "urlopen", return_value=FakeResponse(oversized)),
+            self.assertRaisesRegex(RuntimeError, "exceeds 8 MiB"),
+        ):
+            bench.metric_value("http://user:pw@10.0.0.2:19092/metrics?sig=secret")
+
     def test_target_only_records_before_isolate_uses_node_id_and_restores_on_failure(self):
         node_table = (
             "NODE_ID  NODE_IP   INSTANCE_TYPE  MACHINE_TYPE  ZONE  CPU_TYPE  HEALTHY  SCHEDULING_DISABLED  HOST_STATUS\n"
@@ -158,6 +165,86 @@ cubestor_backend_read_bytes_total_extra 9999
         # Even though isolate failed on node-1, node-1 was recorded first and unisolated in finally.
         self.assertEqual(calls[1][-2:], ["isolate", "node-1"])
         self.assertEqual(calls[2][-2:], ["unisolate", "node-1"])
+
+    def test_target_only_preserves_primary_failure_when_restore_fails(self):
+        node_table = (
+            "NODE_ID NODE_IP TYPE MT ZONE CPU HEALTHY SCHEDULING_DISABLED STATUS\n"
+            "node-1 10.0.0.1 cubebox - z x86 true false online\n"
+            "node-2 10.0.0.2 cubebox - z x86 true false online\n"
+        )
+
+        def fake_control(argv):
+            if argv[-2:] == ["node", "list"]:
+                return node_table
+            if argv[-2:] == ["unisolate", "node-1"]:
+                raise RuntimeError("restore failed")
+            return "ok"
+
+        stderr = io.StringIO()
+        with (
+            patch.object(bench, "control", side_effect=fake_control),
+            patch.object(bench, "isolated_ips", side_effect=[{"10.0.0.1"}, set()]),
+            patch("sys.stderr", stderr),
+            self.assertRaisesRegex(RuntimeError, "benchmark failed"),
+            bench.target_only(
+                "10.0.0.2", {"c1": "10.0.0.1", "c2": "10.0.0.2"}, True
+            ),
+        ):
+            raise RuntimeError("benchmark failed")
+        self.assertIn("failed to restore node isolation", stderr.getvalue())
+
+    def test_target_only_isolation_and_restore_convergence_timeouts(self):
+        node_table = (
+            "NODE_ID NODE_IP TYPE MT ZONE CPU HEALTHY SCHEDULING_DISABLED STATUS\n"
+            "node-1 10.0.0.1 cubebox - z x86 true false online\n"
+            "node-2 10.0.0.2 cubebox - z x86 true false online\n"
+        )
+        calls: list[list[str]] = []
+
+        def fake_control(argv):
+            calls.append(argv)
+            if argv[-2:] == ["node", "list"]:
+                return node_table
+            return "ok"
+
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        # Isolation never converges -> raises and still restores node-1.
+        with (
+            patch.object(bench, "control", side_effect=fake_control),
+            patch.object(bench, "isolated_ips", return_value=set()),
+            patch.object(bench.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(bench.time, "sleep", side_effect=sleep),
+            self.assertRaisesRegex(RuntimeError, "node isolation did not converge"),
+            bench.target_only("10.0.0.2", {"c1": "10.0.0.1", "c2": "10.0.0.2"}, True),
+        ):
+            pass
+        self.assertIn(["unisolate", "node-1"], [c[-2:] for c in calls])
+
+        # Restore never converges -> raises when primary body succeeded.
+        clock[0] = 0.0
+        with (
+            patch.object(bench, "control", side_effect=fake_control),
+            patch.object(bench, "isolated_ips", return_value={"10.0.0.1"}),
+            patch.object(bench.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(bench.time, "sleep", side_effect=sleep),
+            self.assertRaisesRegex(RuntimeError, "restored isolation did not converge"),
+            bench.target_only(
+                "10.0.0.2", {"c1": "10.0.0.1", "c2": "10.0.0.2"}, True
+            ),
+        ):
+            pass
+
+        # Target node absent from cubeopscli node list must fail before isolating anything.
+        with (
+            patch.object(bench, "control", return_value=node_table),
+            self.assertRaisesRegex(ValueError, "absent from cubeopscli node list"),
+            bench.target_only("10.0.0.9", {"c1": "10.0.0.1", "c9": "10.0.0.9"}, True),
+        ):
+            pass
 
     def test_target_only_rejects_disallowed_already_isolated_and_unlisted_active_nodes(self):
         nodes = {"c1": "10.0.0.1", "c2": "10.0.0.2"}
@@ -317,6 +404,7 @@ cubestor_backend_read_bytes_total_extra 9999
             ["--mode", "multi", "--resource", "disk", "--concurrency", "1", "--remote-ready-timeout", "0", *base],
             ["--mode", "multi", "--resource", "disk", "--concurrency", "1", "--remote-ready-timeout", "nan", *base],
             ["--mode", "multi", "--resource", "disk", "--concurrency", "1", "--seed", "-1", *base],
+            ["--mode", "multi", "--resource", "disk", "--concurrency", "2", "--seed", str(bench.MAX_UINT64), *base],
             ["--mode", "multi", "--resource", "disk", "--concurrency", "1", "--metrics-url", "file:///etc/passwd", *base[0:-6], "--storage-url", "https://s/p", "--target-ssh", "root@10.0.0.2", "--allow-node-isolation"],
         ):
             with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as ctx:
@@ -324,6 +412,14 @@ cubestor_backend_read_bytes_total_extra 9999
                 a2 = p2.parse_args(bad_extra)
                 bench.validate_args(p2, a2)
             self.assertEqual(ctx.exception.code, 2)
+
+        # --storage-url defaults to CUBE_BENCH_STORAGE_URL when omitted from argv.
+        no_storage_flag = [x for x in base if x not in ("--storage-url", "https://storage.example.test/probe")]
+        with patch.dict(os.environ, {"CUBE_BENCH_STORAGE_URL": "https://env.example.test/probe"}):
+            p_env = bench.parser()
+            a_env = p_env.parse_args(["--mode", "multi", "--resource", "disk", "--concurrency", "1", *no_storage_flag])
+            bench.validate_args(p_env, a_env)
+            self.assertEqual(a_env.storage_url, "https://env.example.test/probe")
 
     def test_run_same_node_requires_opt_in_and_accepts_aliases_with_it(self):
         common = [
@@ -455,6 +551,14 @@ cubestor_backend_read_bytes_total_extra 9999
                     patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
                     patch.object(bench.Sandbox, "connect", side_effect=fake_connect, create=True),
                     patch.object(bench, "control", side_effect=fake_control),
+                    patch.object(
+                        bench,
+                        "isolated_ips",
+                        side_effect=[
+                            {"10.0.0.1" if target_ip == "10.0.0.2" else "10.0.0.2"},
+                            set(),
+                        ],
+                    ),
                     patch.object(bench, "metric_value", side_effect=lambda _, samples=metric_samples: next(samples)),
                     patch.object(bench, "target_probes", return_value=probe_result),
                     patch.object(bench.time, "sleep", return_value=None),
@@ -532,6 +636,7 @@ cubestor_backend_read_bytes_total_extra 9999
             patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
             patch.object(bench.Sandbox, "connect", side_effect=fake_connect, create=True),
             patch.object(bench, "control", side_effect=lambda argv: node_table if argv[-2:] == ["node", "list"] else "ok"),
+            patch.object(bench, "isolated_ips", side_effect=[{"10.0.0.1"}, set()]),
             patch.object(bench, "metric_value", side_effect=lambda _: next(metric_samples)),
             patch.object(bench, "target_probes", return_value=probe_result),
             patch.object(bench.time, "sleep", return_value=None),
@@ -583,6 +688,7 @@ cubestor_backend_read_bytes_total_extra 9999
             patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
             patch.object(bench.Sandbox, "connect", side_effect=lambda sandbox_id, **kwargs: created[0], create=True),
             patch.object(bench, "control", side_effect=lambda argv: node_table if argv[-2:] == ["node", "list"] else "ok"),
+            patch.object(bench, "isolated_ips", side_effect=[{"10.0.0.1"}, set()]),
             patch.object(bench, "metric_value", side_effect=[(10, 1, 2), (20, 3, 4)]),
             patch.object(bench, "target_probes", return_value=probe_result),
             patch.object(bench.time, "sleep", return_value=None),
@@ -598,6 +704,7 @@ cubestor_backend_read_bytes_total_extra 9999
             patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
             patch.object(bench.Sandbox, "connect", side_effect=lambda sandbox_id, **kwargs: created[-1], create=True),
             patch.object(bench, "control", side_effect=lambda argv: node_table if argv[-2:] == ["node", "list"] else "ok"),
+            patch.object(bench, "isolated_ips", side_effect=[{"10.0.0.1"}, set()]),
             patch.object(bench, "metric_value", side_effect=[(20, 1, 2), (10, 3, 4)]),
             patch.object(bench, "target_probes", return_value=probe_result),
             patch.object(bench.time, "sleep", return_value=None),
@@ -650,14 +757,34 @@ cubestor_backend_read_bytes_total_extra 9999
             self.assertEqual(len(cols), 13)
             self.assertEqual(cols[:4], ["1", "range", "disk", "10"])
 
+    def test_install_helper_requires_prebuilt_and_probes_protocol(self):
+        result = types.SimpleNamespace(exit_code=0, stdout="", stderr="")
+        commands = FakeCommands(lambda cmd, timeout: result)
+        bench.install_helper(types.SimpleNamespace(commands=commands))
+        self.assertEqual(len(commands.seen), 1)
+        script, timeout = commands.seen[0]
+        self.assertEqual(timeout, 30)
+        self.assertIn(bench.HELPER_PATH, script)
+        self.assertIn('[ "$rc" -eq 2 ]', script)
+        self.assertNotIn("command -v cc", script)
+        self.assertNotIn("base64", script)
+
+    def test_install_helper_missing_prebuilt_fails(self):
+        result = types.SimpleNamespace(exit_code=127, stdout="", stderr="missing")
+        commands = FakeCommands(lambda cmd, timeout: result)
+        with self.assertRaisesRegex(
+            RuntimeError, "prebuilt helper.*missing or protocol-incompatible.*missing"
+        ):
+            bench.install_helper(types.SimpleNamespace(commands=commands))
+        self.assertEqual(len(commands.seen), 1)
+
     @unittest.skipUnless(shutil.which("cc"), "C compiler not installed")
     def test_c_helper_compiles_cleanly_and_verifies_memory_workload(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            src = Path(tmpdir) / "helper.c"
+            src = Path(__file__).with_name("cube-resume-workload.c")
             binary = Path(tmpdir) / "helper"
             sock = Path(tmpdir) / "workload.sock"
             data_file = Path(tmpdir) / "unused.bin"
-            src.write_text(bench.HELPER_C)
 
             compile_proc = subprocess.run(
                 ["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(binary), str(src)],
@@ -688,6 +815,11 @@ cubestor_backend_read_bytes_total_extra 9999
                         self.assertIsNone(server.poll(), "helper exited unexpectedly")
                         time.sleep(0.02)
                     self.assertTrue(sock.exists(), "socket did not appear")
+                    self.assertEqual(sock.stat().st_mode & 0o777, 0o600)
+
+                    # No-arg protocol probe must exit 2.
+                    probe = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
+                    self.assertEqual(probe.returncode, 2)
 
                     # Sequential and deterministic random reads should succeed with repeatable checksums.
                     seq = subprocess.run(
@@ -732,14 +864,15 @@ cubestor_backend_read_bytes_total_extra 9999
                     )
                     self.assertEqual(zero_req.returncode, 1)
 
-                    bad_seed = subprocess.run(
-                        [str(binary), "client", str(sock), "memory", "random", str(4096), str(256 * 1024), "9999"],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    self.assertEqual(bad_seed.returncode, 1)
-                    self.assertIn("ERROR", bad_seed.stdout)
+                    for bad_seed_style in ("random", "sequential"):
+                        bad_seed = subprocess.run(
+                            [str(binary), "client", str(sock), "memory", bad_seed_style, str(4096), str(256 * 1024), "9999"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(bad_seed.returncode, 1)
+                        self.assertIn("ERROR", bad_seed.stdout)
                 finally:
                     server.terminate()
                     server.wait(timeout=5)
