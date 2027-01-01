@@ -146,3 +146,26 @@ func TestIsShimGonePauseSnapshot(t *testing.T) {
 	require.False(t, isShimGonePauseSnapshot(statusCreating))
 	require.False(t, isShimGonePauseSnapshot(""))
 }
+
+func TestCompleteDoesNotOverwritePluginVolumeIDsWithNull(t *testing.T) {
+	db := setupPauseDeleteTest(t)
+	ctx := t.Context()
+
+	snapID, err := Begin(ctx, "sb-vol", "node-1", "10.0.0.1", "cubebox", "xfs")
+	require.NoError(t, err)
+
+	// Completing with nil volume IDs must not write JSON "null".
+	require.NoError(t, Complete(ctx, "sb-vol", snapID, "node-1", "10.0.0.1", "cubebox", nil))
+	var raw string
+	require.NoError(t, db.Table(constants.PauseSnapshotTableName).
+		Select("plugin_volume_ids").Where("snapshot_id = ?", snapID).Scan(&raw).Error)
+	require.NotEqual(t, "null", raw)
+	require.Empty(t, raw)
+
+	// Completing with explicit volume IDs persists them; a subsequent Complete with nil preserves them.
+	require.NoError(t, Complete(ctx, "sb-vol", snapID, "node-1", "10.0.0.1", "cubebox", []string{"vol-a", "vol-b"}))
+	require.NoError(t, Complete(ctx, "sb-vol", snapID, "node-1", "10.0.0.1", "cubebox", nil))
+	rec, err := GetBySandbox(ctx, "sb-vol")
+	require.NoError(t, err)
+	require.Equal(t, []string{"vol-a", "vol-b"}, rec.PluginVolumeIDs)
+}
