@@ -9418,10 +9418,19 @@ fn cubestor_nvme_namespaces() -> Vec<NvmeNamespace> {
 }
 
 fn cubestor_nvme_namespaces_for(listen: Option<&str>) -> Vec<NvmeNamespace> {
+    scan_nvme_namespaces(Path::new("/sys/class"), listen, None)
+}
+
+fn scan_nvme_namespaces(
+    sys_class: &Path,
+    listen: Option<&str>,
+    wanted: Option<&str>,
+) -> Vec<NvmeNamespace> {
     let mut found = Vec::new();
-    let Ok(controllers) = fs::read_dir("/sys/class/nvme") else {
+    let Ok(controllers) = fs::read_dir(sys_class.join("nvme")) else {
         return found;
     };
+    let blocks = sys_class.join("block");
     for controller in controllers.flatten() {
         let dir = controller.path();
         let Some(ctrl_name) = dir.file_name().and_then(|name| name.to_str()) else {
@@ -9437,6 +9446,10 @@ fn cubestor_nvme_namespaces_for(listen: Option<&str>) -> Vec<NvmeNamespace> {
         let Some(export) = cubestor::frontend::nvme::export_from_nqn(nqn) else {
             continue;
         };
+        // Avoid reading address and namespace attributes of unrelated controllers.
+        if wanted.is_some_and(|name| name != export) {
+            continue;
+        }
         if let Some(listen) = listen {
             let Ok(address) = fs::read_to_string(dir.join("address")) else {
                 continue;
@@ -9456,7 +9469,7 @@ fn cubestor_nvme_namespaces_for(listen: Option<&str>) -> Vec<NvmeNamespace> {
             if !is_nvme_namespace(devname) {
                 continue;
             }
-            let block = Path::new("/sys/class/block").join(devname);
+            let block = blocks.join(devname);
             let sectors = read_sysfs_u64(&block.join("size")).unwrap_or(0);
             let blocksize = read_sysfs_u64(&block.join("queue/logical_block_size")).unwrap_or(512);
             let readonly = read_sysfs_u64(&block.join("ro")).unwrap_or(0) != 0;
@@ -11884,12 +11897,16 @@ fn cmd_detach(args: &[String]) {
             }
         }
     }
-    let namespaces = cubestor_nvme_namespaces();
-    let selected: Vec<&NvmeNamespace> = if unix.is_none() {
-        namespaces.iter().filter(|ns| ns.name == want).collect()
+    let namespaces = if unix.is_none() {
+        scan_nvme_namespaces(
+            Path::new("/sys/class"),
+            default_nvme_listen().as_deref(),
+            Some(want),
+        )
     } else {
         Vec::new()
     };
+    let selected: Vec<_> = namespaces.iter().collect();
     let ublk_detached = if should_handle_ublk_listen(unix) {
         detach_ublk_by_name(want, unix, local_dir, light)
     } else {
@@ -15553,6 +15570,35 @@ end
         assert!(!overview_text().contains("--frontend"));
         assert!(!overview_text().contains("following [backend]"));
         assert!(!overview_text().contains("following [frontend]"));
+    }
+
+    #[test]
+    fn nvme_named_scan_keeps_all_exact_matches_at_the_requested_endpoint() {
+        let root = env::temp_dir().join(format!("nvme-scan-{}-{}", process::id(), mono_ns()));
+        for (id, name, port) in [
+            (0, "disk", 4420),
+            (1, "disk-old", 4420),
+            (2, "disk", 4421),
+            (3, "disk", 4420),
+        ] {
+            let dir = root.join(format!("nvme/nvme{id}"));
+            fs::create_dir_all(dir.join(format!("nvme{id}n1"))).unwrap();
+            let nqn = cubestor::frontend::nvme::nqn_for_export(name).unwrap();
+            fs::write(dir.join("subsysnqn"), format!("{nqn}\n")).unwrap();
+            fs::write(
+                dir.join("address"),
+                format!("traddr=127.0.0.1,trsvcid={port}\n"),
+            )
+            .unwrap();
+        }
+        let listen = Some("127.0.0.1:4420");
+        let matches = scan_nvme_namespaces(&root, listen, Some("disk"));
+        let devices: Vec<_> = matches.iter().map(|ns| ns.device.as_str()).collect();
+        assert_eq!(devices, ["/dev/nvme0n1", "/dev/nvme3n1"]);
+        assert!(scan_nvme_namespaces(&root, listen, Some("missing")).is_empty());
+        assert_eq!(scan_nvme_namespaces(&root, listen, None).len(), 3);
+        assert_eq!(scan_nvme_namespaces(&root, None, Some("disk")).len(), 3);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
