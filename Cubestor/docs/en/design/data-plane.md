@@ -43,8 +43,17 @@ write / write-zeroes
 
 read / extent query
   volume metadata read lock → parent read lock when needed
-  aligned shared read:
-    pin shared handle → release metadata read lock → rate limit and read → reacquire lock
+  local / parent follow read (aligned or single-page):
+    snapshot local/parent handles (and expected CRCs if verifying)
+      → release metadata read lock (keep page read locks if held)
+      → local rate limit, fstat/pread, and CRC check
+      → briefly reacquire metadata read lock (page_locks → inner → base) only to
+        deactivate an unlinked parent or to resolve subsequent runs
+  shared read (aligned or single-page):
+    pin shared handle → release metadata read lock (and page read locks)
+      → rate limit, read, and CRC check
+      → reacquire page read locks (if needed) and metadata read lock only when
+        subsequent runs remain
 
 flush
   record the round and release the gate
@@ -52,7 +61,7 @@ flush
     → write and sync without holding that lock
 ```
 
-Aligned local writes hold page stripes across data I/O and reacquire the volume metadata lock to update the map. Reads on writable images also take page stripes in read mode when `writearound` or active CRC verification is enabled, releasing them during unlocked shared reads and reacquiring in `page_locks -> inner` order. Page stripes always precede the metadata lock; the flush gate does not wait while holding it.
+Aligned local writes hold page stripes across data I/O and reacquire the volume metadata lock to update the map. Reads on writable images also take page stripes in read mode when `writearound` or active CRC verification is enabled: local and parent follow reads keep those page stripes held across unlocked rate limiting, data I/O, and CRC verification (preventing concurrent writes from racing with page-cache population or CRC updates), whereas unlocked shared reads release them and reacquire in `page_locks -> inner` order. Page stripes always precede the metadata lock; the flush gate does not wait while holding it.
 
 ## Read path
 
@@ -62,15 +71,20 @@ Split the byte range into virtual blocks and process them (with coalescing):
 take volume metadata read lock; load the chunk map page as needed
   ├── explicit zero     → return zeroes
   ├── local map entry
-  │     ├── delta bit 0 and follow allowed → try parent chunk-local block
-  │     │                                   └── else read local file
-  │     └── otherwise → read local file
-  │           (CRC check under DATA_VERIFY / verify-policy)
+  │     ├── delta bit 0 and follow allowed
+  │     │     → snapshot local + parent state; release metadata read lock
+  │     │     → try parent chunk-local block (fstat/map/rate limit/pread/CRC)
+  │     │       └── else read local file (rate limit/pread/CRC)
+  │     └── otherwise
+  │           → snapshot local state; release metadata read lock
+  │           → read local file (rate limit/pread/CRC)
+  │     (reacquire metadata read lock and discard cached next-run mapping only if
+  │      more runs remain)
   └── hole (does not follow parent)
         ├── shared has a block
-        │     ├── aligned → read outside the volume lock
-        │     │     └── reacquire lock; discard the next run's cached mapping
-        │     ├── partial page → read under lock
+        │     ├── read outside the volume lock (and page read locks)
+        │     │     └── reacquire locks only if more runs remain; discard the
+        │     │         next run's cached mapping
         │     └── optional: drop read lock, page-lock cache fill, mark FROM_SHARED
         └── none → zeroes
 ```
@@ -79,7 +93,7 @@ Details:
 
 1. One coalesced read does not cross a chunk boundary.
 2. Holes (`ABSENT`) do **not** follow the parent; they go straight to the shared baseline or return zeroes.
-3. Aligned shared reads keep the shared handle alive and release the volume read lock during rate limiting and I/O. Map lookups, CRC checks and partial-page reads remain locked. The reader resolves the next run again because concurrent writes may have changed the local map.
+3. Local reads, parent follow reads, and shared reads (both aligned multi-page and single-page unaligned/RMW reads) all release the volume metadata read lock before rate-limit waiting, data I/O, and CRC verification. Local and parent follow reads snapshot `local_fd`, `data_begin`, optional expected CRCs, and parent handle before dropping the metadata lock while retaining any `page_locks` read guards; if `fstat` detects an unlinked parent (`st_nlink == 0`), the reader briefly reacquires `inner` in `page_locks -> inner -> base` order to clear parent state before falling back to local I/O. Multi-run reads reacquire the metadata read lock (and re-check fencing while discarding any cached next-run mapping) only when subsequent runs remain; single-run reads do not reacquire the lock.
 4. Copy-up remains synchronous. It takes page stripes and briefly locks the volume to claim blocks and publish mappings, skipping pages already mapped by another writer. If low space pauses cache fills during a read, batches that have not claimed blocks are skipped.
 5. Extent queries use the same classification for NBD block status.
 
@@ -95,7 +109,8 @@ take the page lock for that virtual page
   │     ├── already mapped → set delta, clear FROM_SHARED → pwrite → update CRC if enabled
   │     └── new mapping → claim block → pwrite → optional CRC → delta → map
   └── partial
-        → under metadata read lock, assemble the old page via the read path
+        → assemble the old page via the single-page read path (data I/O outside metadata lock;
+          unmapped shared pages drop the page lock to prefetch outside both locks)
         → patch the bytes and write the full block as above
 ```
 
