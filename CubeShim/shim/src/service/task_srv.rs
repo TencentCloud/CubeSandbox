@@ -736,8 +736,8 @@ impl Task for TaskService {
         infof!(self.log, "update req start, id:{}", &req.id);
         let trace = telemetry::Trace::extract(&ctx.metadata, self.id.as_str());
         let outcome = {
-            let _lifecycle = self.lifecycle_lock.lock().await;
-            let mut sb = self.sandbox.lock().await;
+            let lifecycle = self.lifecycle_lock.clone().lock_owned().await;
+            let mut sb = self.sandbox.clone().lock_owned().await;
             if sb.paused().await {
                 errf!(self.log, "sandbox not in normal state");
                 return Err(Others(format!("sandbox not in normal state")));
@@ -767,12 +767,19 @@ impl Task for TaskService {
                 Error::Other(format!("update sandbox failed:{}", e))
             })?;
 
-            update_ext::update_route(&mut sb, &req.annotations, &self.log, &trace, has_deadline)
-                .await
-                .map_err(|e| {
-                    errf!(self.log, "update sandbox failed:{}", e.clone());
-                    Error::Other(format!("update sandbox failed:{}", e))
-                })?
+            update_ext::update_route(
+                sb,
+                lifecycle,
+                &req.annotations,
+                &self.log,
+                &trace,
+                has_deadline,
+            )
+            .await
+            .map_err(|e| {
+                errf!(self.log, "update sandbox failed:{}", e.clone());
+                Error::Other(format!("update sandbox failed:{}", e))
+            })?
         };
 
         // Optional self-exit after Update (PauseToSnapshot does not use this;
@@ -1126,6 +1133,25 @@ fn is_internal_probe_exec_id(exec_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpc_deadline_distinguishes_expired_absent_and_positive_timeouts() {
+        let mut ctx = TtrpcContext {
+            fd: -1,
+            mh: Default::default(),
+            metadata: Default::default(),
+            timeout_nano: -1,
+        };
+        assert!(matches!(
+            has_rpc_deadline(&ctx),
+            Err(containerd_shim::protos::ttrpc::Error::RpcStatus(status))
+                if status.code() == Code::DEADLINE_EXCEEDED
+        ));
+        ctx.timeout_nano = 0;
+        assert!(!has_rpc_deadline(&ctx).unwrap());
+        ctx.timeout_nano = 1;
+        assert!(has_rpc_deadline(&ctx).unwrap());
+    }
 
     #[test]
     fn internal_probe_exec_requires_exec_id_prefix() {
