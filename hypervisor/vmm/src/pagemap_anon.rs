@@ -26,6 +26,8 @@ use log::{debug, trace};
 use once_cell::sync::Lazy;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
+use std::sync::OnceLock;
 use thiserror::Error;
 use vm_memory::{GuestAddress, GuestMemory, GuestMemoryMmap};
 use vm_migration::protocol::{MemoryRange, MemoryRangeTable};
@@ -176,7 +178,7 @@ pub(crate) fn open_pagemap() -> Result<File> {
 /// the final trailing batch). Reusing `pagemap_file` and `raw_buf` avoids
 /// multi-MiB transient allocations when scanning multi-GiB guest RAM.
 pub(crate) fn stream_pagemap_raw_batches<F>(
-    pagemap_file: &mut File,
+    pagemap_file: &File,
     host_addr: u64,
     length: u64,
     batch_pages: usize,
@@ -198,13 +200,6 @@ where
 
     let start_page = host_addr / page_size;
     let pagemap_offset = start_page * PAGEMAP_ENTRY_SIZE;
-    pagemap_file
-        .seek(SeekFrom::Start(pagemap_offset))
-        .map_err(|e| PagemapAnonError::SeekFailed {
-            path: "/proc/self/pagemap".to_string(),
-            source: e,
-        })?;
-
     let step_pages = batch_pages.max(1).min(total_pages);
     let raw_cap = step_pages * PAGEMAP_ENTRY_SIZE as usize;
     if raw_buf.len() < raw_cap {
@@ -217,7 +212,10 @@ where
         let byte_len = count * PAGEMAP_ENTRY_SIZE as usize;
         let slice = &mut raw_buf[..byte_len];
         pagemap_file
-            .read_exact(slice)
+            .read_exact_at(
+                slice,
+                pagemap_offset + page_offset as u64 * PAGEMAP_ENTRY_SIZE,
+            )
             .map_err(|e| PagemapAnonError::ReadFailed {
                 path: "/proc/self/pagemap".to_string(),
                 source: e,
@@ -235,11 +233,11 @@ where
 pub(crate) fn scan_pagemap_residency(host_addr: u64, length: u64) -> Result<Vec<PageResidency>> {
     let page_size = host_page_size();
     let total_pages = length.div_ceil(page_size) as usize;
-    let mut pagemap_file = open_pagemap()?;
+    let pagemap_file = open_pagemap()?;
     let mut raw_buf = Vec::new();
     let mut out = Vec::with_capacity(total_pages);
     stream_pagemap_raw_batches(
-        &mut pagemap_file,
+        &pagemap_file,
         host_addr,
         length,
         PAGEMAP_STREAM_BATCH_PAGES,
@@ -283,6 +281,9 @@ pub enum PagemapAnonError {
 
     #[error("Memory region not aligned to page boundary")]
     NotPageAligned,
+
+    #[error("Pagemap scan worker panicked")]
+    WorkerPanicked,
 }
 
 /// Result type for pagemap_anon operations
@@ -372,6 +373,171 @@ pub(crate) fn scan_pagemap_cow_anon(host_addr: u64, length: u64) -> Result<(Vec<
     Ok((result, swapped_pages))
 }
 
+// Budget by pagemap entries, independent of the host page size. Two
+// standard batches per thread amortize thread startup on small regions.
+const PAGES_PER_THREAD: u64 = 16_384;
+// Limit CPU contention during pause to the four threads tested on large regions,
+// including the VMM caller.
+const MAX_SCAN_THREADS: usize = 4;
+
+fn scan_threads(pages: u64, available: usize) -> usize {
+    (pages.div_ceil(PAGES_PER_THREAD) as usize).clamp(1, available.clamp(1, MAX_SCAN_THREADS))
+}
+
+#[derive(Default)]
+pub(crate) struct PageRuns {
+    pub ranges: Vec<MemoryRange>,
+    pub pages: u64,
+    /// Swapped entries among the selected pages.
+    pub swapped: u64,
+}
+
+impl PageRuns {
+    // Only concatenate slices of the same guest region, in GPA order.
+    fn append(&mut self, other: Self) {
+        self.pages += other.pages;
+        self.swapped += other.swapped;
+        let mut ranges = other.ranges.into_iter().peekable();
+        if let (Some(last), Some(first)) = (self.ranges.last_mut(), ranges.peek()) {
+            if last.gpa + last.length == first.gpa {
+                last.length += first.length;
+                ranges.next();
+            }
+        }
+        self.ranges.extend(ranges);
+    }
+}
+
+/// Each worker has its own buffer. Positional reads never move the shared cursor.
+fn scan_slice(
+    file: &File,
+    host: u64,
+    gpa: u64,
+    length: u64,
+    batch_pages: usize,
+    select: impl Fn(u64) -> bool,
+) -> Result<PageRuns> {
+    let page = host_page_size();
+    let mut runs = PageRuns::default();
+    let mut pending: Option<MemoryRange> = None;
+    stream_pagemap_raw_batches(
+        file,
+        host,
+        length,
+        batch_pages,
+        &mut Vec::new(),
+        |first_page, raw| {
+            for (i, bytes) in raw.chunks_exact(PAGEMAP_ENTRY_SIZE as usize).enumerate() {
+                let entry = u64::from_ne_bytes(bytes.try_into().unwrap());
+                if select(entry) {
+                    let run = pending.get_or_insert_with(|| MemoryRange {
+                        gpa: gpa + (first_page + i) as u64 * page,
+                        length: 0,
+                    });
+                    run.length += page;
+                    runs.pages += 1;
+                    runs.swapped += u64::from(entry & PAGEMAP_SWAPPED_BIT != 0);
+                } else if let Some(run) = pending.take() {
+                    runs.ranges.push(run);
+                }
+            }
+        },
+    )?;
+    if let Some(run) = pending {
+        runs.ranges.push(run);
+    }
+    Ok(runs)
+}
+
+/// One descriptor and at most one CPU quota probe per snapshot scan.
+pub(crate) struct PagemapScanner {
+    file: File,
+    available: OnceLock<usize>,
+    batch_pages: usize,
+}
+
+impl PagemapScanner {
+    pub(crate) fn new(batch_pages: usize) -> Result<Self> {
+        Ok(Self {
+            file: open_pagemap()?,
+            available: OnceLock::new(),
+            batch_pages,
+        })
+    }
+
+    fn threads(&self, length: u64) -> usize {
+        let pages = length.div_ceil(host_page_size());
+        if pages <= PAGES_PER_THREAD {
+            return 1;
+        }
+        let available = self
+            .available
+            .get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
+        scan_threads(pages, *available)
+    }
+
+    pub(crate) fn scan_region(
+        &self,
+        host: u64,
+        range: &MemoryRange,
+        select: impl Fn(u64) -> bool + Copy + Send,
+    ) -> Result<PageRuns> {
+        self.scan_partitioned(host, range, self.threads(range.length), select)
+    }
+
+    fn scan_partitioned(
+        &self,
+        host: u64,
+        range: &MemoryRange,
+        threads: usize,
+        select: impl Fn(u64) -> bool + Copy + Send,
+    ) -> Result<PageRuns> {
+        let file = &self.file;
+        let batch_pages = self.batch_pages;
+        let MemoryRange { gpa, length } = *range;
+        if threads == 1 {
+            return scan_slice(file, host, gpa, length, batch_pages, select);
+        }
+        let page = host_page_size();
+        let pages = length.div_ceil(page);
+        // Start at the end. If spawning fails, the caller scans the entire
+        // unassigned prefix. All workers finish before the VMM can fork.
+        std::thread::scope(|scope| {
+            let mut end = length;
+            let mut workers = Vec::with_capacity(threads - 1);
+            for i in (1..threads).rev() {
+                let start = (pages * i as u64 / threads as u64) * page;
+                let size = end - start;
+                let worker = std::thread::Builder::new().name("pagemap".into());
+                match worker.spawn_scoped(scope, move || {
+                    scan_slice(file, host + start, gpa + start, size, batch_pages, select)
+                }) {
+                    Ok(handle) => workers.push(handle),
+                    Err(err) => {
+                        debug!(
+                            "Failed to spawn pagemap worker: {err}; scanning with {} of {threads} threads",
+                            workers.len() + 1
+                        );
+                        break;
+                    }
+                }
+                end = start;
+            }
+            let mut result = scan_slice(file, host, gpa, end, batch_pages, select);
+            for worker in workers.into_iter().rev() {
+                let part = worker
+                    .join()
+                    .unwrap_or(Err(PagemapAnonError::WorkerPanicked));
+                result = result.and_then(|mut runs| {
+                    runs.append(part?);
+                    Ok(runs)
+                });
+            }
+            result
+        })
+    }
+}
+
 /// Filter memory ranges by pagemap_anon, returning only ranges with anonymous (CoW) pages.
 ///
 /// This function takes a table of memory ranges and returns a new table
@@ -398,6 +564,10 @@ pub fn filter_memory_ranges_by_pagemap_anon<B: vm_memory::bitmap::Bitmap + 'stat
         ranges.regions().len()
     );
 
+    if ranges.is_empty() {
+        return Ok((filtered_ranges, stats));
+    }
+    let scanner = PagemapScanner::new(PAGEMAP_STREAM_BATCH_PAGES)?;
     for range in ranges.regions() {
         let gpa = range.gpa;
         let length = range.length;
@@ -416,14 +586,11 @@ pub fn filter_memory_ranges_by_pagemap_anon<B: vm_memory::bitmap::Bitmap + 'stat
             .get_host_address(GuestAddress(gpa))
             .map_err(|_| PagemapAnonError::GetHostAddressFailed)?;
 
-        let (anon_pages, swapped_count) = scan_pagemap_cow_anon(host_addr as u64, length)?;
-
-        // Convert bitmap to memory ranges (merge consecutive anonymous pages)
-        let (region_ranges, anon_count) = coalesce_pages_to_ranges(gpa, &anon_pages, page_size);
-        stats.anon_pages += anon_count;
-        stats.swapped_pages += swapped_count;
-        stats.saved_bytes += anon_count * page_size;
-        for r in region_ranges {
+        let runs = scanner.scan_region(host_addr as u64, range, pagemap_entry_is_cow_anon)?;
+        stats.anon_pages += runs.pages;
+        stats.swapped_pages += runs.swapped;
+        stats.saved_bytes += runs.pages * page_size;
+        for r in runs.ranges {
             filtered_ranges.push(r);
         }
     }
@@ -455,6 +622,70 @@ mod benchmark;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_threads_respects_page_count_and_cpu_budget() {
+        for (pages, threads) in [
+            (0, 1),
+            (16_384, 1),
+            (16_385, 2),
+            (32_768, 2),
+            (32_769, 3),
+            (49_153, 4),
+            (1_310_720, 4),
+        ] {
+            for cpus in 1..=8 {
+                assert_eq!(scan_threads(pages, cpus), threads.min(cpus));
+            }
+        }
+    }
+
+    #[test]
+    fn partitioned_scan_matches_bitmap_at_slice_and_batch_boundaries() {
+        let fixture = MapPrivateCowFixture::new();
+        let page = host_page_size();
+        let host = fixture.host_addr();
+        // Seven pages force uneven partitions. The fixture dirties pages
+        // 2 and 4. Bridge them and leave a gap before the final page.
+        let region = MemoryRange {
+            gpa: 42 * page,
+            length: 7 * page,
+        };
+        for i in [3, 6] {
+            // SAFETY: the fixture owns eight writable pages.
+            unsafe {
+                fixture
+                    .ptr
+                    .cast::<u8>()
+                    .add((i * page) as usize)
+                    .write_volatile(1)
+            };
+        }
+        let (bitmap, swapped) = scan_pagemap_cow_anon(host, region.length).unwrap();
+        let (expected, count) = coalesce_pages_to_ranges(region.gpa, &bitmap, page);
+        let pairs =
+            |runs: &[MemoryRange]| runs.iter().map(|r| (r.gpa, r.length)).collect::<Vec<_>>();
+        let scanner = PagemapScanner::new(1).unwrap();
+        for threads in 1..=MAX_SCAN_THREADS {
+            let runs = scanner
+                .scan_partitioned(host, &region, threads, pagemap_entry_is_cow_anon)
+                .unwrap();
+            assert_eq!(pairs(&runs.ranges), pairs(&expected));
+            assert_eq!((runs.pages, runs.swapped), (count, swapped));
+            let all = scanner
+                .scan_partitioned(host, &region, threads, |_| true)
+                .unwrap();
+            assert_eq!(pairs(&all.ranges), [(region.gpa, region.length)]);
+            let none = scanner
+                .scan_partitioned(host, &region, threads, |_| false)
+                .unwrap();
+            assert!(none.ranges.is_empty());
+            assert!(matches!(
+                scanner.scan_partitioned(host + 1, &region, threads, |_| true),
+                Err(PagemapAnonError::NotPageAligned)
+            ));
+        }
+    }
 
     #[test]
     fn test_pagemap_anon_stats_savings_percentage() {
@@ -596,6 +827,22 @@ mod tests {
         let (bitmap, _) = scan_pagemap_cow_anon(fixture.host_addr(), fixture.length())
             .expect("scan_pagemap_cow_anon");
         fixture.assert_expected_bitmap(&bitmap);
+    }
+
+    #[test]
+    fn parallel_reads_leave_shared_pagemap_cursor_unchanged() {
+        let fixture = MapPrivateCowFixture::new();
+        let mut scanner = PagemapScanner::new(2).unwrap();
+        scanner.file.seek(SeekFrom::Start(8)).unwrap();
+        let region = MemoryRange {
+            gpa: 0,
+            length: fixture.length(),
+        };
+        let runs = scanner
+            .scan_partitioned(fixture.host_addr(), &region, 4, pagemap_entry_is_cow_anon)
+            .unwrap();
+        assert_eq!(runs.pages, 2);
+        assert_eq!(scanner.file.stream_position().unwrap(), 8);
     }
 
     struct MapPrivateCowFixture {
@@ -785,12 +1032,12 @@ mod tests {
             std::ptr::write_volatile((ptr as *mut u8).add(6 * page_size), 0x33);
         }
 
-        let mut pagemap_file = open_pagemap().expect("open /proc/self/pagemap");
+        let pagemap_file = open_pagemap().expect("open /proc/self/pagemap");
         let mut raw_buf = Vec::new();
         let mut batches = Vec::new();
         let mut resident = vec![false; num_pages];
         let stream_res = stream_pagemap_raw_batches(
-            &mut pagemap_file,
+            &pagemap_file,
             ptr as u64,
             len as u64,
             2,

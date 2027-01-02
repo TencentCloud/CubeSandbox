@@ -32,7 +32,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::time::Instant;
 use thiserror::Error;
 use vm_memory::{Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
-use vm_migration::protocol::{MemoryRange, MemoryRangeTable};
+#[cfg(test)]
+use vm_migration::protocol::MemoryRange;
+use vm_migration::protocol::MemoryRangeTable;
 
 /// Size of a pagemap entry in bytes
 const PAGEMAP_ENTRY_SIZE: u64 = 8;
@@ -450,11 +452,10 @@ fn filter_dirty_anon_batches<B: vm_memory::bitmap::Bitmap + 'static>(
         ranges.regions().len()
     );
 
-    if ranges.regions().is_empty() {
+    if ranges.is_empty() {
         return Ok((filtered_ranges, stats));
     }
-    let mut pagemap = pagemap_anon::open_pagemap()?;
-    let mut raw_buf = Vec::new();
+    let scanner = pagemap_anon::PagemapScanner::new(batch_pages)?;
     for range in ranges.regions() {
         let gpa = range.gpa;
         let length = range.length;
@@ -472,31 +473,9 @@ fn filter_dirty_anon_batches<B: vm_memory::bitmap::Bitmap + 'static>(
             .get_host_address(GuestAddress(gpa))
             .map_err(|_| SoftDirtyError::GetHostAddressFailed)?;
 
-        // Keep a run open across batches, but never across guest regions.
-        let mut pending: Option<MemoryRange> = None;
-        pagemap_anon::stream_pagemap_raw_batches(
-            &mut pagemap,
-            host_addr as u64,
-            length,
-            batch_pages,
-            &mut raw_buf,
-            |first_page, raw| {
-                for (i, bytes) in raw.chunks_exact(PAGEMAP_ENTRY_SIZE as usize).enumerate() {
-                    let entry = u64::from_ne_bytes(bytes.try_into().unwrap());
-                    if is_dirty_anon(entry) {
-                        let run = pending.get_or_insert_with(|| MemoryRange {
-                            gpa: gpa + (first_page + i) as u64 * page_size,
-                            length: 0,
-                        });
-                        run.length += page_size;
-                        stats.dirty_pages += 1;
-                    } else if let Some(run) = pending.take() {
-                        filtered_ranges.push(run);
-                    }
-                }
-            },
-        )?;
-        if let Some(run) = pending {
+        let runs = scanner.scan_region(host_addr as u64, range, is_dirty_anon)?;
+        stats.dirty_pages += runs.pages;
+        for run in runs.ranges {
             filtered_ranges.push(run);
         }
     }
