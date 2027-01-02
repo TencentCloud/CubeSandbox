@@ -6,6 +6,7 @@
 use crate::coredump::{
     CoredumpMemoryRegion, CoredumpMemoryRegions, DumpState, GuestDebuggableError,
 };
+use crate::device_manager::open_backing_file;
 use crate::migration::{memory_blob_to_path, url_to_path};
 use crate::pagemap_anon::{
     filter_memory_ranges_by_pagemap_anon, host_page_size, open_pagemap, pagemap_entry_is_resident,
@@ -100,7 +101,7 @@ impl MemorySnapshotFile {
     }
 
     fn open_read(&self) -> io::Result<File> {
-        OpenOptions::new().read(true).open(&self.path)
+        open_backing_file(&self.path, OpenOptions::new().read(true))
     }
 
     fn path(&self) -> &Path {
@@ -112,10 +113,7 @@ impl MemorySnapshotFile {
     }
 
     fn open_read_write(&self) -> result::Result<File, MigratableError> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.path)
+        open_backing_file(&self.path, OpenOptions::new().read(true).write(true))
             .map_err(|e| MigratableError::MigrateSend(e.into()))
     }
 
@@ -811,9 +809,7 @@ impl MemoryManager {
         }
 
         // Open (read only) the snapshot file.
-        let mut memory_file = OpenOptions::new()
-            .read(true)
-            .open(file_path)
+        let mut memory_file = open_backing_file(&file_path, OpenOptions::new().read(true))
             .map_err(Error::SnapshotOpen)?;
 
         let guest_memory = self.guest_memory.memory();
@@ -1523,10 +1519,7 @@ impl MemoryManager {
 
             Ok(FileOffset::new(f, 0))
         } else {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(backing_file)
+            let f = open_backing_file(backing_file, OpenOptions::new().read(true).write(true))
                 .map_err(Error::SharedFileCreate)?;
 
             Ok(FileOffset::new(f, file_offset))
