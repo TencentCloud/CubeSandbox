@@ -7,8 +7,8 @@ package app
 
 import (
 	"fmt"
-	"time"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/cmd/cubemastercli/commands"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/cmd/cubemastercli/commands/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/cmd/cubemastercli/commands/cubebox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/cmd/cubemastercli/commands/version"
@@ -32,23 +32,7 @@ func New() *cli.App {
 	app.Version = pkgv.ShowVersion()
 	app.Usage = usage
 	app.Description = `cubemastercli cli tools`
-	app.Flags = []cli.Flag{
-		cli.StringFlag{
-			Name:  "address, a",
-			Value: "0.0.0.0",
-			Usage: "addresses for cubemaster server, ip1,ip2,ip3,default 0.0.0.0",
-		},
-		cli.StringFlag{
-			Name:  "port, p",
-			Value: "8089",
-			Usage: "port for cubemaster server",
-		},
-		cli.DurationFlag{
-			Name:  "timeout",
-			Value: 35 * time.Second,
-			Usage: "total timeout for ctr commands",
-		},
-	}
+	app.Flags = commands.PublicConnectionFlags()
 	app.Commands = append([]cli.Command{
 		version.Command,
 		config.Command,

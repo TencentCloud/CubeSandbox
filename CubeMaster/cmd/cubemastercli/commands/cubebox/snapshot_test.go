@@ -4,17 +4,122 @@
 package cubebox
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/cmd/cubemastercli/commands"
 	"github.com/urfave/cli"
 )
+
+func TestSnapshotListPagination(t *testing.T) {
+	const escapedQuery = "next_token=a+b%26c%3D%27d%27"
+	for _, tt := range []struct {
+		name     string
+		argv0    string
+		args     []string
+		query    string
+		wantID   string
+		wantHint string
+		wantErr  string
+	}{
+		{
+			name: "default", args: []string{"snapshot", "list"}, wantID: "snap-21",
+			wantHint: "Next page: cubemastercli snapshot list --next-token 20\n",
+		},
+		{
+			name: "wide", args: []string{"snapshot", "list", "--output", "wide"}, wantID: "snap-21",
+			wantHint: "Next page: cubemastercli snapshot list --output wide --next-token 20\n",
+		},
+		{
+			name:     "ls with server flags",
+			args:     []string{"-a", "127.0.0.1", "-p", "9090", "--timeout", "5s", "snapshot", "ls"},
+			wantID:   "snap-21",
+			wantHint: "Next page: cubemastercli --address 127.0.0.1 --port 9090 --timeout 5s snapshot list --next-token 20\n",
+		},
+		{name: "json", args: []string{"snapshot", "list", "--json"}, wantID: "snap-21"},
+		{
+			name:     "custom executable and escaped tokens",
+			argv0:    "./my cli",
+			args:     []string{"snapshot", "list", "--next-token", "a b&c='d'"},
+			query:    escapedQuery,
+			wantID:   "snap-11",
+			wantHint: "Next page: './my cli' snapshot list --next-token 'e f&g='\\''h'\\'''\n",
+		},
+		{
+			name: "last page", args: []string{"snapshot", "list", "--next-token", "20"},
+			query: "next_token=20", wantID: "snap-01",
+		},
+		{
+			name: "last page json", args: []string{"snapshot", "list", "--next-token", "20", "--json"},
+			query: "next_token=20", wantID: "snap-01",
+		},
+		{
+			name: "invalid token", args: []string{"snapshot", "ls", "--next-token", "bad"},
+			query: "next_token=bad", wantErr: "invalid next_token",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			original, stderr := http.DefaultClient, cli.ErrWriter
+			defer func() { http.DefaultClient, cli.ErrWriter = original, stderr }()
+			var hints strings.Builder
+			cli.ErrWriter = &hints
+			http.DefaultClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				require.Equal(t, http.MethodGet, req.Method)
+				require.Equal(t, "/cube/snapshot", req.URL.Path)
+				require.Equal(t, tt.query, req.URL.RawQuery)
+				body := `{"ret":{"ret_code":200},"data":[{"snapshot_id":"snap-21"}],"next_token":"20"}`
+				switch tt.query {
+				case escapedQuery:
+					body = `{"ret":{"ret_code":200},"data":[{"snapshot_id":"snap-11"}],"next_token":"e f&g='h'"}`
+				case "next_token=20":
+					body = `{"ret":{"ret_code":200},"data":[{"snapshot_id":"snap-01"}]}`
+				case "next_token=bad":
+					body = `{"ret":{"ret_code":400,"ret_msg":"invalid next_token"}}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})}
+
+			originalArgs := os.Args
+			defer func() { os.Args = originalArgs }()
+			os.Args = append([]string{cmp.Or(tt.argv0, "cubemastercli")}, tt.args...)
+			app := cli.NewApp()
+			app.Commands = cli.Commands{SnapshotCommand}
+			app.Flags = commands.PublicConnectionFlags()
+			var err error
+			out := captureStdout(t, func() {
+				err = app.Run(os.Args)
+			})
+			require.Equal(t, tt.wantHint, hints.String())
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				require.Empty(t, out)
+				return
+			}
+			require.NoError(t, err)
+			require.NotContains(t, out, "--next-token")
+			require.Contains(t, out, tt.wantID)
+			if slices.Contains(tt.args, "--json") {
+				var rsp map[string]any
+				require.NoError(t, json.Unmarshal([]byte(out), &rsp))
+				if tt.query == "" {
+					require.Equal(t, "20", rsp["next_token"])
+				} else {
+					require.NotContains(t, rsp, "next_token")
+				}
+			}
+		})
+	}
+}
 
 func TestSnapshotDeleteCommand(t *testing.T) {
 	for _, tt := range []struct {
