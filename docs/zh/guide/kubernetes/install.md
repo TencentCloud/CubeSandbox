@@ -179,15 +179,17 @@ Operator 为每个计算节点创建一个 `cube-node` StatefulSet，**默认并
 
 :::
 
-**平台全局出网策略与节点级放行**
+**平台全局出网策略与全局白名单**
 
-Helm 不下发黑名单。请在每个计算节点的 `Cubelet/dynamicconf/conf.yaml` 中配置 `common.global_egress_policy`。新节点默认启用 `deny_enabled: true`，预填 14 条 IPv4 网段。复用含旧配置文件的 toolbox hostPath 时完整保留策略块，整个块缺失或为 `null` 时保持关闭且无列表，省略的字段不补齐。
+新版本在新节点部署时默认开启全局黑名单。Helm 不下发黑名单。请在每个计算节点的 `Cubelet/dynamicconf/conf.yaml` 中配置 `common.global_egress_policy`。新节点默认启用 `deny_enabled: true`，预填 14 条 IPv4 网段。复用含旧配置文件的 toolbox hostPath 时完整保留策略块，整个块缺失或为 `null` 时保持关闭且无列表，省略的字段不补齐。
 
-在 `runtime-values.yaml` 的 `cubeNode` 下配置运维放行列表：
+沙箱需要访问黑名单网段内的服务时，把该服务的网段、单 IP（写成 `IP/32`），或 `IP+协议+端口` 写入全局白名单。计算节点或管控服务使用公网 IP 时，把这些公网 IP（写成 `IP/32`）或网段加入黑名单。预填的 14 条网段不含普通公网地址。
 
-- `operatorAllowOut: []` 写入 `common.operator_allow_out`，支持 IPv4 CIDR、`<ip>[/32]:<port>:tcp|udp` 和 `<ip>[/32]:icmp`。全局策略开启时，这些目标和节点显式配置的 IPv4 DNS（TCP/UDP 53）生成 `SKIP`，交给沙箱策略判断。安装或更新策略时，运维放行项会合入每个沙箱的 `allow_out_v3`，不绕过 L7。
+在 `runtime-values.yaml` 的 `cubeNode` 下配置全局白名单：
 
-Helm 在容器启动时写入运维放行列表。完整示例见 [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy-and-node-allowlist)。
+- `operatorAllowOut: []` 写入 `common.operator_allow_out`，支持 IPv4 CIDR、`<ip>[/32]:<port>:tcp|udp` 和 `<ip>[/32]:icmp`。全局策略开启时，这些目标和节点显式配置的 IPv4 DNS（TCP/UDP 53）生成 `SKIP`，交给沙箱策略判断。安装或更新策略时，全局白名单会合入每个沙箱的 `allow_out_v3`，不绕过 L7。
+
+Helm 在容器启动时写入全局白名单。完整示例见 [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy-and-global-allowlist)。
 
 **链路追踪（可选）**
 
@@ -265,6 +267,7 @@ helm test cube -n cube-system --timeout 20m --logs
 - `cube-node` Ready 数量 = 打了 `cube-node=true` 的节点数
 - 命名空间 `cube-system` 下的各个服务均为 Ready
 - `helm test` 通过
+- 各新计算节点上 `sudo cubevsmapdump --map global_egress` 显示默认黑名单，且只有预期的全局白名单条目
 
 **访问Cube 的 WebUI 界面：**
 
@@ -411,7 +414,7 @@ cubeCubestor:
 
 ## 下一步
 
-- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：允许调度前，在各新节点执行 `sudo cubevsmapdump --map global_egress`，确认宿主机和管控服务受保护且只有预期例外生效。访问私网 hostPort 可能需要运维显式配置端口例外。新节点默认 `dns_learn_server_ip_check_enabled: true`。
+- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：新节点默认开启全局黑名单。允许调度前，在各新节点执行 `sudo cubevsmapdump --map global_egress`，确认宿主机和管控服务受保护且只有预期的全局白名单生效。计算节点或管控服务使用公网 IP 时，把这些地址写成 `IP/32` 或网段加入黑名单。访问私网 hostPort 时，把 `<nodeIP>:<hostPort>:tcp` 写入全局白名单。新节点默认 `dns_learn_server_ip_check_enabled: true`。
 - [Kubernetes 部署概览](./index.md)
 - [架构说明](./architecture.md)
 - [升级](./upgrade.md)

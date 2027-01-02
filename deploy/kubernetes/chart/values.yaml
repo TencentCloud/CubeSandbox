@@ -848,14 +848,19 @@ nodeRollout:
       limits: {cpu: 200m, memory: 256Mi}
 
 cubeNode:
-  # Node-local allowlist written to common.operator_allow_out in
+  # Global allowlist written to common.operator_allow_out in
   # Cubelet/dynamicconf/conf.yaml and layered into every sandbox's allow_out_v3.
-  # Accepts IPv4 CIDRs (e.g. "10.200.0.0/24") and port-scoped IPv4 targets
+  # After a new node enables the denylist by default, put denied-range services
+  # here as a CIDR, IP/32, or IP+protocol+port. Accepts IPv4 CIDRs
+  # (e.g. "10.200.0.0/24") and port-scoped IPv4 targets
   # ("<ip>[/32]:<port>:tcp|udp", "<ip>[/32]:icmp"). Preserves CubeEgress L7
-  # precedence. With global enforcement on (fresh installs: 14 denied CIDRs),
+  # precedence. With global enforcement on (new nodes: 14 denied CIDRs),
   # these entries also produce global_egress SKIP exceptions. Longest prefix
   # wins; DENY wins identical keys. SKIP only defers to sandbox policy.
-  # Reload updates global exceptions; update or recreate existing sandboxes
+  # If compute nodes or control-plane services use public IPs, add those
+  # addresses as IP/32 or CIDRs to the node denylist; they are not in the
+  # 14 packaged CIDRs.
+  # Reload updates global SKIP entries; update or recreate existing sandboxes
   # to refresh their grants.
   # Keep the desired list in your upgrade values; [] clears it.
   operatorAllowOut: []

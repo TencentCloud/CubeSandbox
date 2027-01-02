@@ -200,7 +200,7 @@ sudo ./smoke.sh
 
 This runs `quickcheck.sh` and verifies that the `cube-api /health` endpoint is responding.
 
-For compute-node health checks, see [Multi-Node Cluster Deployment — Verifying the Deployment](./multi-node-deploy.md#verifying-the-deployment).
+For compute-node health checks, see [Multi-Node Cluster Deployment — Verifying the Deployment](./multi-node-deploy.md#verifying-the-deployment). New nodes enable the global denylist by default. Before scheduling, review the global denylist and allowlist in `Cubelet/dynamicconf/conf.yaml` and confirm the active rules with `sudo cubevsmapdump --map global_egress`.
 
 ### Test with E2B SDK
 
@@ -375,7 +375,7 @@ Build-performance knobs (all optional):
 | `ONE_CLICK_RUNTIME_DIR` | `/var/run/cube-sandbox-one-click` | PID and runtime files directory |
 | `ONE_CLICK_LOG_DIR` | `/var/log/cube-sandbox-one-click` | Process stdout/stderr log directory |
 
-Manage node-local egress settings only in each compute node's `Cubelet/dynamicconf/conf.yaml`. See [platform global egress policy](./network-policy.md#platform-global-egress-policy) for denylist, operator grants, and DNS-learn switch semantics, including upgrade preserve and the fresh-install default `true`.
+Manage node-local egress settings only in each compute node's `Cubelet/dynamicconf/conf.yaml`. New node deployments enable the global denylist by default. To let sandboxes reach a service inside a denied range, add that service's CIDR, single IP as `IP/32`, or `IP+protocol+port` to the global allowlist `operator_allow_out`. If compute nodes or control-plane services use public IPs, add those addresses as `IP/32` or CIDRs to the denylist. See [platform global egress policy](./network-policy.md#platform-global-egress-policy) for denylist, global allowlist, and DNS-learn switch semantics, including upgrade preserve and the fresh-install default `true`.
 
 ### Database and Cache
 

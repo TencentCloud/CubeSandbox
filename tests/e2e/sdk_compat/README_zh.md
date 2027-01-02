@@ -111,9 +111,9 @@ cubemastercli tpl create-from-image \
   `common.dns_learn_server_ip_check_enabled` 开启时，DNS 学习还要求该静态
   `(解析器, 53, UDP)` `/56` 放行；`/32` 放行只能恢复 UDP/53，不能授权学习。
   详见[平台全局出网策略](../../../docs/zh/guide/network-policy.md#平台全局出网策略)。
-- 选择探测目标（包括域名解析出的 IP）时，避开 `operator_allow_out` 和全局拒绝网段。
+- 选择探测目标（包括域名解析出的 IP）时，避开全局白名单 `operator_allow_out` 和全局拒绝网段。
   用 `sudo cubevsmapdump --map global_egress` 核对：`deny` 优先于沙箱放行，
-  `skip` 交给沙箱策略判断。合入 `allow_out_v3` 的运维放行项也可能改变预期的沙箱拒绝结果。
+  `skip` 交给沙箱策略判断。合入 `allow_out_v3` 的全局白名单也可能改变预期的沙箱拒绝结果。
 - IP 协议隔离测试在测试机上临时监听同一端口的 TCP 和 UDP，不使用 DNS 端口。
   默认使用测试机的默认路由源地址，可用 `SDK_E2E_NODE_IP` 指定本机地址。
   fixture 会先在本机校验两个监听端口，再通过精确到协议和端口的 `allow_out`

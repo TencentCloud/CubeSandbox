@@ -31,7 +31,7 @@
 ```
 
 - **控制节点**运行完整技术栈：编排调度（CubeMaster）、节点管理（CubeOps）、API 网关（cube-api）、代理（CubeProxy + CoreDNS）、数据库（MySQL + Redis）、内置 MinIO S3 存储（供 volume 使用），同时自身也作为计算节点。
-- 每个**计算节点**上的 `Cubelet` 向 `CubeOps` 注册并接收 `CubeMaster` 的调度请求。它从本机 `Cubelet/dynamicconf/conf.yaml` 热加载[全局出网策略](./network-policy.md#平台全局出网策略)（`common.global_egress_policy`、`common.operator_allow_out`、`common.default_dns_servers`）和 `common.dns_learn_server_ip_check_enabled`。`CubeEgress` 处理需要 L7 代理的流量。
+- 每个**计算节点**上的 `Cubelet` 向 `CubeOps` 注册并接收 `CubeMaster` 的调度请求。它从本机 `Cubelet/dynamicconf/conf.yaml` 热加载[全局出网策略](./network-policy.md#平台全局出网策略)（全局黑名单 `common.global_egress_policy`、全局白名单 `common.operator_allow_out`、`common.default_dns_servers`）和 `common.dns_learn_server_ip_check_enabled`。新节点部署默认开启全局黑名单。沙箱要访问黑名单网段内的服务时，把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写入全局白名单。计算节点或管控服务使用公网 IP 时，把这些地址写成 `IP/32` 或网段加入黑名单。`CubeEgress` 处理需要 L7 代理的流量。
 
 ## 前置条件
 
@@ -152,7 +152,7 @@ sudo ./smoke.sh
 cubeopscli node list --json
 ```
 
-确认所有预期节点均已列出，`ReportedReady` 和 `Healthy` 都为 `true`。同时在各新计算节点核对本地 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy`，并在新节点的沙箱内检查 `/etc/resolv.conf` 且实际解析业务域名。
+确认所有预期节点均已列出，`ReportedReady` 和 `Healthy` 都为 `true`。同时在各新计算节点核对本地 `Cubelet/dynamicconf/conf.yaml` 中的全局黑名单 `common.global_egress_policy` 和全局白名单 `common.operator_allow_out`。新节点默认开启黑名单；黑名单网段内需要访问的服务按网段、`IP/32` 或 `IP+协议+端口` 写入白名单，公网 IP 的计算节点或管控服务按 `IP/32` 或网段加入黑名单。并在新节点的沙箱内检查 `/etc/resolv.conf` 且实际解析业务域名。
 
 ## 配置 CubeMaster 调度评分
 

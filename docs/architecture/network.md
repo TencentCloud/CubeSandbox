@@ -219,9 +219,9 @@ When a TAP device is registered or its policy is updated, the caller provides an
 - `DNSCatchAll` -- optional `*` catch-all DNS domain rule and its explicit or default `(port, scheme)` port set.
 - `DenyOut` -- list of IPv4/CIDR deny rules.
 
-Cubelet syncs the pinned `global_egress` trie before recovery. It unpins the legacy `global_deny_out` map only after successful sync and attachment of all filters. With `common.global_egress_policy.deny_enabled: true` (fresh installs), global `deny_out` CIDRs yield `DENY`. `common.operator_allow_out` supplies CIDR or single-IP TCP/UDP port or ICMP `SKIP` entries. Explicit IPv4 `common.default_dns_servers` supply TCP/UDP 53 `SKIP` entries. A full 56-bit key beats even an IPv4 `/32`. Disabled enforcement leaves the trie empty.
+Cubelet syncs the pinned `global_egress` trie before recovery. It unpins the legacy `global_deny_out` map only after successful sync and attachment of all filters. With `common.global_egress_policy.deny_enabled: true` (the default on new node deployments), global `deny_out` CIDRs yield `DENY`. The global allowlist `common.operator_allow_out` supplies CIDR or single-IP TCP/UDP port or ICMP `SKIP` entries. Explicit IPv4 `common.default_dns_servers` supply TCP/UDP 53 `SKIP` entries. A full 56-bit key beats even an IPv4 `/32`. Disabled enforcement leaves the trie empty. After a new node enables the denylist by default, put a denied-range service's CIDR, single IP as `IP/32`, or `IP+protocol+port` on the global allowlist. If compute nodes or control-plane services use public IPs, add those addresses as `IP/32` or CIDRs to the denylist.
 
-Cubelet reconciles all three inputs from one hot-reloaded snapshot. Map writes are not atomic and do not rewrite installed sandbox policies. At policy installation or update, Cubelet merges operator grants into `allow_out_v3` regardless of enforcement, preserving L7. Automatic sandbox DNS grants require domain rules and use the saved resolver on updates. Neither caller DNS nor caller `allow_out` creates a global exception.
+Cubelet reconciles all three inputs from one hot-reloaded snapshot. Map writes are not atomic and do not rewrite installed sandbox policies. At policy installation or update, Cubelet merges the global allowlist into `allow_out_v3` regardless of enforcement, preserving L7. Automatic sandbox DNS grants require domain rules and use the saved resolver on updates. Neither caller DNS nor caller `allow_out` creates a global exception.
 
 Policies can be updated at runtime by updating the inner LPM tries and bumping `mvm_meta.policy_version`, without detaching or reloading BPF programs.
 
@@ -297,7 +297,7 @@ The port-mapping DNAT lives only on the host's primary NIC ingress (`from_world`
 
 Caveats when using hairpin:
 
-- **Egress policies still apply.** Fresh installs deny private node ranges by default. If hairpin access is required, a node-wide `operator_allow_out` exception for `<nodeIP>:<hostPort>:tcp` can defer to sandbox policy without excluding the whole node. Sandbox `allow_out` alone cannot override a global `DENY`.
+- **Egress policies still apply.** New node deployments deny private node ranges by default. If hairpin access is required, a global-allowlist `operator_allow_out` entry for `<nodeIP>:<hostPort>:tcp` can defer to sandbox policy without excluding the whole node. Sandbox `allow_out` alone cannot override a global `DENY`.
 - **L7 domain rules on the node IP are not supported**: a hairpin packet classified as L7-proxied traffic is reset directly (the L7 proxy resolves external services; the host stack cannot reach hostPort).
 - The SNAT ephemeral port range (starting at `30000`) does not overlap the hostPort range (`20000`--`29999`), so replies on the primary NIC ingress never false-match `remote_port_mapping`.
 - Each hairpin connection creates a regular SNAT session pair (egress + ingress), reclaimed by the existing session reaper on timeout; the generation semantics on sandbox rollback match ordinary egress connections.

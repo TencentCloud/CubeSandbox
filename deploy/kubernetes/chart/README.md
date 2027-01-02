@@ -1145,8 +1145,9 @@ current Operator. See [stalled rollout recovery](https://cubesandbox.com/guide/k
 
 Clean those items using the platform runbook for the target environment.
 
-### Platform global egress policy and node allowlist
+### Platform global egress policy and global allowlist
 
+New node deployments of this release enable the global denylist by default.
 Manage `common.global_egress_policy` only in `Cubelet/dynamicconf/conf.yaml`
 on each compute node. Helm does not set the denylist. New nodes without an
 existing file enable `deny_enabled: true` with 14 IPv4 CIDRs and
@@ -1157,19 +1158,27 @@ omitted, `null` or empty `deny_out` denies nothing. A missing DNS learning
 switch upgrades to `false`.
 DNS-learn semantics are in [network policy](../../../docs/guide/network-policy.md#platform-global-egress-policy).
 
+To let sandboxes reach a service inside a denied range, add that service's
+CIDR, single IP as `IP/32`, or `IP+protocol+port` to the global allowlist
+`cubeNode.operatorAllowOut`. If compute nodes or control-plane services use
+public IPs, add those public IPs as `IP/32` or CIDRs to the denylist. The 14
+prefilled CIDRs do not include ordinary public addresses.
+
 Before scheduling, verify `sudo cubevsmapdump --map global_egress`. Cubelet
-hot-reloads the global policy, operator list and node DNS from one snapshot.
-With enforcement on, operator entries and explicitly configured node IPv4 DNS
+hot-reloads the global policy, global allowlist and node DNS from one snapshot.
+With enforcement on, global-allowlist entries and explicitly configured node IPv4 DNS
 (TCP/UDP 53) produce `skip` entries that defer to sandbox policy. Longest prefix
 wins; `deny` wins identical keys. On already enabled nodes, overlapping targets
 may become reachable. Rolling back to the deny-only version blocks them again.
 
-Keep DNS and operator grants in `runtime-values.yaml` on each upgrade.
-Use `operatorAllowOut: []` to clear grants. Helm validates both lists.
+Keep DNS and the global allowlist in `runtime-values.yaml` on each upgrade.
+Use `operatorAllowOut: []` to clear the allowlist. Helm validates both lists.
 
-仅在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改 `common.global_egress_policy`，Helm 不下发黑名单。无旧文件的新节点默认开启 `deny_enabled: true`，预填 14 条 IPv4 网段，并开启 `dns_learn_server_ip_check_enabled: true`。升级和 Pod 重建时，复用 toolbox hostPath 中的旧配置文件会完整保留策略，不补齐缺失字段。整个块缺失或为 `null` 时保持关闭且无列表。省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。升级时缺少 DNS 学习开关则写入 `false`。DNS 学习语义见[平台全局出网策略](../../../docs/zh/guide/network-policy.md#平台全局出网策略)。
+新版本在新节点部署时默认开启全局黑名单。仅在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改 `common.global_egress_policy`，Helm 不下发黑名单。无旧文件的新节点默认开启 `deny_enabled: true`，预填 14 条 IPv4 网段，并开启 `dns_learn_server_ip_check_enabled: true`。升级和 Pod 重建时，复用 toolbox hostPath 中的旧配置文件会完整保留策略，不补齐缺失字段。整个块缺失或为 `null` 时保持关闭且无列表。省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。升级时缺少 DNS 学习开关则写入 `false`。DNS 学习语义见[平台全局出网策略](../../../docs/zh/guide/network-policy.md#平台全局出网策略)。
 
-允许调度前用 `sudo cubevsmapdump --map global_egress` 核对。Cubelet 用同一份快照热加载全局策略、运维放行和节点 DNS。全局策略开启时，运维放行项和节点显式配置的 IPv4 DNS（TCP/UDP 53）生成 `skip` 条目，交给沙箱策略判断。最长前缀匹配，键完全相同时 `deny` 优先。已开启拒绝的节点升级后，重叠目标可能变得可达；回退到旧版仅含拒绝规则的实现将再次阻断访问。每次升级仍需在 `runtime-values.yaml` 中保留 DNS 和运维放行配置，使用 `operatorAllowOut: []` 清空放行列表。Helm 校验这两项配置。
+沙箱需要访问黑名单网段内的服务时，把该服务的网段、单 IP（写成 `IP/32`），或 `IP+协议+端口` 写入全局白名单 `cubeNode.operatorAllowOut`。计算节点或管控服务使用公网 IP 时，把这些公网 IP（写成 `IP/32`）或网段加入黑名单。预填的 14 条网段不含普通公网地址。
+
+允许调度前用 `sudo cubevsmapdump --map global_egress` 核对。Cubelet 用同一份快照热加载全局策略、全局白名单和节点 DNS。全局策略开启时，全局白名单和节点显式配置的 IPv4 DNS（TCP/UDP 53）生成 `skip` 条目，交给沙箱策略判断。最长前缀匹配，键完全相同时 `deny` 优先。已开启拒绝的节点升级后，重叠目标可能变得可达；回退到旧版仅含拒绝规则的实现将再次阻断访问。每次升级仍需在 `runtime-values.yaml` 中保留 DNS 和全局白名单配置，使用 `operatorAllowOut: []` 清空白名单。Helm 校验这两项配置。
 
 ```yaml
 cubeNode:
@@ -1184,17 +1193,19 @@ cubeNode:
     - "10.0.0.80:443:tcp"
 ```
 
-`cubeNode.operatorAllowOut` is supported on both fresh installs and upgrades.
-Use one IPv4 CIDR (all ports), `IP:port:tcp`, `IP:port:udp`, or `IP:icmp` per item
-(up to 512 entries). Entries are merged into each sandbox's `allow_out_v3` map
-at policy install/update (not persisted into caller policy), preserving CubeEgress L7
-precedence. Hot reload changes global exceptions but leaves existing sandbox
-grants unchanged until policy update or recreation. Policy updates reuse the saved resolver.
+`cubeNode.operatorAllowOut` is the global allowlist. It is supported on both fresh
+installs and upgrades. Use one IPv4 CIDR (all ports), `IP:port:tcp`, `IP:port:udp`,
+or `IP:icmp` per item (up to 512 entries). After a new node enables the denylist
+by default, put denied-range services that sandboxes must reach on this list.
+Entries are merged into each sandbox's `allow_out_v3` map at policy install/update
+(not persisted into caller policy), preserving CubeEgress L7 precedence. Hot reload
+updates global `SKIP` entries immediately but leaves existing sandbox grants
+unchanged until policy update or recreation. Policy updates reuse the saved resolver.
 
 See [global egress policy](../../../docs/guide/network-policy.md#platform-global-egress-policy)
 and [upgrade compatibility](../../../docs/guide/network-policy.md#upgrade-compatibility)
 for details.
 
-`cubeNode.operatorAllowOut` 在全新安装与升级时均可配置，写入计算节点的 `common.operator_allow_out`，安装或更新策略时合入每个沙箱的 `allow_out_v3`（不持久化到用户策略，保留 CubeEgress L7 优先级）。每项支持 IPv4 CIDR（全部端口）、`IP:端口:tcp`、`IP:端口:udp` 或 `IP:icmp`，上限 512 条。热加载会更新全局例外，但存量沙箱要等到更新策略或重建才会刷新放行项。更新策略时沿用已保存的解析器。
+`cubeNode.operatorAllowOut` 就是全局白名单，在全新安装与升级时均可配置，写入计算节点的 `common.operator_allow_out`。新节点默认开启全局黑名单后，沙箱要访问黑名单网段内的服务，就把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写进这份名单。安装或更新策略时合入每个沙箱的 `allow_out_v3`（不持久化到用户策略，保留 CubeEgress L7 优先级）。每项支持 IPv4 CIDR（全部端口）、`IP:端口:tcp`、`IP:端口:udp` 或 `IP:icmp`，上限 512 条。热加载会立刻更新全局 `SKIP`，但存量沙箱要等到更新策略或重建才会刷新放行项。更新策略时沿用已保存的解析器。
 
 更多说明见[平台全局出网策略](../../../docs/zh/guide/network-policy.md#平台全局出网策略)与[升级兼容性](../../../docs/zh/guide/network-policy.md#升级兼容性)。

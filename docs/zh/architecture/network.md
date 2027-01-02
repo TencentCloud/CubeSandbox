@@ -219,9 +219,9 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 - `DNSCatchAll` —— 可选的 `*` 全域名通配 L7 规则及其显式或默认 `(port, scheme)` 集合。
 - `DenyOut` —— IPv4/CIDR 拒绝列表。
 
-Cubelet 在恢复前同步已固定的 `global_egress`，仅在同步成功且所有过滤器均挂载成功后才移除旧 `global_deny_out` 的 pin。启用 `common.global_egress_policy.deny_enabled: true`（全新安装默认值）时，全局 `deny_out` 网段生成 `DENY`，`common.operator_allow_out` 的网段、单 IP 的 TCP/UDP 端口或 ICMP 目标生成 `SKIP`。`common.default_dns_servers` 显式配置的 IPv4 地址生成 TCP/UDP 53 的 `SKIP`。完整的 56 位键优先于 IPv4 `/32`。关闭时该表为空。
+Cubelet 在恢复前同步已固定的 `global_egress`，仅在同步成功且所有过滤器均挂载成功后才移除旧 `global_deny_out` 的 pin。启用 `common.global_egress_policy.deny_enabled: true`（新节点部署默认值）时，全局 `deny_out` 网段生成 `DENY`，全局白名单 `common.operator_allow_out` 的网段、单 IP 的 TCP/UDP 端口或 ICMP 目标生成 `SKIP`。`common.default_dns_servers` 显式配置的 IPv4 地址生成 TCP/UDP 53 的 `SKIP`。完整的 56 位键优先于 IPv4 `/32`。关闭时该表为空。新节点默认开启全局黑名单后，沙箱要访问黑名单网段内的服务，就把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写入全局白名单。计算节点或管控服务使用公网 IP 时，把这些地址写成 `IP/32` 或网段加入黑名单。
 
-Cubelet 用同一份热加载快照同步三项配置。Map 写入不是原子操作，也不会批量改写已安装的沙箱策略。无论全局开关如何，安装或更新策略时都会将运维放行合入 `allow_out_v3`，保留 L7 优先级。沙箱仅在有域名规则时自动放行 DNS，更新时沿用已保存的解析器。调用方指定的 DNS 和 `allow_out` 均不产生全局例外。
+Cubelet 用同一份热加载快照同步三项配置。Map 写入不是原子操作，也不会批量改写已安装的沙箱策略。无论全局开关如何，安装或更新策略时都会将全局白名单合入 `allow_out_v3`，保留 L7 优先级。沙箱仅在有域名规则时自动放行 DNS，更新时沿用已保存的解析器。调用方指定的 DNS 和 `allow_out` 均不产生全局例外。
 
 策略可在运行时通过更新内层 LPM Trie 并递增 `mvm_meta.policy_version` 生效，无需卸载或重新加载 BPF 程序。
 
@@ -297,7 +297,7 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 
 使用 hairpin 的注意点：
 
-- **出网策略照常生效**。全新安装默认拒绝节点私网网段。需要 hairpin 时，可通过节点级 `operator_allow_out` 为 `<nodeIP>:<hostPort>:tcp` 配置例外，交给沙箱策略判断，无需排除整个节点。仅靠沙箱 `allow_out` 无法覆盖全局 `DENY`。
+- **出网策略照常生效**。新节点部署默认拒绝节点私网网段。需要 hairpin 时，可通过全局白名单 `operator_allow_out` 为 `<nodeIP>:<hostPort>:tcp` 配置例外，交给沙箱策略判断，无需排除整个节点。仅靠沙箱 `allow_out` 无法覆盖全局 `DENY`。
 - **不支持对母机 IP 配置 L7 域名规则**：hairpin 报文若被判定为 L7 代理流量会被直接 RST（L7 代理解析的是外部服务，从宿主协议栈无法触达 hostPort）。
 - SNAT 临时端口段（`30000` 起）与 hostPort 段（`20000`--`29999`）不重叠，回包在主网卡 ingress 上不会误命中 `remote_port_mapping`。
 - 每条 hairpin 连接会建立一对常规 SNAT 会话（egress + ingress），由现有会话回收器按超时清理；沙箱回滚的 generation 语义与普通出口连接一致。

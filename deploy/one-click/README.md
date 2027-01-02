@@ -365,8 +365,9 @@ After a control-node installation, open the dashboard at:
 http://<target-host>:12088
 ```
 
-### Platform global egress policy
+### Platform global egress denylist and allowlist
 
+New node deployments of this release enable the global denylist by default.
 Edit `common.global_egress_policy` only in `Cubelet/dynamicconf/conf.yaml` on
 each compute node. Neither `install.sh` nor `install-compute.sh` accepts a
 denylist override. `--mode=install` resets `Cubelet/dynamicconf/conf.yaml` to
@@ -375,9 +376,16 @@ With an existing file, `--mode=upgrade` preserves the entire `common.global_egre
 block without filling in missing fields. An absent or `null` block stays disabled
 with no list. An omitted, `null` or empty `deny_out` denies nothing. Set
 `deny_enabled: false` to disable enforcement without losing the list.
-Upgrades also preserve `common.default_dns_servers`, `common.operator_allow_out`,
-`common.dns_learn_server_ip_check_enabled` (a missing DNS-learn key is written
-as `false`) and node-local `host` settings (`scheduler_label`, `quota`, and `gc`).
+Upgrades also preserve `common.default_dns_servers`, the global allowlist
+`common.operator_allow_out`, `common.dns_learn_server_ip_check_enabled` (a
+missing DNS-learn key is written as `false`) and node-local `host` settings
+(`scheduler_label`, `quota`, and `gc`).
+
+To let sandboxes reach a service inside a denied range, add that service's
+CIDR, single IP as `IP/32`, or `IP+protocol+port` to the global allowlist
+`common.operator_allow_out`. If compute nodes or control-plane services use
+public IPs, add those public IPs as `IP/32` or CIDRs to the denylist. The 14
+prefilled CIDRs do not include ordinary public addresses.
 
 Use `--mode=upgrade` on both single-host and compute-only upgrades. Before
 replacing `Cubelet/dynamicconf/conf.yaml`, the installer saves it under
@@ -389,11 +397,11 @@ invalid settings or a missing installed `conf.yaml` stop the upgrade.
 
 Before scheduling workloads, verify `sudo cubevsmapdump --map global_egress`.
 Check host, metadata and control-plane protection. If denies were already on,
-review overlaps: more specific operator and explicit node IPv4 DNS (TCP/UDP 53)
-exceptions now defer to sandbox policy, including L7. Rolling back to the
-deny-only version restores deny precedence and may interrupt access.
+review overlaps: more specific global-allowlist and explicit node IPv4 DNS
+(TCP/UDP 53) exceptions now defer to sandbox policy, including L7. Rolling back
+to the deny-only version restores deny precedence and may interrupt access.
 
-Cubelet hot-reloads global policy, operator entries and node DNS from one
+Cubelet hot-reloads global policy, the global allowlist and node DNS from one
 snapshot. Map changes are not atomic and affect the next outgoing packet
 once applied. Existing sandbox grants change only on policy update or
 recreation; updates reuse the saved resolver. The DNS learning check also

@@ -5,15 +5,15 @@
 全新安装默认开启 `common.global_egress_policy.deny_enabled`，并预置 14 个 IPv4 CIDR。升级保留原策略。开关缺失或为 `false` 时，`global_egress` 为空。开启后，即使 `deny_out` 为空，Cubelet 也会一起热更新以下三项节点配置：
 
 - `common.global_egress_policy.deny_out` 生成 `deny` CIDR。
-- `common.operator_allow_out` 生成 `skip` CIDR 或精确的 TCP、UDP、ICMP 目标。
+- 全局白名单 `common.operator_allow_out` 生成 `skip` CIDR 或精确的 TCP、UDP、ICMP 目标。
 - `common.default_dns_servers` 中显式配置的 IPv4 地址只为 UDP/53 和 TCP/53 生成 `skip`。租户自定义 DNS 不会生成 `skip`。
 
-最长前缀优先（协议级 `/56` 优先于 `/32`），同键时 `deny` 优先。`skip` 只跳过全局拦截，仍需通过沙箱和 L7 策略。全局变更从下一个包生效。新建沙箱或替换网络策略时即可获取最新运维放行项，无需重启 Cubelet；存量沙箱保留原放行项，直至替换策略或重建。仅配置域名规则时才会为沙箱自动放行 DNS。
+最长前缀优先（协议级 `/56` 优先于 `/32`），同键时 `deny` 优先。`skip` 只跳过全局拦截，仍需通过沙箱和 L7 策略。全局变更从下一个包生效。新建沙箱或替换网络策略时即可获取最新全局白名单，无需重启 Cubelet；存量沙箱保留原放行项，直至替换策略或重建。仅配置域名规则时才会为沙箱自动放行 DNS。
 
 ## 测试文件
 
 - `test_framework.py` — 离线验证真实打包 YAML 的改写与恢复、Map 延迟更新、超时和读取失败。安装和升级的策略继承由 `Cubelet/pkg/config/stage_test.go` 覆盖；容器重复部署由 `deploy/kubernetes/images/scripts/test-cubelet-policy.sh` 覆盖。
-- `test_dataplane.py` — 全局拒绝与跳过规则优先级、运维放行和 DNS 热更新、L7 拒绝、开关、通过省略列表、`null`、`[]` 或删除策略解除已有拦截、非法热更新及修正、存量 TCP 会话撤销、UDP/TCP/ICMP 和静态 IP 端口限制。当 `dns_learn_server_ip_check_enabled` 开启时，对未授权解析器的 `/32` 放行只能恢复 UDP/53，不能学习；关闭开关后恢复原有学习路径。
+- `test_dataplane.py` — 全局拒绝与跳过规则优先级、全局白名单和 DNS 热更新、L7 拒绝、开关、通过省略列表、`null`、`[]` 或删除策略解除已有拦截、非法热更新及修正、存量 TCP 会话撤销、UDP/TCP/ICMP 和静态 IP 端口限制。当 `dns_learn_server_ip_check_enabled` 开启时，对未授权解析器的 `/32` 放行只能恢复 UDP/53，不能学习；关闭开关后恢复原有学习路径。
 - `test_port_limits.py` — 域名及 L7 主机的端口规则八条成功、九条失败。
 
 ## 运行前置条件

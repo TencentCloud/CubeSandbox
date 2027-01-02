@@ -31,7 +31,7 @@ You must have a working control node deployed via the [Self-Build Deployment Gui
 ```
 
 - The **control node** runs the full stack: orchestration (CubeMaster), node management (CubeOps), API gateway (cube-api), proxy (CubeProxy + CoreDNS), databases (MySQL + Redis), the bundled MinIO S3 volume store, and also acts as a compute node itself.
-- On each **compute node**, `Cubelet` registers with `CubeOps` and receives scheduling requests from `CubeMaster`. It hot-reloads the [global egress policy](./network-policy.md#platform-global-egress-policy) (`common.global_egress_policy`, `common.operator_allow_out`, `common.default_dns_servers`) and `common.dns_learn_server_ip_check_enabled` from `Cubelet/dynamicconf/conf.yaml`. `CubeEgress` handles traffic that requires an L7 proxy.
+- On each **compute node**, `Cubelet` registers with `CubeOps` and receives scheduling requests from `CubeMaster`. It hot-reloads the [global egress policy](./network-policy.md#platform-global-egress-policy) (global denylist `common.global_egress_policy`, global allowlist `common.operator_allow_out`, `common.default_dns_servers`) and `common.dns_learn_server_ip_check_enabled` from `Cubelet/dynamicconf/conf.yaml`. New node deployments enable the global denylist by default. To let sandboxes reach a service inside a denied range, add that service's CIDR, single IP as `IP/32`, or `IP+protocol+port` to the global allowlist. If compute nodes or control-plane services use public IPs, add those addresses as `IP/32` or CIDRs to the denylist. `CubeEgress` handles traffic that requires an L7 proxy.
 
 ## Prerequisites
 
@@ -160,7 +160,7 @@ On the control node, check node readiness:
 cubeopscli node list --json
 ```
 
-Confirm that every expected node appears with both `ReportedReady` and `Healthy` set to `true`. On each new compute node, review `common.global_egress_policy` in `Cubelet/dynamicconf/conf.yaml`, then check `/etc/resolv.conf` and resolve an application domain inside a sandbox on the new node.
+Confirm that every expected node appears with both `ReportedReady` and `Healthy` set to `true`. On each new compute node, review the global denylist `common.global_egress_policy` and global allowlist `common.operator_allow_out` in `Cubelet/dynamicconf/conf.yaml`. New nodes enable the denylist by default; put denied-range services on the allowlist as a CIDR, `IP/32`, or `IP+protocol+port`, and add public IPs of compute nodes or control-plane services to the denylist as `IP/32` or CIDRs. Then check `/etc/resolv.conf` and resolve an application domain inside a sandbox on the new node.
 
 ## Configure CubeMaster Scheduler Scoring
 

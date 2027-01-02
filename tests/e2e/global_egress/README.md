@@ -5,15 +5,15 @@ End-to-end tests for Cubelet `dynamicconf/conf.yaml` hot reload and the CubeVS e
 Fresh installs enable `common.global_egress_policy.deny_enabled` with 14 IPv4 CIDRs. Upgrades retain the previous policy. A missing or false switch leaves `global_egress` empty. When enabled, even with an empty `deny_out`, Cubelet reconciles three node settings together:
 
 - `common.global_egress_policy.deny_out` supplies `deny` CIDRs.
-- `common.operator_allow_out` supplies `skip` CIDRs and exact TCP, UDP or ICMP targets.
+- `common.operator_allow_out` (the global allowlist) supplies `skip` CIDRs and exact TCP, UDP or ICMP targets.
 - Explicit IPv4 addresses in `common.default_dns_servers` supply `skip` for UDP/53 and TCP/53 only. Tenant DNS settings never add skips.
 
-Longest prefix wins (`/56` protocol targets beat `/32`); identical keys favor `deny`. A `skip` still requires sandbox and L7 approval. Global changes apply on the next packet. New or policy-updated sandboxes pick up operator grants without restarting Cubelet; existing grants stay until policy replacement or recreation. Automatic sandbox DNS grants require domain rules.
+Longest prefix wins (`/56` protocol targets beat `/32`); identical keys favor `deny`. A `skip` still requires sandbox and L7 approval. Global changes apply on the next packet. New or policy-updated sandboxes pick up global-allowlist grants without restarting Cubelet; existing grants stay until policy replacement or recreation. Automatic sandbox DNS grants require domain rules.
 
 ## Test Files
 
 - `test_framework.py` — Offline checks for editing and restoring the packaged YAML, delayed map updates, timeouts and dump errors. See `Cubelet/pkg/config/stage_test.go` for policy inheritance on install and upgrade, and `deploy/kubernetes/images/scripts/test-cubelet-policy.sh` for repeated container staging.
-- `test_dataplane.py` — Deny/skip precedence, hot reload of operator grants and DNS, L7 rejection, toggling, clearing a live deny via omitted/`null`/`[]` lists or policy removal, invalid reload and correction, TCP session revocation, UDP/TCP/ICMP and static IP port limits. When `dns_learn_server_ip_check_enabled` is on, a `/32` grant to an unauthorized resolver restores UDP/53 without learning; turning the switch off restores the previous learning path.
+- `test_dataplane.py` — Deny/skip precedence, hot reload of the global allowlist and DNS, L7 rejection, toggling, clearing a live deny via omitted/`null`/`[]` lists or policy removal, invalid reload and correction, TCP session revocation, UDP/TCP/ICMP and static IP port limits. When `dns_learn_server_ip_check_enabled` is on, a `/32` grant to an unauthorized resolver restores UDP/53 without learning; turning the switch off restores the previous learning path.
 - `test_port_limits.py` — Eight port rules accepted and nine rejected for domains and L7 hosts.
 
 ## Requirements

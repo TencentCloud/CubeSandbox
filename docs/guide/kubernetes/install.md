@@ -181,15 +181,17 @@ The operator deploys one `cube-node` StatefulSet per compute node. **Pod network
 
 :::
 
-**Platform global egress policy and node allowlist**
+**Platform global egress policy and global allowlist**
 
-Helm does not set the denylist. Edit `common.global_egress_policy` in each compute node's `Cubelet/dynamicconf/conf.yaml`. Fresh nodes enable `deny_enabled: true` with 14 IPv4 CIDRs. Reusing a toolbox hostPath with an existing file preserves the entire block, including absence or `null` (disabled with no list) and omitted fields.
+New node deployments of this release enable the global denylist by default. Helm does not set the denylist. Edit `common.global_egress_policy` in each compute node's `Cubelet/dynamicconf/conf.yaml`. Fresh nodes enable `deny_enabled: true` with 14 IPv4 CIDRs. Reusing a toolbox hostPath with an existing file preserves the entire block, including absence or `null` (disabled with no list) and omitted fields.
 
-Configure operator grants in `runtime-values.yaml`:
+To let sandboxes reach a service inside a denied range, add that service's CIDR, single IP as `IP/32`, or `IP+protocol+port` to the global allowlist. If compute nodes or control-plane services use public IPs, add those public IPs as `IP/32` or CIDRs to the denylist. The 14 prefilled CIDRs do not include ordinary public addresses.
 
-- `cubeNode.operatorAllowOut: []` configures `common.operator_allow_out` (IPv4 CIDRs, `<ip>[/32]:<port>:tcp|udp` or `<ip>[/32]:icmp`). When enforcement is on, these targets and explicit node IPv4 DNS servers (TCP/UDP 53) supply global `SKIP` entries. `SKIP` defers to sandbox policy. Operator grants merge into each sandbox's `allow_out_v3` at policy install/update without bypassing L7.
+Configure the global allowlist in `runtime-values.yaml`:
 
-The container applies the operator list at startup. See the [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy-and-node-allowlist) for complete examples.
+- `cubeNode.operatorAllowOut: []` configures `common.operator_allow_out` (IPv4 CIDRs, `<ip>[/32]:<port>:tcp|udp` or `<ip>[/32]:icmp`). When enforcement is on, these targets and explicit node IPv4 DNS servers (TCP/UDP 53) supply global `SKIP` entries. `SKIP` defers to sandbox policy. The global allowlist merges into each sandbox's `allow_out_v3` at policy install/update without bypassing L7.
+
+The container applies the global allowlist at startup. See the [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy-and-global-allowlist) for complete examples.
 
 **Tracing (optional)**
 
@@ -267,6 +269,7 @@ Expect:
 - `cube-node` Ready count = number of nodes labeled `cube-node=true`
 - All services in the `cube-system` namespace are Ready
 - `helm test` passes
+- On each new compute node, `sudo cubevsmapdump --map global_egress` shows the default denylist and only the intended global-allowlist entries
 
 **Access the Cube WebUI:**
 
@@ -411,7 +414,7 @@ More detail in the other docs in this directory:
 
 ## Next steps
 
-- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: Before scheduling, run `sudo cubevsmapdump --map global_egress` on each new node. Check that hosts and control-plane services are protected and that only intended exceptions apply. Private host ports may need an explicit operator port exception. Fresh nodes use `dns_learn_server_ip_check_enabled: true`.
+- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: New nodes enable the global denylist by default. Before scheduling, run `sudo cubevsmapdump --map global_egress` on each new node. Check that hosts and control-plane services are protected and that only intended global-allowlist entries apply. If compute nodes or control-plane services use public IPs, add those addresses as `IP/32` or CIDRs to the denylist. For private host ports, add `<nodeIP>:<hostPort>:tcp` to the global allowlist. Fresh nodes use `dns_learn_server_ip_check_enabled: true`.
 - [Kubernetes Deployment Overview](./index.md)
 - [Architecture](./architecture.md)
 - [Upgrade](./upgrade.md)

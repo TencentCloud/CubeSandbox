@@ -652,6 +652,8 @@ sudo ./install-compute.sh
 5. 若在 `.env` 中开启了 `ONE_CLICK_ENABLE_OBSERVABILITY=1`，自动安装并启动本机 OpenTelemetry Collector（`cube-sandbox-otelcol.service`），采集 Cubelet 指标与沙箱 `stdout`/`stderr` 日志并推送至指定后端。
 6. 启动 `cube-sandbox-compute.target` 下的计算面服务，并自动运行 `quickcheck.sh` 完成基础自检。
 
+新计算节点默认开启全局黑名单。允许调度前核对 `Cubelet/dynamicconf/conf.yaml`：沙箱要访问黑名单网段内的服务时，把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写入全局白名单 `common.operator_allow_out`；计算节点或管控服务使用公网 IP 时，把这些地址写成 `IP/32` 或网段加入黑名单。详见[平台全局出网策略](./network-policy.md#平台全局出网策略)。
+
 ::: details 可选：为已运行的计算节点增量启用可观测性（不影响存量沙箱）
 如果计算节点已经完成部署、事后想补装可观测性 Collector，无需重跑 `install-compute.sh`，直接在计算节点以 root 执行独立脚本即可（离线或无法直连 GitHub 的节点即使配置了 `MIRROR=cn`，安装脚本仍会尝试从 `github.com` 下载 `otelcol-contrib`，请提前准备二进制并通过 `CUBE_OTELCOL_BIN=/tmp/otelcol-contrib` 传入，**切勿直接指向目标安装路径 `/usr/local/bin/otelcol-contrib`**）：
 
@@ -775,6 +777,10 @@ curl -fsS http://127.0.0.1:9998/v1/metrics/resource | head -n 20
 # 检查最近日志确认无远端推送报错（连接拒绝、401/403、路径错误等）
 sudo journalctl -u cube-sandbox-otelcol.service -n 50 --no-pager
 ```
+
+6. **核对全局黑名单和全局白名单**：
+
+新计算节点默认开启全局黑名单。允许调度前，在各新节点执行 `sudo cubevsmapdump --map global_egress`，并核对 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy` 与 `common.operator_allow_out`。黑名单网段内需要访问的服务按网段、`IP/32` 或 `IP+协议+端口` 写入白名单；公网 IP 的计算节点或管控服务按 `IP/32` 或网段加入黑名单。
 
 ### 4.3 跨平面注册与连通性检查
 
@@ -1082,8 +1088,8 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
    - 在 WebUI「组件仓库」导入新版 `one-click` 安装包，使新旧版本的 `cube-shim`、`cube-image`、`cube-agent`、`cube-kernel-scf` 能够共存，避免升级后老模板与老快照失效。
 5. **规划宿主机内核变更（仅涉及升级宿主机内核时需要）**：
    - 如果本次同步升级物理机/虚拟机内核（包括 PVM 宿主内核），先通过 `cubeopscli machine-type` 将同 CPU 的计算节点绑定到同一机型，防止跨机恢复因内核小版本不同被拦截。
-6. **从 `v0.9.0` 及之前版本升级时核对节点本地 `global_egress_policy` 与 `operator_allow_out`**：
-   - 计算节点 `--mode=upgrade` 会保留节点本地 `conf.yaml` 网络配置，含 `common.dns_learn_server_ip_check_enabled`（缺键写入 `false`）。升级后节点继续按旧路径学习，直到运维把该键改成 `true`。详见[平台全局出网策略](./network-policy.md#平台全局出网策略)和[从 v0.9.0 及之前版本升级](./network-policy.md#upgrade-from-v0-9-0)。
+6. **从 `v0.9.0` 及之前版本升级时核对节点本地全局黑名单 `global_egress_policy` 与全局白名单 `operator_allow_out`**：
+   - 计算节点 `--mode=upgrade` 会保留节点本地 `conf.yaml` 网络配置，含 `common.dns_learn_server_ip_check_enabled`（缺键写入 `false`）。升级后节点继续按旧路径学习，直到运维把该键改成 `true`。新加入的计算节点默认开启全局黑名单。沙箱要访问黑名单网段内的服务时，把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写入全局白名单。计算节点或管控服务使用公网 IP 时，把这些地址写成 `IP/32` 或网段加入黑名单。详见[平台全局出网策略](./network-policy.md#平台全局出网策略)和[从 v0.9.0 及之前版本升级](./network-policy.md#upgrade-from-v0-9-0)。
 
 <a id="option-a-in-cluster-blue-green"></a>
 
