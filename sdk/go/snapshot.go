@@ -168,14 +168,18 @@ func (c *Client) WaitSnapshotRemoteReady(ctx context.Context, snapshotID string,
 		pollInterval = time.Second
 	}
 
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+	deadline := time.Now().Add(timeout)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	var lastStatus string
-	for {
-		info, err := c.GetSnapshot(ctx, snapshotID)
+	for waitCtx.Err() == nil && time.Now().Before(deadline) {
+		info, err := c.GetSnapshot(waitCtx, snapshotID)
+		if waitCtx.Err() != nil || !time.Now().Before(deadline) {
+			break
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -195,13 +199,14 @@ func (c *Client) WaitSnapshotRemoteReady(ctx context.Context, snapshotID string,
 		}
 
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-deadline.C:
-			return nil, fmt.Errorf("snapshot %q remoteStatus did not reach 'ready' within %s (last status: %q)", snapshotID, timeout, lastStatus)
+		case <-waitCtx.Done():
 		case <-ticker.C:
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("snapshot %q remoteStatus did not reach 'ready' within %s (last status: %q)", snapshotID, timeout, lastStatus)
 }
 
 // ListSnapshots pages through snapshots (GET /snapshots). It returns the page

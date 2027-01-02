@@ -184,14 +184,18 @@ func (s *Sandbox) WaitPauseRemoteReady(ctx context.Context, timeout, interval ti
 		interval = time.Second
 	}
 
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+	deadline := time.Now().Add(timeout)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	var lastStatus string
-	for {
-		info, err := s.GetInfo(ctx)
+	for waitCtx.Err() == nil && time.Now().Before(deadline) {
+		info, err := s.GetInfo(waitCtx)
+		if waitCtx.Err() != nil || !time.Now().Before(deadline) {
+			break
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -215,13 +219,14 @@ func (s *Sandbox) WaitPauseRemoteReady(ctx context.Context, timeout, interval ti
 		}
 
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-deadline.C:
-			return nil, fmt.Errorf("sandbox %q pauseRemoteStatus did not reach 'ready' within %s (last status: %q)", s.SandboxID, timeout, lastStatus)
+		case <-waitCtx.Done():
 		case <-ticker.C:
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("sandbox %q pauseRemoteStatus did not reach 'ready' within %s (last status: %q)", s.SandboxID, timeout, lastStatus)
 }
 
 // Resume resumes a paused sandbox.

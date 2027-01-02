@@ -1088,3 +1088,26 @@ func TestRemoteStatusErrorsOnEmptyOrFailed(t *testing.T) {
 		t.Fatalf("expected pausing timeout error, got %v", err)
 	}
 }
+
+func TestRemoteReadyRejectsLateSuccess(t *testing.T) {
+	// Simulate a transport that returns a successful response even after cancellation.
+	const timeout = 50 * time.Millisecond
+	client := NewClient(Config{}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		time.Sleep(2 * timeout)
+		body := `{"sandboxID":"sb-1","state":"paused","pauseRemoteStatus":"ready"}`
+		if req.URL.Path == "/snapshots" {
+			body = `[{"snapshotID":"snap-1","remoteStatus":"ready"}]`
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}))
+	sb := &Sandbox{client: client, SandboxID: "sb-1"}
+
+	t.Run("snapshot", func(t *testing.T) {
+		_, err := client.WaitSnapshotRemoteReady(context.Background(), "snap-1", timeout, time.Second)
+		require.ErrorContains(t, err, "remoteStatus did not reach")
+	})
+	t.Run("pause", func(t *testing.T) {
+		_, err := sb.WaitPauseRemoteReady(context.Background(), timeout, time.Second)
+		require.ErrorContains(t, err, "pauseRemoteStatus did not reach")
+	})
+}
