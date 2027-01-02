@@ -344,6 +344,7 @@ export default withMermaid(defineConfig({
                     { text: 'Pi Agent', link: '/guide/integrations/pi-agent' },
                     { text: 'LangGraph', link: '/guide/integrations/langgraph' },
                     { text: 'OpenAI Agents SDK', link: '/guide/integrations/openai-agents-sdk' },
+                    { text: 'Strands Agents', link: '/guide/integrations/strands-agents' },
                     { text: 'Ubuntu Desktop', link: '/guide/integrations/ubuntu-desktop' }
                   ]
                 },
@@ -609,6 +610,7 @@ export default withMermaid(defineConfig({
                     { text: 'Pi Agent', link: '/zh/guide/integrations/pi-agent' },
                     { text: 'LangGraph', link: '/zh/guide/integrations/langgraph' },
                     { text: 'OpenAI Agents SDK', link: '/zh/guide/integrations/openai-agents-sdk' },
+                    { text: 'Strands Agents', link: '/zh/guide/integrations/strands-agents' },
                     { text: 'Ubuntu 桌面沙箱', link: '/zh/guide/integrations/ubuntu-desktop' }
                   ]
                 },
