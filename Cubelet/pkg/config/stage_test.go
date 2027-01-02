@@ -139,7 +139,7 @@ func TestStageConfig(t *testing.T) {
 			got.Common.DefaultDNSServers = defaults.Common.DefaultDNSServers
 			got.Common.OperatorAllowOut = defaults.Common.OperatorAllowOut
 			got.Common.DNSLearnServerIPCheckEnabled = defaults.Common.DNSLearnServerIPCheckEnabled
-			if !reflect.DeepEqual(got, defaults) || !bytes.Contains(data, []byte("# Node-local allowlist")) {
+			if !reflect.DeepEqual(got, defaults) || !bytes.Contains(data, []byte("# Global allowlist")) {
 				t.Fatal("lost packaged siblings or comments")
 			}
 		})
