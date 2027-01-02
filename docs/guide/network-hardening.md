@@ -18,8 +18,8 @@ entire page and apply at least one of the hardening strategies below.
 
 For ordinary IPv4 egress, CubeVS checks two layers:
 
-1. When enabled, the node's `global_egress` map uses the longest matching prefix. `deny_out` supplies `DENY`; the global allowlist `operator_allow_out` and explicit node IPv4 DNS servers (TCP/UDP 53 only) supply `SKIP`. Identical keys favor `DENY`. A winning `DENY` blocks the packet even if sandbox policy allows it.
-2. `SKIP`, no match or disabled enforcement leaves the decision to sandbox policy. Sandbox `allow_out` takes precedence over sandbox `deny_out`; L7 rules still apply. Neither caller DNS nor sandbox `allow_out` creates a global exception.
+1. When enabled, the node's denylist and allowlist use the longest matching mask. `deny_out` is the denylist; the global allowlist `operator_allow_out` and explicit node IPv4 DNS servers (TCP/UDP 53 only) are the allowlist. Identical keys favor the denylist. A winning denylist match blocks the packet even if sandbox policy allows it.
+2. An allowlist match, no match or disabled enforcement leaves the decision to sandbox policy. Sandbox `allow_out` takes precedence over sandbox `deny_out`; L7 rules still apply. Neither caller DNS nor sandbox `allow_out` creates a global allowlist entry.
 
 See [Network Policy](./network-policy.md) for the full `allow_out` and `deny_out` fields.
 
@@ -29,7 +29,7 @@ New node deployments of this release enable the global denylist by default. The 
 
 Configure them with these two rules:
 
-- **To let sandboxes reach a service inside a denied range**, add that service's CIDR, single IP as `IP/32`, or `IP+protocol+port` to the global allowlist `common.operator_allow_out`. Sandbox `allow_out` alone cannot override a global `DENY`.
+- **To let sandboxes reach a service inside a denied range**, add that service's CIDR, single IP as `IP/32`, or `IP+protocol+port` to the global allowlist `common.operator_allow_out`. Sandbox `allow_out` alone cannot override a winning global denylist match.
 - **To block sandboxes from public IP ranges**, for example when compute nodes or control-plane services use public IPs, add those IPs or CIDRs to the global denylist `deny_out`. The 14 prefilled CIDRs do not include ordinary public addresses, and host addresses are not added automatically.
 
 ### Denylist
@@ -105,7 +105,7 @@ Where to configure it:
 - One-click / hybrid: edit `common.operator_allow_out` in each compute node's `Cubelet/dynamicconf/conf.yaml`.
 - Helm: set `cubeNode.operatorAllowOut` in `runtime-values.yaml`. Include it on every upgrade. `[]` clears the list.
 
-A reload updates the global-allowlist `SKIP` entries immediately without rewriting existing sandbox grants. Update the sandbox network policy or recreate the sandbox to apply additions or removals to its allowlist.
+A reload updates the global allowlist immediately without rewriting existing sandbox grants. Update the sandbox network policy or recreate the sandbox to apply additions or removals to its allowlist.
 
 #### How to use it
 
@@ -120,7 +120,7 @@ common:
     - 10.0.0.53:53:tcp
 ```
 
-3. Save the file. If enforcement is on, verify the expected `skip` entries with `sudo cubevsmapdump --map global_egress`.
+3. Save the file. If enforcement is on, verify the expected allowlist entries with `sudo cubevsmapdump --map global_egress`.
 4. Create a sandbox and test the listed ports and an unlisted port.
 5. Update existing sandbox policies or recreate sandboxes as needed. To roll back, restore the list and repeat this step.
 
@@ -129,7 +129,7 @@ common:
 Recommended order:
 
 1. Configure the global allowlist first. Grant only shared services the sandboxes on this node must reach, preferably by address and port. For a service inside a denied range, add its CIDR, single IP as `IP/32`, or `IP+protocol+port`.
-2. Cover the host, cloud metadata and control plane in `deny_out`. If compute nodes or control-plane services use public IPs, add those public ranges to the denylist. Check the longest prefix for each overlap.
+2. Cover the host, cloud metadata and control plane in `deny_out`. If compute nodes or control-plane services use public IPs, add those public ranges to the denylist. Check the longest matching mask for each overlap.
 3. New nodes already have `deny_enabled: true`. On upgraded nodes, enable it on a canary first.
 4. Check both an intended exception and a nearby port or address that should remain blocked.
 5. Roll the change out to the remaining nodes after the canary passes.
@@ -180,7 +180,7 @@ Saving the file applies the change. No service restart is required. Running and 
 - Writing `<ip>:53:udp` in the sandbox allow list or the global allowlist also authorizes learning from that address.
 - Allowing every port on a DNS address, such as `1.1.1.1/32`, lets the sandbox query it, but the answers are not used to allow later connections.
 - A sandbox with no domain rules does not get DNS ports opened automatically.
-- Only IPv4 resolvers explicitly listed in `common.default_dns_servers` get automatic global `SKIP` entries for port 53. A custom resolver covered by a global deny needs an entry on the global allowlist.
+- Only IPv4 resolvers explicitly listed in `common.default_dns_servers` are added automatically to the global allowlist for port 53. A custom resolver covered by a global denylist needs an entry on the global allowlist.
 
 When a query does not pass the check, the sandbox may still receive a DNS answer, but the resolved IP is not added to the allow list. On a sandbox that cannot access the public internet, the later connection to that IP fails.
 

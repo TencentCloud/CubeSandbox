@@ -4,11 +4,11 @@
 
 全新安装默认开启 `common.global_egress_policy.deny_enabled`，并预置 14 个 IPv4 CIDR。升级保留原策略。开关缺失或为 `false` 时，`global_egress` 为空。开启后，即使 `deny_out` 为空，Cubelet 也会一起热更新以下三项节点配置：
 
-- `common.global_egress_policy.deny_out` 生成 `deny` CIDR。
-- 全局白名单 `common.operator_allow_out` 生成 `skip` CIDR 或精确的 TCP、UDP、ICMP 目标。
-- `common.default_dns_servers` 中显式配置的 IPv4 地址只为 UDP/53 和 TCP/53 生成 `skip`。租户自定义 DNS 不会生成 `skip`。
+- `common.global_egress_policy.deny_out` 写入黑名单 CIDR。
+- 全局白名单 `common.operator_allow_out` 写入白名单 CIDR 或精确的 TCP、UDP、ICMP 目标。
+- `common.default_dns_servers` 中显式配置的 IPv4 地址只写入白名单的 UDP/53 和 TCP/53。租户自定义 DNS 不会写入白名单。
 
-最长前缀优先（协议级 `/56` 优先于 `/32`），同键时 `deny` 优先。`skip` 只跳过全局拦截，仍需通过沙箱和 L7 策略。全局变更从下一个包生效。新建沙箱或替换网络策略时即可获取最新全局白名单，无需重启 Cubelet；存量沙箱保留原放行项，直至替换策略或重建。仅配置域名规则时才会为沙箱自动放行 DNS。
+最长掩码优先（协议级 `/56` 优先于 `/32`），同键时黑名单优先。最终命中白名单后仍需通过沙箱和 L7 策略。dump 中 `deny` 表示黑名单条目，`skip` 表示白名单条目。全局变更从下一个包生效。新建沙箱或替换网络策略时即可获取最新全局白名单，无需重启 Cubelet；存量沙箱保留原放行项，直至替换策略或重建。仅配置域名规则时才会为沙箱自动放行 DNS。
 
 ## 测试文件
 

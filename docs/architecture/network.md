@@ -48,7 +48,7 @@ The three programs share state through pinned BPF maps under `/sys/fs/bpf/`. The
 | SNAT pool | `snat_iplist` | SNAT IPs and per-IP source-port waterlines |
 | Direct-egress neighbor cache | `direct_neigh` | On-link neighbor MAC cache and userspace scanner scheduling state for direct egress |
 | Port mappings | `remote_port_mapping`, `local_port_mapping` | Static NAT rules for services the sandbox exposes (see §7) |
-| Global policy | `global_egress` | Pinned node-wide LPM trie with `DENY` and `SKIP`, checked before sandbox rules (see §5) |
+| Global policy | `global_egress` | Pinned node-wide LPM trie for the denylist and allowlist, checked before sandbox rules (see §5) |
 | L3/L4 policy | `allow_out_v3`, `deny_out` | Per-sandbox IP/CIDR, port-scoped, and L7 allow/deny lists (see §5) |
 | L7 / domain policy & DNS learning | `dns_allow_v2`, `dns_query_track`, `dns_learn_ipchk`, `dns_track_rl`, `dns_events`, `dns_tail_calls` | Per-sandbox domain rules, pending DNS queries, node-level DNS learning server IP check, per-sandbox DNS tracking rate limit, perf event array handing DNS response frames to Cubelet, and DNS parser tail-call jump table (see §6) |
 | Sandbox traffic metrics | `sandbox_metrics` | Per-sandbox ingress/egress packet, byte, drop, and SNAT port-allocation failure counters keyed by sandbox IP |
@@ -203,7 +203,7 @@ Both are implemented as hash-of-maps keyed by TAP ifindex, so policy updates for
 
 After handling internal gateway traffic and mapped-port replies, CubeVS checks each outbound packet:
 
-1. `global_egress`: longest prefix wins; identical keys favor `DENY`. `DENY` rejects before sandbox policy. `SKIP` or no match continues to sandbox evaluation, including L7.
+1. `global_egress`: longest matching mask wins; identical keys favor the denylist. A winning denylist match rejects before sandbox policy. An allowlist match or no match continues to sandbox evaluation, including L7.
 2. Sandbox `allow_out_v3`: allow or redirect to CubeEgress according to the matched flags.
 3. Sandbox `deny_out`: reject matches; otherwise allow by default.
 
@@ -219,7 +219,7 @@ When a TAP device is registered or its policy is updated, the caller provides an
 - `DNSCatchAll` -- optional `*` catch-all DNS domain rule and its explicit or default `(port, scheme)` port set.
 - `DenyOut` -- list of IPv4/CIDR deny rules.
 
-Cubelet syncs the pinned `global_egress` trie before recovery. It unpins the legacy `global_deny_out` map only after successful sync and attachment of all filters. With `common.global_egress_policy.deny_enabled: true` (the default on new node deployments), global `deny_out` CIDRs yield `DENY`. The global allowlist `common.operator_allow_out` supplies CIDR or single-IP TCP/UDP port or ICMP `SKIP` entries. Explicit IPv4 `common.default_dns_servers` supply TCP/UDP 53 `SKIP` entries. A full 56-bit key beats even an IPv4 `/32`. Disabled enforcement leaves the trie empty. After a new node enables the denylist by default, put a denied-range service's CIDR, single IP as `IP/32`, or `IP+protocol+port` on the global allowlist. If compute nodes or control-plane services use public IPs, add those addresses as `IP/32` or CIDRs to the denylist.
+Cubelet syncs the pinned `global_egress` trie before recovery. It unpins the legacy `global_deny_out` map only after successful sync and attachment of all filters. With `common.global_egress_policy.deny_enabled: true` (the default on new node deployments), global `deny_out` CIDRs are denylist entries. The global allowlist `common.operator_allow_out` supplies CIDR or single-IP TCP/UDP port or ICMP allowlist entries. Explicit IPv4 `common.default_dns_servers` are added to the allowlist for TCP/UDP 53. A port-scoped allowlist entry is more specific than an IPv4 `/32`. Disabled enforcement leaves the trie empty. After a new node enables the denylist by default, put a denied-range service's CIDR, single IP as `IP/32`, or `IP+protocol+port` on the global allowlist. If compute nodes or control-plane services use public IPs, add those addresses as `IP/32` or CIDRs to the denylist.
 
 Cubelet reconciles all three inputs from one hot-reloaded snapshot. Map writes are not atomic and do not rewrite installed sandbox policies. At policy installation or update, Cubelet merges the global allowlist into `allow_out_v3` regardless of enforcement, preserving L7. Automatic sandbox DNS grants require domain rules and use the saved resolver on updates. Neither caller DNS nor caller `allow_out` creates a global exception.
 
@@ -297,7 +297,7 @@ The port-mapping DNAT lives only on the host's primary NIC ingress (`from_world`
 
 Caveats when using hairpin:
 
-- **Egress policies still apply.** New node deployments deny private node ranges by default. If hairpin access is required, a global-allowlist `operator_allow_out` entry for `<nodeIP>:<hostPort>:tcp` can defer to sandbox policy without excluding the whole node. Sandbox `allow_out` alone cannot override a global `DENY`.
+- **Egress policies still apply.** New node deployments deny private node ranges by default. If hairpin access is required, a global-allowlist `operator_allow_out` entry for `<nodeIP>:<hostPort>:tcp` can defer to sandbox policy without excluding the whole node. Sandbox `allow_out` alone cannot override a winning global denylist match.
 - **L7 domain rules on the node IP are not supported**: a hairpin packet classified as L7-proxied traffic is reset directly (the L7 proxy resolves external services; the host stack cannot reach hostPort).
 - The SNAT ephemeral port range (starting at `30000`) does not overlap the hostPort range (`20000`--`29999`), so replies on the primary NIC ingress never false-match `remote_port_mapping`.
 - Each hairpin connection creates a regular SNAT session pair (egress + ingress), reclaimed by the existing session reaper on timeout; the generation semantics on sandbox rollback match ordinary egress connections.

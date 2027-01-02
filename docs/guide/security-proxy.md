@@ -5,9 +5,10 @@ that applies L7 rules to outbound HTTP/HTTPS requests routed through it,
 either allowing, denying, or rewriting them on the fly.
 
 ::: warning Global policy runs before L7
-CubeVS checks `global_egress` first. A winning `DENY` blocks traffic before it
-reaches CubeEgress. `SKIP` or no match continues to sandbox policy. Global
-allowlist entries in `allow_out_v3` do not bypass L7 rules.
+CubeVS checks the node-wide denylist and allowlist first. The longest matching
+mask wins. A winning denylist match blocks traffic before it reaches CubeEgress.
+An allowlist match or no match continues to sandbox policy. Global allowlist
+entries in `allow_out_v3` do not bypass L7 rules.
 See [platform global egress policy](./network-policy.md#platform-global-egress-policy).
 :::
 

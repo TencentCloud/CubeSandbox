@@ -32,11 +32,12 @@ common:
   # Existing policies retain their grants until updated.
   # Accepts IPv4 CIDRs (e.g. "10.200.0.0/24") and port-scoped IPv4 targets
   # ("<ip>[/32]:<port>:tcp|udp", "<ip>[/32]:icmp"). Preserves CubeEgress L7
-  # precedence. These entries also skip global denies on a longest-prefix match.
+  # precedence. The denylist and allowlist use the longest matching mask.
   operator_allow_out: []
   # Node-local global egress policy (global_egress) is hot-reloaded with
   # operator_allow_out and IPv4 default_dns_servers (UDP/TCP 53 only).
-  # Longest prefix wins; ties deny. A skip still requires sandbox policy.
+  # Longest matching mask wins; identical keys favor the denylist.
+  # An allowlist match still requires sandbox policy.
   # New nodes enable the denylist by default. Add public IPs of compute nodes
   # or control-plane services to deny_out as IP/32 or CIDRs; they are not in
   # the 14 packaged CIDRs.

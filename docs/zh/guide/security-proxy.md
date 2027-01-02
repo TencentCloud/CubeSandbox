@@ -4,7 +4,7 @@ Cube Sandbox 在每台宿主机上部署一个透明出网代理 —— **CubeEg
 按 L7 规则对经过代理的出方向 HTTP/HTTPS 请求放行、拒绝或在转发前重写。
 
 ::: warning 全局策略先于 L7 判定
-CubeVS 先检查 `global_egress`。最终命中 `DENY` 的流量在到达 CubeEgress 前被拦截。`SKIP` 或未命中时继续判断沙箱策略。合入 `allow_out_v3` 的全局白名单不会绕过 L7 规则。
+CubeVS 先检查节点级黑名单和白名单，按最长掩码匹配。最终命中黑名单的流量在到达 CubeEgress 前被拦截。命中白名单或未命中时继续判断沙箱策略。合入 `allow_out_v3` 的全局白名单不会绕过 L7 规则。
 详见[平台全局出网策略](./network-policy.md#平台全局出网策略)。
 :::
 

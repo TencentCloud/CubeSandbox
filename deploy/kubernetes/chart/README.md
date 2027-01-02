@@ -866,6 +866,8 @@ CubeProxy runs on the **Pod network**, regardless of the Big Pod's network mode.
 1. External clients → Ingress Controller → ClusterIP Service → CubeProxy Pod
 2. In-cluster clients / sandbox guests → CoreDNS rewrite → same ClusterIP Service
 
+After a new node enables the default denylist, sandbox guests that must reach the CubeProxy ClusterIP, or other cluster Service or Pod addresses, need the corresponding CIDR or `IP:port:tcp` on `cubeNode.operatorAllowOut`. Node IPv4 DNS is added to the allowlist for TCP/UDP 53 only, so a successful ClusterIP lookup still needs an allowlist entry for the later connection. The Service CIDR preflight checks that the sandbox CIDR stays disjoint from the cluster Service CIDR. Sandbox egress to Service or Pod ranges is a separate `cubeNode.operatorAllowOut` setting.
+
 TLS for `cube.app` / wildcards still terminates **inside CubeProxy**. The default Ingress annotations enable nginx-ingress SSL passthrough + HTTPS backend; override `cubeProxy.ingress.className` / `annotations` for TKE CLB or other controllers. Set `cubeProxy.ingress.enabled=false` if you manage the entrypoint yourself (keep the Service as backend).
 
 Without an Ingress / cloud LB, set `cubeProxy.service.type` / `controlPlane.api.service.type` to `NodePort` (or `LoadBalancer`) and optionally pin host ports via `cubeProxy.service.nodePorts.*` / `controlPlane.api.service.nodePort` (Kubernetes range `30000-32767`; empty keeps auto-allocation). Explicit `nodePort` values are rejected when `type` is still `ClusterIP`.
@@ -1164,12 +1166,26 @@ CIDR, single IP as `IP/32`, or `IP+protocol+port` to the global allowlist
 public IPs, add those public IPs as `IP/32` or CIDRs to the denylist. The 14
 prefilled CIDRs do not include ordinary public addresses.
 
+The packaged denylist includes `10.0.0.0/8`, `172.16.0.0/12`, and
+`192.168.0.0/16`. Those ranges typically cover the cluster Service CIDR and
+Pod CIDR. After a new node enables the default denylist, sandboxes that must
+reach cluster Service or Pod addresses, including the CubeProxy ClusterIP,
+need the corresponding CIDR or `IP:port:tcp` on `cubeNode.operatorAllowOut`.
+Node IPv4 DNS is added to the allowlist for TCP/UDP 53 only, so a successful
+ClusterIP lookup still needs an allowlist entry for the later connection.
+The chart Service CIDR preflight checks that the sandbox CIDR stays disjoint
+from the cluster Service CIDR. Sandbox egress to Service or Pod ranges is a
+separate `cubeNode.operatorAllowOut` setting. Keep that list empty unless
+sandboxes need those destinations; add only the CIDR or `IP:port:tcp` they
+require.
+
 Before scheduling, verify `sudo cubevsmapdump --map global_egress`. Cubelet
 hot-reloads the global policy, global allowlist and node DNS from one snapshot.
 With enforcement on, global-allowlist entries and explicitly configured node IPv4 DNS
-(TCP/UDP 53) produce `skip` entries that defer to sandbox policy. Longest prefix
-wins; `deny` wins identical keys. On already enabled nodes, overlapping targets
-may become reachable. Rolling back to the deny-only version blocks them again.
+(TCP/UDP 53) compete with the denylist by longest matching mask. Identical keys
+favor the denylist. A winning allowlist match still requires sandbox policy.
+On already enabled nodes, overlapping targets may become reachable. Rolling
+back to the deny-only version blocks them again.
 
 Keep DNS and the global allowlist in `runtime-values.yaml` on each upgrade.
 Use `operatorAllowOut: []` to clear the allowlist. Helm validates both lists.
@@ -1178,7 +1194,9 @@ Use `operatorAllowOut: []` to clear the allowlist. Helm validates both lists.
 
 沙箱需要访问黑名单网段内的服务时，把该服务的网段、单 IP（写成 `IP/32`），或 `IP+协议+端口` 写入全局白名单 `cubeNode.operatorAllowOut`。计算节点或管控服务使用公网 IP 时，把这些公网 IP（写成 `IP/32`）或网段加入黑名单。预填的 14 条网段不含普通公网地址。
 
-允许调度前用 `sudo cubevsmapdump --map global_egress` 核对。Cubelet 用同一份快照热加载全局策略、全局白名单和节点 DNS。全局策略开启时，全局白名单和节点显式配置的 IPv4 DNS（TCP/UDP 53）生成 `skip` 条目，交给沙箱策略判断。最长前缀匹配，键完全相同时 `deny` 优先。已开启拒绝的节点升级后，重叠目标可能变得可达；回退到旧版仅含拒绝规则的实现将再次阻断访问。每次升级仍需在 `runtime-values.yaml` 中保留 DNS 和全局白名单配置，使用 `operatorAllowOut: []` 清空白名单。Helm 校验这两项配置。
+预填黑名单包含 `10.0.0.0/8`、`172.16.0.0/12` 和 `192.168.0.0/16`，通常覆盖集群 Service CIDR 和 Pod CIDR。新节点启用默认黑名单后，沙箱若要访问集群 Service/Pod 网段或 CubeProxy ClusterIP，把对应 CIDR 或 `IP:port:tcp` 写入 `cubeNode.operatorAllowOut`。节点 IPv4 DNS 只自动写入白名单的 TCP/UDP 53，解析到 ClusterIP 之后的连接仍需白名单条目。Chart 的 Service CIDR preflight 检查沙箱网段与集群 Service CIDR 是否重叠。沙箱访问 Service 或 Pod 网段仍由 `cubeNode.operatorAllowOut` 单独配置。没有这类访问需求时保持空列表；需要时只加入对应 CIDR 或 `IP:port:tcp`。
+
+允许调度前用 `sudo cubevsmapdump --map global_egress` 核对。Cubelet 用同一份快照热加载全局策略、全局白名单和节点 DNS。全局策略开启时，全局白名单和节点显式配置的 IPv4 DNS（TCP/UDP 53）与黑名单按最长掩码匹配，键完全相同时黑名单优先。最终命中白名单后仍要经过沙箱策略。已开启拒绝的节点升级后，重叠目标可能变得可达；回退到旧版仅含拒绝规则的实现将再次阻断访问。每次升级仍需在 `runtime-values.yaml` 中保留 DNS 和全局白名单配置，使用 `operatorAllowOut: []` 清空白名单。Helm 校验这两项配置。
 
 ```yaml
 cubeNode:
@@ -1196,16 +1214,18 @@ cubeNode:
 `cubeNode.operatorAllowOut` is the global allowlist. It is supported on both fresh
 installs and upgrades. Use one IPv4 CIDR (all ports), `IP:port:tcp`, `IP:port:udp`,
 or `IP:icmp` per item (up to 512 entries). After a new node enables the denylist
-by default, put denied-range services that sandboxes must reach on this list.
+by default, put denied-range services that sandboxes must reach on this list,
+including cluster Service or Pod CIDRs and the CubeProxy ClusterIP as a CIDR
+or `IP:port:tcp`.
 Entries are merged into each sandbox's `allow_out_v3` map at policy install/update
 (not persisted into caller policy), preserving CubeEgress L7 precedence. Hot reload
-updates global `SKIP` entries immediately but leaves existing sandbox grants
+updates the global allowlist immediately but leaves existing sandbox grants
 unchanged until policy update or recreation. Policy updates reuse the saved resolver.
 
 See [global egress policy](../../../docs/guide/network-policy.md#platform-global-egress-policy)
 and [upgrade compatibility](../../../docs/guide/network-policy.md#upgrade-compatibility)
 for details.
 
-`cubeNode.operatorAllowOut` 就是全局白名单，在全新安装与升级时均可配置，写入计算节点的 `common.operator_allow_out`。新节点默认开启全局黑名单后，沙箱要访问黑名单网段内的服务，就把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写进这份名单。安装或更新策略时合入每个沙箱的 `allow_out_v3`（不持久化到用户策略，保留 CubeEgress L7 优先级）。每项支持 IPv4 CIDR（全部端口）、`IP:端口:tcp`、`IP:端口:udp` 或 `IP:icmp`，上限 512 条。热加载会立刻更新全局 `SKIP`，但存量沙箱要等到更新策略或重建才会刷新放行项。更新策略时沿用已保存的解析器。
+`cubeNode.operatorAllowOut` 就是全局白名单，在全新安装与升级时均可配置，写入计算节点的 `common.operator_allow_out`。新节点默认开启全局黑名单后，沙箱要访问黑名单网段内的服务，就把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写进这份名单，包括集群 Service/Pod 网段和 CubeProxy ClusterIP。安装或更新策略时合入每个沙箱的 `allow_out_v3`（不持久化到用户策略，保留 CubeEgress L7 优先级）。每项支持 IPv4 CIDR（全部端口）、`IP:端口:tcp`、`IP:端口:udp` 或 `IP:icmp`，上限 512 条。热加载会立刻更新全局白名单，但存量沙箱要等到更新策略或重建才会刷新放行项。更新策略时沿用已保存的解析器。
 
 更多说明见[平台全局出网策略](../../../docs/zh/guide/network-policy.md#平台全局出网策略)与[升级兼容性](../../../docs/zh/guide/network-policy.md#升级兼容性)。

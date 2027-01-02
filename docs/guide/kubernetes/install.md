@@ -187,9 +187,11 @@ New node deployments of this release enable the global denylist by default. Helm
 
 To let sandboxes reach a service inside a denied range, add that service's CIDR, single IP as `IP/32`, or `IP+protocol+port` to the global allowlist. If compute nodes or control-plane services use public IPs, add those public IPs as `IP/32` or CIDRs to the denylist. The 14 prefilled CIDRs do not include ordinary public addresses.
 
+The packaged denylist includes `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16`. Those ranges typically cover the cluster Service CIDR and Pod CIDR. After a new node enables the default denylist, sandboxes that must reach cluster Service or Pod addresses, including the CubeProxy ClusterIP, need the corresponding CIDR or `IP:port:tcp` on `cubeNode.operatorAllowOut`. Node IPv4 DNS is added to the allowlist for TCP/UDP 53 only, so a successful ClusterIP lookup still needs an allowlist entry for the later connection. The chart Service CIDR preflight checks that the sandbox CIDR stays disjoint from the cluster Service CIDR. Sandbox egress to Service or Pod ranges is a separate `cubeNode.operatorAllowOut` setting. Keep that list empty unless sandboxes need those destinations; add only the CIDR or `IP:port:tcp` they require.
+
 Configure the global allowlist in `runtime-values.yaml`:
 
-- `cubeNode.operatorAllowOut: []` configures `common.operator_allow_out` (IPv4 CIDRs, `<ip>[/32]:<port>:tcp|udp` or `<ip>[/32]:icmp`). When enforcement is on, these targets and explicit node IPv4 DNS servers (TCP/UDP 53) supply global `SKIP` entries. `SKIP` defers to sandbox policy. The global allowlist merges into each sandbox's `allow_out_v3` at policy install/update without bypassing L7.
+- `cubeNode.operatorAllowOut: []` configures `common.operator_allow_out` (IPv4 CIDRs, `<ip>[/32]:<port>:tcp|udp` or `<ip>[/32]:icmp`). When enforcement is on, these targets and explicit node IPv4 DNS servers (TCP/UDP 53) are on the global allowlist. The denylist and allowlist use the longest matching mask; identical keys favor the denylist. A winning allowlist match still requires sandbox policy. The global allowlist merges into each sandbox's `allow_out_v3` at policy install/update without bypassing L7.
 
 The container applies the global allowlist at startup. See the [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy-and-global-allowlist) for complete examples.
 
@@ -414,7 +416,7 @@ More detail in the other docs in this directory:
 
 ## Next steps
 
-- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: New nodes enable the global denylist by default. Before scheduling, run `sudo cubevsmapdump --map global_egress` on each new node. Check that hosts and control-plane services are protected and that only intended global-allowlist entries apply. If compute nodes or control-plane services use public IPs, add those addresses as `IP/32` or CIDRs to the denylist. For private host ports, add `<nodeIP>:<hostPort>:tcp` to the global allowlist. Fresh nodes use `dns_learn_server_ip_check_enabled: true`.
+- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: New nodes enable the global denylist by default. Before scheduling, run `sudo cubevsmapdump --map global_egress` on each new node. Check that hosts and control-plane services are protected and that only intended global-allowlist entries apply. If compute nodes or control-plane services use public IPs, add those addresses as `IP/32` or CIDRs to the denylist. For private host ports, add `<nodeIP>:<hostPort>:tcp` to the global allowlist. If sandboxes must reach cluster Service or Pod addresses, including the CubeProxy ClusterIP, add the corresponding CIDR or `IP:port:tcp` to `cubeNode.operatorAllowOut`. Fresh nodes use `dns_learn_server_ip_check_enabled: true`.
 - [Kubernetes Deployment Overview](./index.md)
 - [Architecture](./architecture.md)
 - [Upgrade](./upgrade.md)

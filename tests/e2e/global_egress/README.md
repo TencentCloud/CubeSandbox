@@ -4,11 +4,11 @@ End-to-end tests for Cubelet `dynamicconf/conf.yaml` hot reload and the CubeVS e
 
 Fresh installs enable `common.global_egress_policy.deny_enabled` with 14 IPv4 CIDRs. Upgrades retain the previous policy. A missing or false switch leaves `global_egress` empty. When enabled, even with an empty `deny_out`, Cubelet reconciles three node settings together:
 
-- `common.global_egress_policy.deny_out` supplies `deny` CIDRs.
-- `common.operator_allow_out` (the global allowlist) supplies `skip` CIDRs and exact TCP, UDP or ICMP targets.
-- Explicit IPv4 addresses in `common.default_dns_servers` supply `skip` for UDP/53 and TCP/53 only. Tenant DNS settings never add skips.
+- `common.global_egress_policy.deny_out` supplies denylist CIDRs.
+- `common.operator_allow_out` (the global allowlist) supplies allowlist CIDRs and exact TCP, UDP or ICMP targets.
+- Explicit IPv4 addresses in `common.default_dns_servers` are added to the allowlist for UDP/53 and TCP/53 only. Tenant DNS settings never add allowlist entries.
 
-Longest prefix wins (`/56` protocol targets beat `/32`); identical keys favor `deny`. A `skip` still requires sandbox and L7 approval. Global changes apply on the next packet. New or policy-updated sandboxes pick up global-allowlist grants without restarting Cubelet; existing grants stay until policy replacement or recreation. Automatic sandbox DNS grants require domain rules.
+Longest matching mask wins (`/56` protocol targets beat `/32`); identical keys favor the denylist. An allowlist match still requires sandbox and L7 approval. Dump `action` is `deny` for denylist entries and `skip` for allowlist entries. Global changes apply on the next packet. New or policy-updated sandboxes pick up global-allowlist grants without restarting Cubelet; existing grants stay until policy replacement or recreation. Automatic sandbox DNS grants require domain rules.
 
 ## Test Files
 

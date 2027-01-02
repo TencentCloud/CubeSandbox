@@ -48,7 +48,7 @@ CubeVS 在报文可能经过的三个网络边界上各挂载一个 BPF 程序�
 | SNAT 池 | `snat_iplist` | SNAT IP 及每个 IP 的源端口水位线 |
 | 直连邻居缓存 | `direct_neigh` | 直连出网模式下的同网段邻居 MAC 缓存与用户态扫描器触发状态 |
 | 端口映射 | `remote_port_mapping`、`local_port_mapping` | 沙箱对外暴露服务的静态 NAT 规则（见 §7） |
-| 全局策略 | `global_egress` | 节点级共享的 pinned LPM Trie，含 `DENY` 和 `SKIP`，先于沙箱规则检查（见 §5） |
+| 全局策略 | `global_egress` | 节点级共享的 pinned LPM Trie，存放黑名单和白名单，先于沙箱规则检查（见 §5） |
 | L3/L4 策略 | `allow_out_v3`、`deny_out` | 每沙箱的 IP/CIDR、端口级及 L7 允许/拒绝列表（见 §5） |
 | L7 / 域名策略与 DNS 学习 | `dns_allow_v2`、`dns_query_track`、`dns_learn_ipchk`、`dns_track_rl`、`dns_events`、`dns_tail_calls` | 每沙箱域名规则、待响应 DNS 查询、节点级解析器 IP 校验开关、每沙箱 DNS 跟踪限速、上传至 Cubelet 的 DNS 响应事件队列及 DNS 解析尾调用跳转表（见 §6） |
 | 沙箱流量指标 | `sandbox_metrics` | 按沙箱 IP 统计的入/出方向收发包数、字节数、丢包数及 SNAT 端口分配失败计数 |
@@ -203,7 +203,7 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 
 处理内部网关流量和映射端口回包后，CubeVS 对每个出站报文依次检查：
 
-1. `global_egress`：最长前缀匹配，键完全相同时 `DENY` 优先。`DENY` 在沙箱策略之前拦截，`SKIP` 或未命中则继续判断沙箱策略（包括 L7）。
+1. `global_egress`：最长掩码优先，键完全相同时黑名单优先。命中黑名单时在沙箱策略之前拦截，命中白名单或未命中则继续判断沙箱策略（包括 L7）。
 2. 沙箱 `allow_out_v3`：按匹配条目标记放行或重定向至 CubeEgress。
 3. 沙箱 `deny_out`：命中则拒绝，否则默认放行。
 
@@ -219,7 +219,7 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 - `DNSCatchAll` —— 可选的 `*` 全域名通配 L7 规则及其显式或默认 `(port, scheme)` 集合。
 - `DenyOut` —— IPv4/CIDR 拒绝列表。
 
-Cubelet 在恢复前同步已固定的 `global_egress`，仅在同步成功且所有过滤器均挂载成功后才移除旧 `global_deny_out` 的 pin。启用 `common.global_egress_policy.deny_enabled: true`（新节点部署默认值）时，全局 `deny_out` 网段生成 `DENY`，全局白名单 `common.operator_allow_out` 的网段、单 IP 的 TCP/UDP 端口或 ICMP 目标生成 `SKIP`。`common.default_dns_servers` 显式配置的 IPv4 地址生成 TCP/UDP 53 的 `SKIP`。完整的 56 位键优先于 IPv4 `/32`。关闭时该表为空。新节点默认开启全局黑名单后，沙箱要访问黑名单网段内的服务，就把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写入全局白名单。计算节点或管控服务使用公网 IP 时，把这些地址写成 `IP/32` 或网段加入黑名单。
+Cubelet 在恢复前同步已固定的 `global_egress`，仅在同步成功且所有过滤器均挂载成功后才移除旧 `global_deny_out` 的 pin。启用 `common.global_egress_policy.deny_enabled: true`（新节点部署默认值）时，全局 `deny_out` 网段写入黑名单，全局白名单 `common.operator_allow_out` 的网段、单 IP 的 TCP/UDP 端口或 ICMP 目标写入白名单。`common.default_dns_servers` 显式配置的 IPv4 地址写入白名单的 TCP/UDP 53。端口级白名单条目比 IPv4 `/32` 更具体。关闭时该表为空。新节点默认开启全局黑名单后，沙箱要访问黑名单网段内的服务，就把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写入全局白名单。计算节点或管控服务使用公网 IP 时，把这些地址写成 `IP/32` 或网段加入黑名单。
 
 Cubelet 用同一份热加载快照同步三项配置。Map 写入不是原子操作，也不会批量改写已安装的沙箱策略。无论全局开关如何，安装或更新策略时都会将全局白名单合入 `allow_out_v3`，保留 L7 优先级。沙箱仅在有域名规则时自动放行 DNS，更新时沿用已保存的解析器。调用方指定的 DNS 和 `allow_out` 均不产生全局例外。
 
@@ -293,11 +293,11 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 端口映射的 DNAT 只挂在宿主机主网卡的 ingress 上（`from_world` 仅当报文来自主网卡时才查 `remote_port_mapping`），因此它天然只覆盖宿主机外部的客户端。同机沙箱之间的访问有两条路径：
 
 - **推荐：直连**。同机调用方使用 `对端沙箱IP:容器端口`，经 cube-dev egress 的 `from_envoy` 直达。CubeProxy 与 CubeMaster 的端口映射端点接口都对同机调用方做了这种特判。
-- **hairpin：同机访问 `nodeIP:hostPort`**。适用于不便区分同机/跨机的客户端。数据面在 `from_cube` 中识别目的为 `nodenic_ip` 且 `remote_port_mapping[dport]` 命中的 TCP 报文，先按普通出口流程做 SNAT（源改写为 `snat_ip:临时端口`）。平台全局出网检查先于 `classify_egress_flow`，判定为 `DENY` 时会直接重置连接。通过检查的报文再环回进主网卡 ingress（`BPF_F_INGRESS`）交给 `from_world` 完成 DNAT。回包在 `from_cube` 的 `local_port_mapping` 快路径中按"对端地址是否为本机 SNAT 地址（`nodenic_ip` 或 `snat_iplist` 中的地址）"分流：本机回包环回主网卡 ingress 走 `tcp_nat_session` 反向 NAT，外部回包照旧出物理网卡。整条路径不依赖交换机 hairpin。
+- **hairpin：同机访问 `nodeIP:hostPort`**。适用于不便区分同机/跨机的客户端。数据面在 `from_cube` 中识别目的为 `nodenic_ip` 且 `remote_port_mapping[dport]` 命中的 TCP 报文，先按普通出口流程做 SNAT（源改写为 `snat_ip:临时端口`）。平台全局出网检查先于 `classify_egress_flow`，最终命中黑名单时会直接重置连接。通过检查的报文再环回进主网卡 ingress（`BPF_F_INGRESS`）交给 `from_world` 完成 DNAT。回包在 `from_cube` 的 `local_port_mapping` 快路径中按"对端地址是否为本机 SNAT 地址（`nodenic_ip` 或 `snat_iplist` 中的地址）"分流：本机回包环回主网卡 ingress 走 `tcp_nat_session` 反向 NAT，外部回包照旧出物理网卡。整条路径不依赖交换机 hairpin。
 
 使用 hairpin 的注意点：
 
-- **出网策略照常生效**。新节点部署默认拒绝节点私网网段。需要 hairpin 时，可通过全局白名单 `operator_allow_out` 为 `<nodeIP>:<hostPort>:tcp` 配置例外，交给沙箱策略判断，无需排除整个节点。仅靠沙箱 `allow_out` 无法覆盖全局 `DENY`。
+- **出网策略照常生效**。新节点部署默认拒绝节点私网网段。需要 hairpin 时，可通过全局白名单 `operator_allow_out` 为 `<nodeIP>:<hostPort>:tcp` 配置例外，交给沙箱策略判断，无需排除整个节点。仅靠沙箱 `allow_out` 无法覆盖最终命中的全局黑名单。
 - **不支持对母机 IP 配置 L7 域名规则**：hairpin 报文若被判定为 L7 代理流量会被直接 RST（L7 代理解析的是外部服务，从宿主协议栈无法触达 hostPort）。
 - SNAT 临时端口段（`30000` 起）与 hostPort 段（`20000`--`29999`）不重叠，回包在主网卡 ingress 上不会误命中 `remote_port_mapping`。
 - 每条 hairpin 连接会建立一对常规 SNAT 会话（egress + ingress），由现有会话回收器按超时清理；沙箱回滚的 generation 语义与普通出口连接一致。
