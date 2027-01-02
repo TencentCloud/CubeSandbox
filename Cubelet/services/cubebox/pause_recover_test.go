@@ -188,6 +188,7 @@ func TestSettlePauseAttemptNotCommitted(t *testing.T) {
 		{name: "task is gone", keepVM: true, taskGone: true, want: "failed"},
 		{name: "task has stopped", keepVM: true, status: containerd.Stopped, want: "failed"},
 		{name: "shim without keep_vm has dropped the guest", status: containerd.Paused, want: "failed"},
+		{name: "shim without keep_vm is still inside PauseToSnapshot", statusErr: errors.New("injected ttrpc timeout"), want: "later"},
 		{name: "shim without keep_vm never froze the guest", status: containerd.Running, want: "undone"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

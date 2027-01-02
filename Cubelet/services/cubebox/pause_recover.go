@@ -144,8 +144,10 @@ func (s *service) settlePauseAttempt(ctx context.Context, sb *cubeboxstore.CubeB
 
 // pauseAttemptVM reports what is left of the VM of a sandbox whose Pause was
 // cut off. A keep_vm shim holds the guest paused until told otherwise, so it
-// is told to resume; that call is idempotent. A shim without keep_vm has
-// dropped the guest by the time it reports PAUSED.
+// is told to resume; that call is idempotent. A shim without keep_vm deletes
+// the guest inside PauseToSnapshot and answers no status query until that
+// call has returned, so PAUSED from it means the guest is gone. A query sent
+// while the call still runs times out, and the attempt is tried again.
 func (s *service) pauseAttemptVM(ctx context.Context, sb *cubeboxstore.CubeBox) pauseVM {
 	queryCtx, cancel := context.WithTimeout(ctx, reconcileStatusTimeout)
 	defer cancel()
