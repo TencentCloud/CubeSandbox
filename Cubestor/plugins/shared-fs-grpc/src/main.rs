@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use tokio::net::{lookup_host, TcpListener};
+use tokio::signal::unix::{signal, Signal, SignalKind};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -107,11 +108,47 @@ async fn resolve_listen_addr(listen: &str, allow_non_loopback: bool) -> Result<S
     Ok(first)
 }
 
+struct ShutdownSignals {
+    sigterm: Signal,
+    sigint: Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> Result<Self, String> {
+        let sigterm = signal(SignalKind::terminate())
+            .map_err(|error| format!("install SIGTERM handler: {error}"))?;
+        let sigint = signal(SignalKind::interrupt())
+            .map_err(|error| format!("install SIGINT handler: {error}"))?;
+        Ok(Self { sigterm, sigint })
+    }
+
+    async fn recv_next(&mut self) -> i32 {
+        tokio::select! {
+            _ = self.sigterm.recv() => libc::SIGTERM,
+            _ = self.sigint.recv() => libc::SIGINT,
+        }
+    }
+
+    async fn wait(mut self) {
+        let _first = self.recv_next().await;
+        // Keep signal handlers active during drain (and runtime shutdown) so a
+        // second SIGTERM/SIGINT can force exit instead of being silently swallowed.
+        tokio::spawn(async move {
+            let sig = self.recv_next().await;
+            eprintln!(
+                "cubestor-shared-fs-grpc: received second shutdown signal ({sig}), forcing exit"
+            );
+            std::process::exit(128 + sig);
+        });
+    }
+}
+
 async fn run() -> Result<(), String> {
     let Some(cfg) = parse_args(env::args().skip(1))? else {
         return Ok(());
     };
     let addr = resolve_listen_addr(&cfg.listen, cfg.allow_non_loopback).await?;
+    let signals = ShutdownSignals::install()?;
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|error| format!("listen on {addr}: {error}"))?;
@@ -127,7 +164,7 @@ async fn run() -> Result<(), String> {
         "cubestor-shared-fs-grpc listening on {bound} dir {}",
         cfg.dir.display()
     );
-    cubestor_shared_fs_grpc::client::serve_listener(cfg.dir, listener)
+    cubestor_shared_fs_grpc::client::serve_listener_with_shutdown(cfg.dir, listener, signals.wait())
         .await
         .map_err(|error| error.to_string())
 }
