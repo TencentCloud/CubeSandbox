@@ -485,9 +485,6 @@ pub fn pwrite_zero_blocks_direct(
 /// Start asynchronous writeback of dirty pages in `[offset, offset + len)`
 /// without waiting for completion and without evicting the pages from cache.
 pub fn sync_file_range_write(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
     sync_file_range_flags(fd, offset, len, libc::SYNC_FILE_RANGE_WRITE)
 }
 
@@ -501,13 +498,14 @@ thread_local! {
 /// Wait for any in-flight writeback on `[offset, offset + len)` to finish
 /// without initiating new writeback or waiting on later writes.
 pub fn sync_file_range_wait_before(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
     sync_file_range_flags(fd, offset, len, libc::SYNC_FILE_RANGE_WAIT_BEFORE)
 }
 
 fn sync_file_range_flags(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Result<()> {
+    // Linux interprets zero length as "through EOF", not an empty range.
+    if len == 0 {
+        return Ok(());
+    }
     #[cfg(test)]
     RANGE_SYNC_CALLS.set(RANGE_SYNC_CALLS.get() + 1);
     loop {
@@ -1628,6 +1626,7 @@ mod tests {
     fn empty_writeback_ranges_skip_the_kernel() {
         super::sync_file_range_write(-1, 0, 0).unwrap();
         super::sync_file_range_wait_before(-1, 0, 0).unwrap();
+        super::sync_file_range_flags(-1, 4096, 0, libc::SYNC_FILE_RANGE_WRITE).unwrap();
     }
 
     #[test]

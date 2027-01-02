@@ -551,13 +551,9 @@ fn mono_ns() -> u64 {
     }
 }
 
-/// How long a detach waits for one controller to finish tearing down.
-///
-/// Writing `1` to `delete_controller` is typically fast once the target
-/// responds (25-50ms end to end), so this bound only exists so a wedged target
-/// cannot hang the CLI forever -- it is not a pacing knob.
-/// Keeping it at the NBD path's 5s leaves a ~100x margin.
-const NVME_DISCONNECT_TIMEOUT_NS: u64 = 5_000_000_000;
+/// Bound polling after a delete request, not the sysfs write itself. A concurrent
+/// detach may still be removing namespaces. Match NBD's 30s wait_device_free.
+const NVME_DISCONNECT_TIMEOUT_NS: u64 = 30_000_000_000;
 
 #[inline]
 fn debug_start() -> u64 {
@@ -7873,11 +7869,16 @@ fn writeback_device(fd: &OwnedFd) -> io::Result<()> {
     let mode = libc::SYNC_FILE_RANGE_WAIT_BEFORE
         | libc::SYNC_FILE_RANGE_WRITE
         | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-    // SAFETY: `fd` is a valid open block device descriptor.
-    if unsafe { libc::sync_file_range(fd.as_raw_fd(), 0, 0, mode) } < 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        // SAFETY: `fd` is open; zero length deliberately covers the whole device.
+        if unsafe { libc::sync_file_range(fd.as_raw_fd(), 0, 0, mode) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
-    Ok(())
 }
 
 // Only a missing record permits fallback. An unreadable or damaged binding
@@ -9812,7 +9813,7 @@ fn nvme_controller_present(dir: &Path, nqn: &str) -> cubestor::Result<bool> {
     let path = dir.join("subsysnqn");
     match fs::read_to_string(&path) {
         Ok(raw) => Ok(raw.trim() == nqn),
-        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)) => Ok(false),
+        Err(err) if nvme_delete_raced(&err) => Ok(false),
         Err(err) => Err(io_error(format!("read {}", path.display()), err)),
     }
 }
@@ -9825,13 +9826,7 @@ fn nvme_controller_present(dir: &Path, nqn: &str) -> cubestor::Result<bool> {
 fn wait_nvme_gone(dir: &Path, nqn: &str, device: &str) -> cubestor::Result<()> {
     let deadline = mono_ns() + NVME_DISCONNECT_TIMEOUT_NS;
     let mut polls = 0u32;
-    loop {
-        match nvme_controller_present(dir, nqn) {
-            Ok(false) => return Ok(()),
-            Ok(true) => {}
-            Err(err) if matches!(err.errno, libc::EINTR | libc::EAGAIN) => {}
-            Err(err) => return Err(err),
-        }
+    while nvme_controller_present(dir, nqn)? {
         if mono_ns() >= deadline {
             return Err(Error::new(
                 libc::ETIMEDOUT,
@@ -9841,6 +9836,7 @@ fn wait_nvme_gone(dir: &Path, nqn: &str, device: &str) -> cubestor::Result<()> {
         thread::sleep(nvme_poll_delay(polls));
         polls += 1;
     }
+    Ok(())
 }
 fn set_block_readonly(path: &str) {
     let fd = open_path(Path::new(path), libc::O_RDWR | libc::O_CLOEXEC, 0)
