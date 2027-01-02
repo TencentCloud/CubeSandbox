@@ -38,9 +38,10 @@ import (
 // instance type but without the template's rootfs artifact, and nothing
 // pushed it again — the only escape was a manual redo. The sweep closes the
 // gap by re-pushing the artifact to in-scope nodes that lack a READY
-// replica and converging the row. The sweep runs inside the image-job
-// reconcile pass (advisory lock already held), so a multi-master deployment
-// sweeps once per tick, not once per master.
+// replica and converging the row. It runs on its own loop and under its own
+// advisory lock (see replica_backfill_loop.go), so replicas of the same
+// version never sweep at once; during a rolling upgrade a replica that still
+// sweeps under the image-job lock can briefly overlap.
 
 // backfillDefinition is the definition projection the sweep needs.
 type backfillDefinition struct {
@@ -156,8 +157,23 @@ func reverseScopes(scopes [][]string) [][]string {
 	return out
 }
 
+// errBackfillIncomplete reports that an artifact push failed on some node, so
+// running the sweep again soon may help.
+var errBackfillIncomplete = errors.New("template replica backfill incomplete")
+
+// backfillPushError marks a failed push with errBackfillIncomplete.
+func backfillPushError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", errBackfillIncomplete, err)
+}
+
 // reconcileTemplateReplicaBackfill pushes READY templates to healthy nodes
-// that lack a READY replica. Runs inside the image-job reconcile pass.
+// that lack a READY replica. The caller holds the backfill lock. It returns
+// errBackfillIncomplete when a push failed, so the loop can retry early. Other
+// per-template failures are only logged and left to the next tick: most are
+// permanent, such as a template with no job row to rebuild its request from.
 func reconcileTemplateReplicaBackfill(ctx context.Context) error {
 	if !isReady() {
 		return nil
@@ -167,12 +183,19 @@ func reconcileTemplateReplicaBackfill(ctx context.Context) error {
 		return fmt.Errorf("scan ready definitions: %w", err)
 	}
 	logger := log.G(ctx).WithFields(map[string]any{"component": "image_job_reconcile"})
+	failed := 0
 	for _, def := range defs {
 		if err := backfillTemplateReplicas(ctx, def); err != nil {
 			// Per-template failures must not stop the pass; the next tick
 			// retries this template anyway.
 			logger.Warnf("template replica backfill: template=%s err=%v", def.TemplateID, err)
+			if errors.Is(err, errBackfillIncomplete) {
+				failed++
+			}
 		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%w: %d template(s)", errBackfillIncomplete, failed)
 	}
 	return nil
 }
@@ -278,7 +301,7 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 		_, _, ready, failed, distErr := backfillDistribute(ctx, req, nil, artifact, def.TemplateID, job.JobID, missing, replicaWriteNone)
 		logger.Infof("jfs artifact backfill: %d node(s) missing the ext4 artifact, distributed ready=%d failed=%d err=%v",
 			missingTotal, ready, failed, distErr)
-		return distErr
+		return backfillPushError(distErr)
 	}
 	// The artifact row may be SHARED between templates (identical
 	// fingerprint): GeneratedRequestJSON carries the FIRST builder's
@@ -427,7 +450,7 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 			registerReadyTemplateReplicas(def.TemplateID, current)
 		}
 	}
-	return distErr
+	return backfillPushError(distErr)
 }
 
 // backfillCleanupTimeout bounds one cleanup batch (one RPC per node,
@@ -438,11 +461,11 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 const backfillCleanupTimeout = 60 * time.Second
 
 // backfillPrepareConcurrency bounds parallel AppSnapshot prepares so a
-// scale-out does not hold the cluster-wide reconcile lock serially.
+// scale-out does not hold the cluster-wide backfill lock serially.
 const backfillPrepareConcurrency = 4
 
 // backfillMaxTargetsPerSweep caps the nodes one sweep pushes + prepares: at
-// minutes per node an unbounded sweep would hold the cluster-wide reconcile
+// minutes per node an unbounded sweep would hold the cluster-wide backfill
 // lock for hours. The remainder retries next tick.
 const backfillMaxTargetsPerSweep = 64
 

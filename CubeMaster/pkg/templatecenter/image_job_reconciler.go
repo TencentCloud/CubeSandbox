@@ -132,7 +132,7 @@ func runImageJobReconcilePass(ctx context.Context) {
 	}
 	logger := log.G(ctx).WithFields(map[string]any{"component": "image_job_reconcile"})
 
-	if err := withImageJobReconcileLock(ctx, func() error {
+	if err := withReconcileLock(ctx, imageJobReconcileLock, func() error {
 		if err := resumeStuckBuiltJobs(ctx); err != nil {
 			logger.Errorf("resume stuck BUILT jobs: %v", err)
 		}
@@ -145,20 +145,17 @@ func runImageJobReconcilePass(ctx context.Context) {
 		if err := reconcileOrphanReplicaCleanups(ctx); err != nil {
 			logger.Errorf("orphan replica cleanup sweep: %v", err)
 		}
-		if err := reconcileTemplateReplicaBackfill(ctx); err != nil {
-			logger.Errorf("template replica backfill sweep: %v", err)
-		}
 		return nil
 	}); err != nil {
 		logger.Errorf("image job reconcile pass: %v", err)
 	}
 }
 
-// withImageJobReconcileLock runs fn while holding a cross-instance advisory
+// withReconcileLock runs fn while holding the named cross-instance advisory
 // lock, so only one CubeMaster replica sweeps per tick. Mirrors the artifact-GC
 // locking discipline, including discarding the pinned connection whenever the
 // lock state becomes unknown.
-func withImageJobReconcileLock(ctx context.Context, fn func() error) (retErr error) {
+func withReconcileLock(ctx context.Context, name string, fn func() error) (retErr error) {
 	conn, err := store.db.WithContext(ctx).DB()
 	if err != nil {
 		return fmt.Errorf("resolve sql db: %w", err)
@@ -178,7 +175,7 @@ func withImageJobReconcileLock(ctx context.Context, fn func() error) (retErr err
 	sess = sess.WithContext(ctx)
 	sess.Statement.ConnPool = sqlConn
 
-	locked, err := trySessionLock(sess, imageJobReconcileLock)
+	locked, err := trySessionLock(sess, name)
 	if err != nil {
 		return errors.Join(fmt.Errorf("acquire lock: %w", err), discardPinnedSession(sess))
 	}
@@ -187,13 +184,13 @@ func withImageJobReconcileLock(ctx context.Context, fn func() error) (retErr err
 		return nil
 	}
 	defer func() {
-		released, releaseErr := releaseSessionLock(sess, imageJobReconcileLock)
+		released, releaseErr := releaseSessionLock(sess, name)
 		if releaseErr != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("release lock: %w", releaseErr), discardPinnedSession(sess))
 			return
 		}
 		if !released {
-			log.G(ctx).Warnf("image job reconcile lock %q was not held at release time", imageJobReconcileLock)
+			log.G(ctx).Warnf("reconcile lock %q was not held at release time", name)
 		}
 	}()
 

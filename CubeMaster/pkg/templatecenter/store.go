@@ -472,6 +472,7 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			// standalone CubeTemplateCenter process must never write that
 			// state, so it does not run this.
 			startImageJobReconciler(ctx)
+			startTemplateReplicaBackfill(ctx)
 			remotestatus.Start(ctx, store.db)
 			// CubeMaster only: backstop refresh for the template query caches
 			// so a missed write-path invalidation never leaves stale data for
