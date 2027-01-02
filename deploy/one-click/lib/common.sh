@@ -2694,8 +2694,26 @@ elif "CUBE_CUBESTOR_THREADS" in old_values and (
     if _old_t:
         migrated_legacy.append(("CUBE_CUBESTOR_THREADS", _old_t, "auto"))
 
-# Preserve existing CUBE_CUBESTOR_RECLAIM_LOW/HIGH on upgrade, while honoring
-# explicit overrides in the new .env (an explicit empty value clears the old one).
+# Migrate untouched legacy CUBE_CUBESTOR_RECLAIM_LOW=10G / HIGH=100G pair on
+# upgrade so cubestord derives watermarks from local filesystem capacity.
+# v0.9.0/v0.9.1 shipped them uncommented; rc1 commented them out while keeping
+# existing runtime values, so migrate the exact pair regardless of baseline,
+# then apply any explicit per-key overrides from the new .env.
+def _norm_reclaim_legacy(raw):
+    text = raw.strip()
+    if text and text[0] in ("'", '"') and text[-1:] == text[0]:
+        text = text[1:-1]
+    else:
+        text = re.sub(r"\s+#.*$", "", text)
+    return text.strip().upper()
+
+_old_rl = _norm_reclaim_legacy(old_values.get("CUBE_CUBESTOR_RECLAIM_LOW", ""))
+_old_rh = _norm_reclaim_legacy(old_values.get("CUBE_CUBESTOR_RECLAIM_HIGH", ""))
+if _old_rl == "10G" and _old_rh == "100G":
+    for _rk, _rv in (("CUBE_CUBESTOR_RECLAIM_LOW", "10G"), ("CUBE_CUBESTOR_RECLAIM_HIGH", "100G")):
+        if _rk not in new_overrides:
+            old_values.pop(_rk, None)
+            migrated_legacy.append((_rk, _rv, "auto"))
 for _rk in ("CUBE_CUBESTOR_RECLAIM_LOW", "CUBE_CUBESTOR_RECLAIM_HIGH"):
     if _rk in new_overrides:
         _rv = new_overrides[_rk].strip().strip("\"'")

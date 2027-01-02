@@ -626,6 +626,10 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
     unset CUBE_CUBESTOR_THREADS
     log "NOTE: CUBE_CUBESTOR_THREADS=16 was commented out on upgrade; cubestord now auto-derives worker threads from online CPUs (4x, clamped to 16..=256). Uncomment it in ${INSTALL_PREFIX}/.one-click.env to set a custom value."
   fi
+  if grep -Fq '  ^ CUBE_CUBESTOR_RECLAIM_LOW:' "${ENV_DIFF_FILE}" || grep -Fq '  ^ CUBE_CUBESTOR_RECLAIM_HIGH:' "${ENV_DIFF_FILE}"; then
+    unset CUBE_CUBESTOR_RECLAIM_LOW CUBE_CUBESTOR_RECLAIM_HIGH
+    log "NOTE: legacy default CUBE_CUBESTOR_RECLAIM_LOW=10G / CUBE_CUBESTOR_RECLAIM_HIGH=100G were commented out on upgrade; cubestord now auto-derives watermarks from local filesystem capacity. Set explicit values in ${INSTALL_PREFIX}/.one-click.env to override."
+  fi
 
   # Override bundle/default values with the merged (old-priority) env so the
   # rest of the installer keeps the user's existing configuration.
@@ -1568,6 +1572,107 @@ check_cubestor_preflight() {
   cubestor_check_kernel_and_ports "${CUBE_CUBESTOR_FRONTEND:-nvme}"
 }
 
+check_cubestor_reclaim_preflight() {
+  [[ "${ONE_CLICK_ENABLE_CUBESTOR:-0}" == "1" ]] || return 0
+  local raw_low="${CUBE_CUBESTOR_RECLAIM_LOW:-}"
+  local raw_high="${CUBE_CUBESTOR_RECLAIM_HIGH:-}"
+  local level="${CUBE_CUBESTOR_RECLAIM:-2}"
+  local local_dir="${CUBE_CUBESTOR_LOCAL_DIR:-/data/cubelet/storage/cubestor/local}"
+  [[ -n "${raw_low}" || -n "${raw_high}" ]] || return 0
+
+  local low_mib="" high_mib="" status=0 parsed=""
+  if [[ -n "${raw_low}" ]]; then
+    status=0
+    parsed="$(cubestor_quota_parse_mib "${raw_low}")" || status=$?
+    if [[ "${status}" -ne 0 ]]; then
+      die "invalid CUBE_CUBESTOR_RECLAIM_LOW='${raw_low}': must be a positive size (e.g. 10G or 10240M; 0 is rejected by cubestord).
+  To use cubestord's capacity-based auto defaults, set CUBE_CUBESTOR_RECLAIM_LOW= and CUBE_CUBESTOR_RECLAIM_HIGH= in your bundle .env, or remove them from ${INSTALL_PREFIX}/.one-click.env, and re-run."
+    fi
+    low_mib="${parsed}"
+  fi
+  if [[ -n "${raw_high}" ]]; then
+    status=0
+    parsed="$(cubestor_quota_parse_mib "${raw_high}")" || status=$?
+    if [[ "${status}" -ne 0 ]]; then
+      die "invalid CUBE_CUBESTOR_RECLAIM_HIGH='${raw_high}': must be a positive size (e.g. 40G or 40960M; 0 is rejected by cubestord).
+  To use cubestord's capacity-based auto defaults, set CUBE_CUBESTOR_RECLAIM_LOW= and CUBE_CUBESTOR_RECLAIM_HIGH= in your bundle .env, or remove them from ${INSTALL_PREFIX}/.one-click.env, and re-run."
+    fi
+    high_mib="${parsed}"
+  fi
+
+  if [[ -n "${low_mib}" && -n "${high_mib}" ]] && (( high_mib <= low_mib )); then
+    die "CUBE_CUBESTOR_RECLAIM_HIGH (${raw_high}) must be greater than CUBE_CUBESTOR_RECLAIM_LOW (${raw_low}).
+  To use cubestord's capacity-based auto defaults, set CUBE_CUBESTOR_RECLAIM_LOW= and CUBE_CUBESTOR_RECLAIM_HIGH= in your bundle .env, or remove them from ${INSTALL_PREFIX}/.one-click.env, and re-run."
+  fi
+
+  [[ "${level}" == "2" ]] || return 0
+
+  local low_bytes="" high_bytes="" gib=$((1024 * 1024 * 1024))
+  if [[ -n "${low_mib}" ]]; then
+    if (( low_mib > 8000000000000 )); then
+      die "CUBE_CUBESTOR_RECLAIM_LOW='${raw_low}' overflows supported size range."
+    fi
+    low_bytes=$(( low_mib * 1024 * 1024 ))
+  fi
+  if [[ -n "${high_mib}" ]]; then
+    if (( high_mib > 8000000000000 )); then
+      die "CUBE_CUBESTOR_RECLAIM_HIGH='${raw_high}' overflows supported size range."
+    fi
+    high_bytes=$(( high_mib * 1024 * 1024 ))
+  fi
+
+  # Match cubestord's statvfs(local-dir) check by walking up to the nearest
+  # existing path (quota applies on local_dir, not necessarily the mount root).
+  local probe="${local_dir}" parent=""
+  while [[ ! -e "${probe}" ]]; do
+    parent="$(dirname "${probe}")"
+    [[ "${parent}" != "${probe}" ]] || break
+    probe="${parent}"
+  done
+  local blocks frsize cap_bytes
+  read -r blocks frsize <<<"$(stat -f -c '%b %S' "${probe}" 2>/dev/null || true)"
+  if [[ ! "${blocks:-}" =~ ^[0-9]+$ || ! "${frsize:-}" =~ ^[0-9]+$ ]] || (( blocks == 0 || frsize == 0 )); then
+    die "could not determine local filesystem capacity for '${probe}' while validating CUBE_CUBESTOR_RECLAIM_LOW='${raw_low}' / CUBE_CUBESTOR_RECLAIM_HIGH='${raw_high}'.
+  Check filesystem accessibility, or clear CUBE_CUBESTOR_RECLAIM_LOW= and CUBE_CUBESTOR_RECLAIM_HIGH= in your bundle .env (or remove them from ${INSTALL_PREFIX}/.one-click.env) to use auto defaults."
+  fi
+  cap_bytes=$(( blocks * frsize ))
+  local max_low=$(( cap_bytes / 4 ))
+  (( max_low < 1 )) && max_low=1
+  # Mirror resolve_watermarks() in Cubestor/src/backend/overlay/reclaim.rs for single-sided overrides.
+  if [[ -z "${low_bytes}" ]]; then
+    low_bytes=$(( cap_bytes / 10 ))
+    (( low_bytes < gib )) && low_bytes="${gib}"
+    (( low_bytes > max_low )) && low_bytes="${max_low}"
+    if (( low_bytes >= high_bytes )); then
+      low_bytes=$(( high_bytes / 2 ))
+    fi
+  fi
+  if [[ -z "${high_bytes}" ]]; then
+    if (( low_bytes >= cap_bytes )); then
+      die "Cubestor level-2 reclaim requires reclaim-low < reclaim-high < local filesystem capacity.
+  Effective values: low=${raw_low} (${low_bytes}B), high=auto, capacity=${cap_bytes}B (path=${probe}).
+  Fix: clear CUBE_CUBESTOR_RECLAIM_LOW/HIGH in your bundle .env (or remove them from ${INSTALL_PREFIX}/.one-click.env) to use auto defaults, or set values smaller than capacity."
+    elif (( low_bytes >= cap_bytes - low_bytes )); then
+      high_bytes=$(( low_bytes + (cap_bytes - low_bytes) / 2 ))
+    else
+      high_bytes=$(( low_bytes * 2 ))
+    fi
+  fi
+  if (( low_bytes == 0 || high_bytes <= low_bytes )); then
+    die "Cubestor reclaim watermarks are invalid (low=${low_bytes}B, high=${high_bytes}B, capacity=${cap_bytes}B on ${probe}).
+  Fix CUBE_CUBESTOR_RECLAIM_LOW/HIGH (require 0 < low < high < capacity), or clear them in your bundle .env / ${INSTALL_PREFIX}/.one-click.env to use auto defaults."
+  fi
+  if (( high_bytes >= cap_bytes )); then
+    die "Cubestor level-2 reclaim requires reclaim-low < reclaim-high < local filesystem capacity.
+  Effective values: low=${raw_low:-auto} (${low_bytes}B), high=${raw_high:-auto} (${high_bytes}B), capacity=${cap_bytes}B (path=${probe}).
+  Note: 100G = 100 GiB (107374182400B), which exceeds an 80G disk or a 100G decimal XFS volume.
+  Fix: add these empty overrides to your bundle .env (or remove the lines from ${INSTALL_PREFIX}/.one-click.env) to use auto defaults, then re-run:
+    CUBE_CUBESTOR_RECLAIM_LOW=
+    CUBE_CUBESTOR_RECLAIM_HIGH=
+  Or set explicit values smaller than capacity (e.g. LOW=10G HIGH=30G)."
+  fi
+}
+
 check_cgroup_cpu_preflight() {
   local cgroot="/sys/fs/cgroup"
   local fstype
@@ -2432,9 +2537,11 @@ CUBE_CUBESTOR_UBLKS_MAX="${CUBE_CUBESTOR_UBLKS_MAX:-10240}"
 # Reclaim defaults to level 2 so a busy node evicts synced local copies once
 # free space drops below RECLAIM_LOW instead of growing until the disk fills.
 # Watermarks stay unset on fresh installs so cubestord uses its built-in
-# capacity-based defaults (10% / 20% of local filesystem capacity); existing
-# values on upgrade are preserved verbatim. Explicit values use the same G/M
-# form as CUBE_CUBESTOR_LOCAL_QUOTA; mount.sh converts them to bare MiB.
+# capacity-based defaults (low = clamp(20%, 1 GiB, 25%), high = 2 * low, or
+# midpoint when 2 * low would reach capacity). Legacy 10G/100G defaults are
+# migrated to auto on upgrade; custom values are preserved and validated before
+# stopping services. Explicit values use the same G/M form as
+# CUBE_CUBESTOR_LOCAL_QUOTA; mount.sh converts them to bare MiB.
 CUBE_CUBESTOR_RECLAIM="${CUBE_CUBESTOR_RECLAIM:-2}"
 CUBE_CUBESTOR_RECLAIM_LOW="${CUBE_CUBESTOR_RECLAIM_LOW:-}"
 CUBE_CUBESTOR_RECLAIM_HIGH="${CUBE_CUBESTOR_RECLAIM_HIGH:-}"
@@ -2500,6 +2607,7 @@ if [[ ! "${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}" =~ ^(0(\.[0-9]+)?|\.[0-9]+|1(
   die "CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO must be a number in [0, 1] (got: '${CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO}')"
 fi
 check_cubestor_quota_preflight
+check_cubestor_reclaim_preflight
 check_cubestor_preflight
 
 patch_cubelet_config_template \
@@ -2895,8 +3003,16 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOCAL_QUOTA" "${CUBE_CUBESTOR
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOCAL_QUOTA_PROJECT_ID" "${CUBE_CUBESTOR_LOCAL_QUOTA_PROJECT_ID}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MAX_OPEN_FILES" "${CUBE_CUBESTOR_MAX_OPEN_FILES}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM" "${CUBE_CUBESTOR_RECLAIM}"
-[[ -n "${CUBE_CUBESTOR_RECLAIM_LOW}" ]] && upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_LOW" "${CUBE_CUBESTOR_RECLAIM_LOW}"
-[[ -n "${CUBE_CUBESTOR_RECLAIM_HIGH}" ]] && upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_HIGH" "${CUBE_CUBESTOR_RECLAIM_HIGH}"
+if [[ -n "${CUBE_CUBESTOR_RECLAIM_LOW}" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_LOW" "${CUBE_CUBESTOR_RECLAIM_LOW}"
+else
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_LOW"
+fi
+if [[ -n "${CUBE_CUBESTOR_RECLAIM_HIGH}" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_HIGH" "${CUBE_CUBESTOR_RECLAIM_HIGH}"
+else
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_HIGH"
+fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_INTERVAL" "${CUBE_CUBESTOR_RECLAIM_INTERVAL}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_COMMAND_TIMEOUT_MS" "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_SYNC_TIMEOUT_MS" "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS}"

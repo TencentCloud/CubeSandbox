@@ -1398,7 +1398,7 @@ EOF
   assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MAX_OPEN_FILES"'
   # Reclaim defaults to level 2 (level 1 only drops orphans, so a busy node grows
   # until the disk fills), while reclaim-low/high stay commented out on fresh
-  # installs so cubestord uses its built-in capacity-based defaults (10% / 20%).
+  # installs so cubestord uses its built-in capacity-based defaults (20% / 40%).
   # cubestor-mount.sh writes non-empty values into cubestor.conf on each start.
   assert_contains "${env_example}" 'CUBE_CUBESTOR_RECLAIM=2'
   assert_contains "${env_example}" '# CUBE_CUBESTOR_RECLAIM_LOW=10G'
@@ -1409,16 +1409,65 @@ EOF
   assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM="${CUBE_CUBESTOR_RECLAIM:-2}"'
   assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM_LOW="${CUBE_CUBESTOR_RECLAIM_LOW:-}"'
   assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM_HIGH="${CUBE_CUBESTOR_RECLAIM_HIGH:-}"'
-  # Old installs keep their stored reclaim watermarks untouched on upgrade,
-  # while explicit values (or empty clears) in a new .env take precedence.
+  assert_contains "${install_sh}" 'remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_LOW"'
+  assert_contains "${install_sh}" 'remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_HIGH"'
+  # Legacy v0.9.0/v0.9.1 default pair (10G/100G) migrates to auto on upgrade
+  # regardless of baseline (covers 0.9->rc2 and rc1->rc2).
   cat > "${old_env}" <<'EOF'
 CUBE_CUBESTOR_RECLAIM_LOW=10G
 CUBE_CUBESTOR_RECLAIM_HIGH=100G
 EOF
   merge_env_three_way "${env_example}" "${old_env}" "${old_env}" "" "${merged_env}" "${merged_diff}" 2>/dev/null
-  grep -qx 'CUBE_CUBESTOR_RECLAIM_LOW=10G' "${merged_env}" || fail "expected active CUBE_CUBESTOR_RECLAIM_LOW=10G after upgrade merge"
-  grep -qx 'CUBE_CUBESTOR_RECLAIM_HIGH=100G' "${merged_env}" || fail "expected active CUBE_CUBESTOR_RECLAIM_HIGH=100G after upgrade merge"
+  if grep -Eq '^CUBE_CUBESTOR_RECLAIM_(LOW|HIGH)=' "${merged_env}"; then
+    fail "legacy default CUBE_CUBESTOR_RECLAIM_LOW=10G / HIGH=100G must migrate to auto on upgrade"
+  fi
+  assert_contains "${merged_diff}" '  ^ CUBE_CUBESTOR_RECLAIM_LOW: 10G -> auto'
+  assert_contains "${merged_diff}" '  ^ CUBE_CUBESTOR_RECLAIM_HIGH: 100G -> auto'
+  # rc1-style upgrade: baseline already commented them out, runtime still holds 10G/100G.
+  merge_env_three_way "${env_example}" "${old_env}" "${env_example}" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  if grep -Eq '^CUBE_CUBESTOR_RECLAIM_(LOW|HIGH)=' "${merged_env}"; then
+    fail "legacy 10G/100G must also migrate when old baseline already commented them out (rc1->rc2)"
+  fi
+  # Custom pair (not the legacy 10G/100G default) is preserved untouched.
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_RECLAIM_LOW=10G
+CUBE_CUBESTOR_RECLAIM_HIGH=80G
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "${old_env}" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  grep -qx 'CUBE_CUBESTOR_RECLAIM_LOW=10G' "${merged_env}" || fail "custom CUBE_CUBESTOR_RECLAIM_LOW=10G must be preserved"
+  grep -qx 'CUBE_CUBESTOR_RECLAIM_HIGH=80G' "${merged_env}" || fail "custom CUBE_CUBESTOR_RECLAIM_HIGH=80G must be preserved"
+  # Missing baseline (two-way fallback) still migrates lowercase legacy 10g/100g
+  # and values with trailing inline comments.
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_RECLAIM_LOW=10g # legacy low
+CUBE_CUBESTOR_RECLAIM_HIGH=100g # legacy high
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  if grep -Eq '^CUBE_CUBESTOR_RECLAIM_(LOW|HIGH)=' "${merged_env}"; then
+    fail "two-way merge must migrate lowercase legacy 10g/100g with trailing comments to auto"
+  fi
+  # Single-sided override or clear on legacy 10G/100G still migrates the other legacy key.
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_RECLAIM_LOW=10G
+CUBE_CUBESTOR_RECLAIM_HIGH=100G
+EOF
   local rec_dotenv="${TMP_DIR}/cubestor-reclaim.dotenv"
+  cat > "${rec_dotenv}" <<'EOF'
+CUBE_CUBESTOR_RECLAIM_LOW=20G
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "${old_env}" "${rec_dotenv}" "${merged_env}" "${merged_diff}" 2>/dev/null
+  grep -qx 'CUBE_CUBESTOR_RECLAIM_LOW=20G' "${merged_env}" || fail "single-sided override must keep LOW=20G"
+  if grep -Eq '^CUBE_CUBESTOR_RECLAIM_HIGH=' "${merged_env}"; then
+    fail "single-sided LOW override must still migrate legacy HIGH=100G to auto"
+  fi
+  cat > "${rec_dotenv}" <<'EOF'
+CUBE_CUBESTOR_RECLAIM_LOW=
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "${old_env}" "${rec_dotenv}" "${merged_env}" "${merged_diff}" 2>/dev/null
+  if grep -Eq '^CUBE_CUBESTOR_RECLAIM_(LOW|HIGH)=' "${merged_env}"; then
+    fail "single-sided LOW= clear must not leave legacy HIGH=100G behind"
+  fi
+  # Explicit values (including 10G/100G) in new .env take precedence.
   cat > "${rec_dotenv}" <<'EOF'
 CUBE_CUBESTOR_RECLAIM_LOW=2G
 CUBE_CUBESTOR_RECLAIM_HIGH=8G
@@ -1427,6 +1476,13 @@ EOF
   grep -qx 'CUBE_CUBESTOR_RECLAIM_LOW=2G' "${merged_env}" || fail "expected active CUBE_CUBESTOR_RECLAIM_LOW=2G override after upgrade merge"
   grep -qx 'CUBE_CUBESTOR_RECLAIM_HIGH=8G' "${merged_env}" || fail "expected active CUBE_CUBESTOR_RECLAIM_HIGH=8G override after upgrade merge"
   cat > "${rec_dotenv}" <<'EOF'
+CUBE_CUBESTOR_RECLAIM_LOW=10G
+CUBE_CUBESTOR_RECLAIM_HIGH=100G
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "${old_env}" "${rec_dotenv}" "${merged_env}" "${merged_diff}" 2>/dev/null
+  grep -qx 'CUBE_CUBESTOR_RECLAIM_LOW=10G' "${merged_env}" || fail "explicit CUBE_CUBESTOR_RECLAIM_LOW=10G in new .env must be honored"
+  grep -qx 'CUBE_CUBESTOR_RECLAIM_HIGH=100G' "${merged_env}" || fail "explicit CUBE_CUBESTOR_RECLAIM_HIGH=100G in new .env must be honored"
+  cat > "${rec_dotenv}" <<'EOF'
 CUBE_CUBESTOR_RECLAIM_LOW=
 CUBE_CUBESTOR_RECLAIM_HIGH=
 EOF
@@ -1434,6 +1490,79 @@ EOF
   if grep -Eq '^CUBE_CUBESTOR_RECLAIM_(LOW|HIGH)=' "${merged_env}"; then
     fail "explicit empty CUBE_CUBESTOR_RECLAIM_LOW/HIGH in new .env must clear old values on upgrade"
   fi
+  # Pre-stop fail-fast check: extract check_cubestor_reclaim_preflight and test with mocked stat.
+  local rec_fn="${TMP_DIR}/reclaim-preflight.sh"
+  awk '/^check_cubestor_reclaim_preflight\(\)/{p=1} p{print; if(/^\}$/) exit}' "${install_sh}" > "${rec_fn}"
+  test_reclaim_preflight() {
+    local expect="$1" enabled="$2" level="$3" low="$4" high="$5" cap_gib="$6"
+    local fakebin="${TMP_DIR}/fakebin-reclaim"
+    mkdir -p "${fakebin}"
+    local blocks=$(( cap_gib * 1024 * 1024 * 1024 / 4096 ))
+    cat > "${fakebin}/stat" <<EOF
+#!/usr/bin/env bash
+echo "${blocks} 4096"
+EOF
+    chmod +x "${fakebin}/stat"
+    local out rc=0
+    out="$(
+      PATH="${fakebin}:${PATH}" \
+      INSTALL_PREFIX="${TMP_DIR}" \
+      ONE_CLICK_ENABLE_CUBESTOR="${enabled}" \
+      CUBE_CUBESTOR_RECLAIM="${level}" \
+      CUBE_CUBESTOR_RECLAIM_LOW="${low}" \
+      CUBE_CUBESTOR_RECLAIM_HIGH="${high}" \
+      CUBE_CUBESTOR_LOCAL_DIR="${TMP_DIR}/nonexistent/sub/local" \
+      bash -ec '
+        die() { echo "DIE: $*" >&2; exit 1; }
+        source "'"${ONE_CLICK_DIR}/scripts/common/cubestor_quota.sh"'"
+        source "'"${rec_fn}"'"
+        check_cubestor_reclaim_preflight
+      ' 2>&1
+    )" || rc=$?
+    if [[ "${expect}" == "ok" && "${rc}" -ne 0 ]]; then
+      fail "reclaim preflight expected ok (${enabled}/${level}/${low}/${high}/${cap_gib}G), got rc=${rc}: ${out}"
+    fi
+    if [[ "${expect}" == "fail" && "${rc}" -eq 0 ]]; then
+      fail "reclaim preflight expected fail (${enabled}/${level}/${low}/${high}/${cap_gib}G), got ok"
+    fi
+  }
+  test_reclaim_preflight ok   1 2 ""    ""     80
+  test_reclaim_preflight ok   1 2 "10G" "40G"  80
+  test_reclaim_preflight ok   1 2 ""    "1G"   100
+  test_reclaim_preflight ok   1 2 ""    "1M"   100
+  test_reclaim_preflight ok   0 2 "10G" "100G" 80
+  test_reclaim_preflight ok   1 1 "10G" "100G" 80
+  test_reclaim_preflight fail 1 2 "0"   "40G"  80
+  test_reclaim_preflight fail 1 2 "bad" "40G"  80
+  test_reclaim_preflight fail 1 2 "40G" "40G"  80
+  test_reclaim_preflight fail 1 2 "50G" "40G"  80
+  test_reclaim_preflight fail 1 2 "10G" "80G"  80
+  test_reclaim_preflight fail 1 2 "10G" "100G" 80
+  test_reclaim_preflight fail 1 2 "90G" ""     80
+  test_reclaim_preflight fail 1 1 "0"   "10G"  80
+  # stat failure must fail fast instead of silently passing.
+  local fail_stat_bin="${TMP_DIR}/fakebin-stat-fail"
+  mkdir -p "${fail_stat_bin}"
+  cat > "${fail_stat_bin}/stat" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+  chmod +x "${fail_stat_bin}/stat"
+  if PATH="${fail_stat_bin}:${PATH}" INSTALL_PREFIX="${TMP_DIR}" \
+     ONE_CLICK_ENABLE_CUBESTOR=1 CUBE_CUBESTOR_RECLAIM=2 \
+     CUBE_CUBESTOR_RECLAIM_LOW=10G CUBE_CUBESTOR_RECLAIM_HIGH=100G \
+     CUBE_CUBESTOR_LOCAL_DIR="${TMP_DIR}/nonexistent/sub/local" \
+     bash -ec 'die() { echo "DIE: $*" >&2; exit 1; }; source "'"${ONE_CLICK_DIR}/scripts/common/cubestor_quota.sh"'"; source "'"${rec_fn}"'"; check_cubestor_reclaim_preflight' >/dev/null 2>&1; then
+    fail "reclaim preflight must fail fast when stat -f fails"
+  fi
+  # Overflow must be caught even when stat fails.
+  local overflow_out=""
+  overflow_out="$(PATH="${fail_stat_bin}:${PATH}" INSTALL_PREFIX="${TMP_DIR}" \
+     ONE_CLICK_ENABLE_CUBESTOR=1 CUBE_CUBESTOR_RECLAIM=2 \
+     CUBE_CUBESTOR_RECLAIM_LOW=9000000000G CUBE_CUBESTOR_RECLAIM_HIGH="" \
+     CUBE_CUBESTOR_LOCAL_DIR="${TMP_DIR}/nonexistent/sub/local" \
+     bash -ec 'die() { echo "DIE: $*" >&2; exit 1; }; source "'"${ONE_CLICK_DIR}/scripts/common/cubestor_quota.sh"'"; source "'"${rec_fn}"'"; check_cubestor_reclaim_preflight' 2>&1)" && fail "reclaim preflight must reject overflowing LOW even when stat fails"
+  [[ "${overflow_out}" == *"overflows supported size range"* ]] || fail "unexpected overflow message: ${overflow_out}"
   # The env -> cubestor.conf bridge is what makes those values effective.
   assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh" 'for key in reclaim reclaim-low reclaim-high'
   # Cubelet bounds metadata calls tightly and `sync` separately: sharing one
