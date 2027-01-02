@@ -405,13 +405,8 @@ func getContext(c *cli.Context) (context.Context, context.CancelFunc) {
 	return ctx, cancel
 }
 
-func doCreateByDefault(wg *wrapWg, reqByte []byte, index int) (s string, err error) {
+func doCreateByDefault(wg *wrapWg, reqByte []byte, index int) (string, error) {
 	requestID := uuid.New().String()
-	defer func() {
-		if err != nil {
-			atomic.AddInt64(&totalRunErr, 1)
-		}
-	}()
 	req := &types.CreateCubeSandboxReq{}
 	if wg.cliContext.Bool("testmocksch") {
 		req = wg.lb.GetCreateCubeSandboxReq()
@@ -450,8 +445,7 @@ func doCreateByDefault(wg *wrapWg, reqByte []byte, index int) (s string, err err
 	}
 	defer resp.Body.Close()
 	if http.StatusOK != resp.StatusCode {
-		log.Printf("doCreateSandbox_status err. %d. RequestId: %s\n", resp.StatusCode, requestID)
-		return "", err
+		return "", fmt.Errorf("create sandbox: HTTP %s (RequestId: %s)", resp.Status, requestID)
 	}
 
 	rsp := &types.CreateCubeSandboxRes{}
@@ -502,7 +496,7 @@ func doDestroySandbox(clictx *cli.Context, sandboxID string) error {
 	return nil
 }
 
-func doInnerDestroySandbox(clictx *cli.Context, sandboxID string, filter map[string]string, instanceType string) error {
+func doInnerDestroySandbox(clictx *cli.Context, sandboxID string, filter map[string]string, instanceType string) (err error) {
 	ctx, cancel := getContext(clictx)
 	defer cancel()
 	reqC := &types.DeleteCubeSandboxReq{
@@ -514,6 +508,11 @@ func doInnerDestroySandbox(clictx *cli.Context, sandboxID string, filter map[str
 		InstanceType: instanceType,
 		Sync:         true,
 	}
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("%w (RequestId: %s)", err, reqC.RequestID)
+		}
+	}()
 	body, err := jsoniter.Marshal(reqC)
 	if err != nil {
 		log.Printf("doDestroySandbox failure:%v\n", err)
@@ -539,8 +538,7 @@ func doInnerDestroySandbox(clictx *cli.Context, sandboxID string, filter map[str
 	}
 	defer resp.Body.Close()
 	if http.StatusOK != resp.StatusCode {
-		log.Printf("doDestroySandbox failure:%v\n", resp.Status)
-		return err
+		return fmt.Errorf("destroy sandbox: HTTP %s", resp.Status)
 	}
 	rsp := &types.DeleteCubeSandboxRes{}
 	err = getBodyData(resp, rsp)
