@@ -150,11 +150,12 @@ func stampedPauseSnapshotID(sb *cubeboxstore.CubeBox) string {
 // restorePauseSnapshotStamp rolls the pause.snapshot.id stamp back after a
 // failed Pause that left the sandbox as it was, so the CubeBox still names the
 // live restore base (prevLiveSnap). An empty prevLiveSnap clears the stamp
-// entirely.
+// entirely. The Pause ends here, so its PauseAttempt is dropped as well.
 func restorePauseSnapshotStamp(sb *cubeboxstore.CubeBox, prevLiveSnap string) {
 	if sb == nil {
 		return
 	}
+	sb.ClearPauseAttempt()
 	prevLiveSnap = strings.TrimSpace(prevLiveSnap)
 	if prevLiveSnap != "" {
 		stampPauseSnapshotID(sb, prevLiveSnap)
@@ -418,7 +419,7 @@ func (s *service) updateWithPauseCow(
 	prevLiveSnap := stampedPauseSnapshotID(sb)
 	stampLaunchMemoryAncestorOnce(sb, resolveLaunchAncestorSnapshotID(sb))
 	stampPauseSnapshotID(sb, snapID)
-	_ = s.cubeboxMgr.cubeboxManger.SyncByID(ctx, sb.ID)
+	sb.BeginPauseAttempt(snapID, prevLiveSnap, backend)
 
 	// A failure before preStop has not touched the guest: the sandbox is as it
 	// was. Roll the pause.snapshot.id stamp back as a busy reject does, and
@@ -434,6 +435,13 @@ func (s *service) updateWithPauseCow(
 		rsp.Ret.RetCode = code
 		rsp.Ret.RetMsg = msg
 		return rsp, nil
+	}
+
+	// The attempt goes to disk before anything is touched. It is what tells a
+	// restarted Cubelet that this pause was in flight.
+	if err := s.cubeboxMgr.cubeboxManger.SyncByID(ctx, sb.ID); err != nil {
+		return failBeforeFreeze(errorcode.ErrorCode_UpdateLocalMetaDataFailed,
+			fmt.Sprintf("failed to persist pause attempt: %v", err), true)
 	}
 
 	// Pause allows host-mount / host_dir / plugin_volume (same host path is
@@ -810,6 +818,7 @@ func (s *service) updateWithPauseCow(
 	// for storage hooks. Persist it together with PAUSED instead of issuing a
 	// second store sync immediately inside destroyLiveAfterPause.
 	markPauseDestroyPending(sb, req.RequestID)
+	sb.CommitPauseAttempt()
 	pauseStateSyncErr := s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
 	if pauseStateSyncErr != nil {
 		stepLog.Warnf("persist combined PAUSED and destroy marker failed; retrying before Destroy: %v", pauseStateSyncErr)
@@ -927,6 +936,7 @@ func (s *service) destroyLiveAfterPause(
 		sb2.UserMarkDeletedTime = nil
 		sb2.DeleteRequestID = ""
 		sb2.Unlock()
+		sb2.ClearPauseAttempt()
 		_ = s.cubeboxMgr.cubeboxManger.SyncByID(ctx, req.SandboxID)
 	}
 	return ext, nil
@@ -1037,10 +1047,12 @@ func clearLocalPauseAttempt(sb *cubeboxstore.CubeBox) {
 
 // markLocalPauseFailed records a terminal Pause failure without EXITED.
 // Master keeps the sandbox proxy + FAILED pausesnap for user visibility.
+// The Pause ends here, so its PauseAttempt is dropped as well.
 func markLocalPauseFailed(sb *cubeboxstore.CubeBox, cause error) {
 	if sb == nil {
 		return
 	}
+	sb.ClearPauseAttempt()
 	msg := "pause failed"
 	if cause != nil && strings.TrimSpace(cause.Error()) != "" {
 		msg = cause.Error()

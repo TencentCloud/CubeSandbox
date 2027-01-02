@@ -16,6 +16,8 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	dbmodels "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/rediskey"
 	basetypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapredis"
@@ -24,6 +26,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
@@ -105,6 +108,101 @@ func TestConnectMinimumUsesNodeRemaining(t *testing.T) {
 			if tc.change != synced {
 				t.Fatalf("synced=%t want=%t", synced, tc.change)
 			}
+		})
+	}
+}
+
+// A connect on a sandbox that still has a pause binding reconciles it against
+// the node first, as Pause does. It goes on only when the node reports the
+// sandbox running and the binding is gone.
+func TestConnectMinimumReconcilesLeftoverPauseBinding(t *testing.T) {
+	const id = "sb-connect-leftover"
+	r := miniredis.RunT(t)
+	pool := wrapredis.GetRedisConnPoolWrap("connect-leftover", &config.RedisConf{Nodes: r.Addr(), MaxRetry: 1, MaxActive: 4})
+	t.Cleanup(func() { pool.RedisConnPool.Close() })
+	patch := gomonkey.ApplyFuncReturn(wrapredis.GetRedis, pool)
+	t.Cleanup(patch.Reset)
+	seedCache(t, id, "127.0.0.1")
+	r.HSet(rediskey.SandboxProxy(id), "HostID", "node", "SandboxIP", "192.0.2.1")
+	r.HSet(rediskey.NodeEndpoint(), "node", "127.0.0.1")
+	running, paused, pausing := cubebox.ContainerState_CONTAINER_RUNNING, cubebox.ContainerState_CONTAINER_PAUSED, cubebox.ContainerState_CONTAINER_PAUSING
+	for _, tc := range []struct {
+		name       string
+		status     string
+		lastError  string
+		state      cubebox.ContainerState
+		probeError bool
+		probes     int
+		after      string // status of the binding afterwards; empty when it is gone
+	}{
+		{name: "pause outcome unknown, node running", status: pausesnap.StatusCreating, state: running, probes: 1},
+		{name: "pause timed out, node running", status: pausesnap.StatusFailed, lastError: "pause RPC deadline exceeded", state: running, probes: 1},
+		{name: "left by a resume, node running", status: pausesnap.StatusReady, state: running, probes: 1},
+		{name: "pause outcome unknown, node paused", status: pausesnap.StatusCreating, state: paused, probes: 1, after: pausesnap.StatusReady},
+		{name: "pause outcome unknown, node pausing", status: pausesnap.StatusCreating, state: pausing, probes: 1, after: pausesnap.StatusCreating},
+		{name: "pause outcome unknown, node unreachable", status: pausesnap.StatusCreating, probeError: true, probes: 1, after: pausesnap.StatusCreating},
+		{name: "pause failed on the node", status: pausesnap.StatusFailed, lastError: "snapshot creation failed", state: running, after: pausesnap.StatusFailed},
+		{name: "paused", status: pausesnap.StatusReady, state: paused, probes: 1, after: pausesnap.StatusReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newPauseSnapTestDB(t)
+			require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+				SandboxID: id, SnapshotID: "snapshot", Status: tc.status, LastError: tc.lastError,
+				NodeID: "node", NodeIP: "127.0.0.1", InstanceType: "cubebox", Backend: "xfs",
+			}).Error)
+			provider := &connectTimeoutProvider{
+				policy: IdlePolicy{SandboxID: id, PolicyID: "p", TimeoutSeconds: 30},
+				held:   func(context.Context) {},
+			}
+			SetTimeoutProvider(provider)
+			t.Cleanup(func() { SetTimeoutProvider(nil) })
+			patches := gomonkey.NewPatches()
+			t.Cleanup(patches.Reset)
+			patches.ApplyFunc(localcache.GetNode, func(nodeID string) (*node.Node, bool) {
+				return &node.Node{InsID: nodeID, IP: "127.0.0.1", Healthy: true}, true
+			})
+			patches.ApplyFuncReturn(cubelet.GetCubeletAddr, "node-rpc")
+			probes, synced := 0, false
+			patches.ApplyFunc(cubelet.List, func(_ context.Context, ep string, req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+				probes++
+				require.Equal(t, "node-rpc", ep)
+				require.Equal(t, id, req.GetId())
+				if tc.probeError {
+					return nil, errors.New("probe unavailable")
+				}
+				return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+					Id:         id,
+					Labels:     map[string]string{constants.CubeAnnotationPauseSnapshotID: "snapshot"},
+					Containers: []*cubebox.Container{{Id: id, State: tc.state}},
+				}}}, nil
+			})
+			patches.ApplyFuncReturn(sandboxspec.Get, &types.CreateCubeSandboxReq{Backend: "xfs"}, nil)
+			patches.ApplyFunc(releasePausedSandboxRoute, func(context.Context, string, string, string) {})
+			patches.ApplyFunc(cubelet.UpdateWithTimeout, func(_ context.Context, _ string, req *cubebox.UpdateCubeSandboxRequest, _ time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+				require.Equal(t, "idle_sync", req.Annotations[constants.CubeAnnotationsUpdateAction])
+				synced = true
+				return &cubebox.UpdateCubeSandboxResponse{Ret: &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success}}, nil
+			})
+
+			rsp := SetTimeout(context.Background(), &types.SetTimeoutRequest{RequestID: "request", SandboxID: id, Timeout: 600, MinimumRemaining: true})
+
+			require.False(t, r.Exists(rediskey.LockSandbox(id)))
+			require.Equal(t, tc.probes, probes)
+			rec, err := pausesnap.GetBySandbox(context.Background(), id)
+			if tc.after == "" {
+				require.ErrorIs(t, err, pausesnap.ErrNotFound)
+				require.Equal(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode, rsp.Ret.RetMsg)
+				require.True(t, provider.called)
+				require.Equal(t, 600, provider.lastTimeoutSeconds)
+				require.True(t, synced)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.after, rec.Status)
+			require.Equal(t, int(errorcode.ErrorCode_MasterInternalError), rsp.Ret.RetCode)
+			require.Equal(t, "sandbox may be paused or transitioning", rsp.Ret.RetMsg)
+			require.False(t, provider.called)
+			require.False(t, synced)
 		})
 	}
 }

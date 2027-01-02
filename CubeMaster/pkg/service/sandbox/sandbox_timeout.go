@@ -168,7 +168,16 @@ func ensureMinimumRemaining(ctx context.Context, req *types.SetTimeoutRequest) (
 	if !ok {
 		return 0, errors.New("current idle policy unavailable")
 	}
-	if _, err := pausesnap.GetBySandbox(ctx, id); !errors.Is(err, pausesnap.ErrNotFound) {
+	_, err = pausesnap.GetBySandbox(ctx, id)
+	if !errors.Is(err, pausesnap.ErrNotFound) {
+		// The binding may be left over: a Pause whose outcome Master did not
+		// learn, or a Resume that could not delete it. Reconcile it against
+		// the node, as Pause does, before refusing.
+		hostIP, _ := SandboxHostIP(ctx, id)
+		reconcileExistingPauseBindingBeforePause(ctx, &types.UpdateRequest{RequestID: req.RequestID, SandboxID: id}, hostIP)
+		_, err = pausesnap.GetBySandbox(ctx, id)
+	}
+	if !errors.Is(err, pausesnap.ErrNotFound) {
 		return 0, errors.New("sandbox may be paused or transitioning")
 	}
 	route, err := localcache.ReadPublishedRoute(id)

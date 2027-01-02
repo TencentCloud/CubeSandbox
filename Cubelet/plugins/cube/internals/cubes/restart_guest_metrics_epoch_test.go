@@ -289,3 +289,32 @@ func TestRecoveryConvergesNilLineageFromNonCubecowCreate(t *testing.T) {
 	require.Equal(t, "", got.RestoreBaseID())
 	require.Equal(t, "", got.LaunchAncestorID())
 }
+
+// A sandbox whose Pause was cut off by the restart comes back with its
+// attempt and as PAUSING, not as PAUSED: the pause is not done. A committed
+// pause stays PAUSED.
+func TestRecoverAllCubeboxKeepsInterruptedPausePausing(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		cb := testRecoveryCubeBox(time.Date(2027, time.January, 1, 3, 4, 5, 0, time.UTC))
+		for _, c := range cb.AllContainers() {
+			c.Status = cubeboxstore.StoreStatus(cubeboxstore.Status{PausedAt: 7})
+		}
+		cb.BeginPauseAttempt("snap-new", "snap-old", "xfs")
+		want := &cubeboxstore.PauseAttempt{SnapshotID: "snap-new", PrevSnapshotID: "snap-old", Backend: "xfs"}
+		if committed {
+			cb.CommitPauseAttempt()
+			want.Committed = true
+		}
+
+		got := recoverCubeBoxThroughDB(t, cb)
+		require.Equal(t, want, got.PauseAttemptCopy())
+		st := got.GetStatus().Get()
+		if committed {
+			require.Equal(t, int64(7), st.PausedAt)
+			require.Zero(t, st.PausingAt)
+		} else {
+			require.Equal(t, int64(7), st.PausingAt)
+			require.Zero(t, st.PausedAt)
+		}
+	}
+}

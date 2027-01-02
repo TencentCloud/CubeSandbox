@@ -57,6 +57,7 @@ func (l *local) RecoverAllCubebox(ctx context.Context, afterRecover func(ctx con
 			continue
 		}
 		cb.ReconcileRecoveredWritableLayer(podCtx)
+		cb.ReconcileRecoveredPauseAttempt()
 
 		log.G(podCtx).Infof("Loaded sandbox %v", utils.InterfaceToString(cb.RedactForLog()))
 		if cb.GetStatus() != nil && cb.GetStatus().IsTerminated() {

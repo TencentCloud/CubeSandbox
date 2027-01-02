@@ -290,6 +290,10 @@ type CubeBox struct {
 	MemoryLineage     *MemoryLineage `json:"memory_lineage,omitempty"`
 	memoryLineageLock sync.RWMutex   `json:"-"`
 
+	// PauseAttempt is set while a Pause is running and cleared when it ends.
+	PauseAttempt     *PauseAttempt `json:"pause_attempt,omitempty"`
+	pauseAttemptLock sync.RWMutex  `json:"-"`
+
 	// IdleTimer holds runtime-only idle timeout state managed by services/cubebox.
 	// Never persisted to BoltDB and never copied by DeepCopy.
 	IdleTimer any `json:"-"`

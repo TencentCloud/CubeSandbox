@@ -148,6 +148,13 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		return rsp, nil
 	case constants.UpdateActionPause:
+		// An earlier Pause that a Cubelet restart cut off is ended first.
+		if !s.settlePauseAttempt(ctx, sb) {
+			markPauseRolledBack(rsp)
+			rsp.Ret.RetMsg = "an interrupted pause of this sandbox is being settled; retry Pause after 2 seconds"
+			rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
+			return rsp, nil
+		}
 		// Pause is CubeCow-only: Master-allocated snap-* + PauseToSnapshot + shim exit.
 		if !storage.IsCowBackend() {
 			rsp.Ret.RetMsg = "pause requires cubecow storage backend; legacy pausevm is removed"

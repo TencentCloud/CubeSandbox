@@ -34,6 +34,7 @@ type fakeCubeboxSyncSnapshot struct {
 	pausedAt          int64
 	startedAt         int64
 	userMarkedDeleted bool
+	pauseAttempt      *cubeboxstore.PauseAttempt
 }
 
 func (f *fakeCubeboxAPI) Init(ctx context.Context) error {
@@ -94,6 +95,7 @@ func (f *fakeCubeboxAPI) SyncByID(ctx context.Context, id string, opts ...cubes.
 			pausedAt:          status.PausedAt,
 			startedAt:         status.StartedAt,
 			userMarkedDeleted: f.cb.UserMarkDeletedTime != nil,
+			pauseAttempt:      f.cb.PauseAttemptCopy(),
 		})
 	}
 	return f.syncErr
