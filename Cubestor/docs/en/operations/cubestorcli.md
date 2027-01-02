@@ -277,6 +277,8 @@ For a published image, a fully read, all-zero page means the local header is abs
 
 On `overlay`, creates a local layer from the shared baseline header without copying data blocks. `--name` may be repeated. `--local-block-remap` overrides `local-block-remap` from `--config` when creating a new local image (an existing valid local file keeps its stored feature bit). **Compatibility**: enabling `--local-block-remap=true` sets `local_incompat_features = 0x1` on the local file only (the shared baseline format is unchanged); older `cubestord` / `cubestorcli` versions safely refuse to open, `sync`, or `check --fix` that local file.
 
+On `overlay`, `prepare` writes and syncs a private `.prepare.<uuid>` file before atomically renaming it to the volume name without overwriting an existing file. The `.prepare.` prefix is reserved. If initialization fails or another process publishes first, `prepare` attempts to remove its own temporary file. A crash, SIGKILL or OOM kill can leave this file behind. Retries use fresh names and do not remove leftovers. Only delete a leftover file after confirming that no active operation is using it.
+
 ### info
 
 `cubestorcli info --name NAME [--dir DIR] [--size]`

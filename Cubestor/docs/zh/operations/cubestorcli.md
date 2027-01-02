@@ -277,6 +277,8 @@ overlay 删除 local 和 shared。`--name` 可以重复。正在被打开或映�
 
 overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 可以重复。新建稀疏本地层时，`--local-block-remap` 可覆盖 `--config` 中的 `local-block-remap`（已存在的有效本地层保持原特性位不变）。**兼容性提示**：开启 `--local-block-remap=true` 仅在本地头置 `local_incompat_features = 0x1`（共享基线格式不变），旧版本 `cubestord` / `cubestorcli` 会安全拒绝打开、`sync` 或 `check --fix` 该本地文件。
 
+在 `overlay` 后端，`prepare` 先写入并同步临时文件 `.prepare.<uuid>`，再通过不覆盖目标的原子重命名发布本地层。`.prepare.` 为保留前缀。初始化失败或其他进程抢先发布时，`prepare` 会尝试删除自己的临时文件。进程崩溃、收到 SIGKILL 或因内存不足被系统终止时，可能留下临时文件。重试会使用新名称，不会自动清理残留文件。手动删除前，请确认没有正在运行的操作使用该文件。
+
 ### info
 
 `cubestorcli info --name NAME [--dir DIR] [--size]`

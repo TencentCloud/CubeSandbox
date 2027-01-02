@@ -620,6 +620,53 @@ fn test_create_records_configured_block_size() {
 }
 
 #[test]
+fn test_concurrent_prepare_publishes_complete_local_image() {
+    let env = TestEnv::new("prepare-race");
+    let shared = env.shared.to_str().unwrap();
+    let local = env.local.to_str().unwrap();
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "8M",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    fs::remove_file(env.local.join("vol")).unwrap();
+
+    let start = std::sync::Barrier::new(16);
+    std::thread::scope(|scope| {
+        for _ in 0..16 {
+            scope.spawn(|| {
+                start.wait();
+                let (rc, _, err) = run_cli(&[
+                    "prepare",
+                    "--local-dir",
+                    local,
+                    "--shared-dir",
+                    shared,
+                    "--name",
+                    "vol",
+                    "--readonly",
+                    "--reclaimable",
+                ]);
+                assert_eq!(rc, 0, "{err}");
+            });
+        }
+    });
+    assert!(image_header(&env.local.join("vol")).local_header_present);
+    assert!(!fs::read_dir(&env.local).unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".prepare.")));
+}
+
+#[test]
 fn test_prepare_accepts_shared_without_clean() {
     let env = TestEnv::new("prepare-dirty");
     let shared = env.shared.to_str().unwrap();
@@ -3990,7 +4037,18 @@ fn test_regression_prepare_crash_and_corrupt_header() {
         .output()
         .unwrap();
     assert_eq!(crashed.status.code(), Some(99));
-    let partial = fs::read(env.local.join("vol")).unwrap();
+    assert!(
+        !env.local.join("vol").exists(),
+        "partial prepare became visible"
+    );
+    // A killed CLI cannot run its cleanup guard. Inspect the private inode
+    // and verify that retry ignores it.
+    let staged = fs::read_dir(&env.local)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with(".prepare."))
+        .unwrap();
+    let partial = fs::read(staged.path()).unwrap();
     assert_ne!(
         &partial[CUBESTOR_OFF_MAGIC..CUBESTOR_OFF_MAGIC + 8],
         b"CUBESTOR"
@@ -3998,10 +4056,8 @@ fn test_regression_prepare_crash_and_corrupt_header() {
     assert!(
         partial[shared_info.alloc_bitmap_begin as usize..shared_info.bitmap_begin as usize]
             .iter()
-            .all(|&b| b == 0),
-        "prepare must not copy the allocation bitmap before publishing the header"
+            .all(|&b| b == 0)
     );
-
     let (rc, _, err) = run_cli(&[
         "prepare",
         "--local-dir",
@@ -4538,6 +4594,7 @@ fn test_import_preflight_preserves_existing_files_and_rejects_reserved_names() {
     };
     for (name, node) in [
         (".import.private", "ok"),
+        (".prepare.private", "ok"),
         ("vol", ""),
         ("vol", "../node"),
         ("vol", &"a".repeat(215)),
