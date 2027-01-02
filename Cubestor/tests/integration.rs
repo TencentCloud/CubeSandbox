@@ -7085,6 +7085,13 @@ fn test_quiet_hides_success_text_but_keeps_query_output() {
 }
 
 #[test]
+fn test_detach_rejects_removed_light_option() {
+    let (rc, _, err) = run_cli(&["detach", "--name", "unused", "--light"]);
+    assert_eq!(rc, libc::EINVAL, "{err}");
+    assert!(err.contains("unknown option '--light'"), "{err}");
+}
+
+#[test]
 fn test_detach_routes_nvme_device_without_frontend() {
     let (rc, _, err) = run_cli(&["detach", "--device", "/dev/nvme0n1"]);
     assert_ne!(rc, 0);

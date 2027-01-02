@@ -112,7 +112,7 @@ NBD、NVMe 和 ublk 最终都变成同一组操作：按字节偏移读、写、
 
 | 信号 | 行为 |
 | --- | --- |
-| `SIGTERM` / `SIGINT` / `SIGHUP` | 停止接收，刷完可写卷，写指标快照，删 pidfile 与控制套接字后退出 |
+| `SIGTERM` / `SIGINT` / `SIGHUP` | 停止接收，刷新[仍打开的可写卷](data-plane.md#关闭)，写指标快照，删 pidfile 与控制套接字后退出 |
 | `SIGUSR1` | 把当前指标写入日志并刷新 `--stats-file`，不打断读写 |
 
 `--run` 期间这些信号同样生效；停止信号会先结束子命令。

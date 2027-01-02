@@ -551,13 +551,9 @@ fn mono_ns() -> u64 {
     }
 }
 
-/// How long a detach waits for one controller to finish tearing down.
-///
-/// Writing `1` to `delete_controller` is typically fast once the target
-/// responds (25-50ms end to end), so this bound only exists so a wedged target
-/// cannot hang the CLI forever -- it is not a pacing knob.
-/// Keeping it at the NBD path's 5s leaves a ~100x margin.
-const NVME_DISCONNECT_TIMEOUT_NS: u64 = 5_000_000_000;
+/// Bound polling after a delete request, not the sysfs write itself. A concurrent
+/// detach may still be removing namespaces. Match NBD's 30s wait_device_free.
+const NVME_DISCONNECT_TIMEOUT_NS: u64 = 30_000_000_000;
 
 #[inline]
 fn debug_start() -> u64 {
@@ -7850,33 +7846,39 @@ fn set_nbd_max_sectors_kb(nbd_name: &str, max_io_bytes: u32) -> Result<(), (Stri
     fs::write(&path, format!("{kb}\n")).map_err(|err| (path, err))
 }
 
-fn flush_device_try(path: &str, light: bool) -> Result<(), io::Error> {
-    let flags = if light {
-        libc::O_RDWR | libc::O_CLOEXEC
-    } else {
-        libc::O_RDONLY | libc::O_CLOEXEC
-    };
-    let fd = open_path(Path::new(path), flags, 0)?;
-    if light {
-        return writeback_device(&fd);
-    }
-    // SAFETY: `fd` is a valid open block device descriptor.
-    if unsafe { libc::fsync(fd.as_raw_fd()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+fn flush_device(path: &str) -> io::Result<()> {
+    let fd = open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0)?;
+    fsync_fd(fd.as_raw_fd())
 }
 
-// Shared with light detach, which only waits for device writeback.
+// Detach drains the device page cache, not the backend's local image.
+// Only a confirmed read-only mapping can skip writeback.
+fn writeback_before_detach(path: &str) -> io::Result<()> {
+    if read_small_sysfs_u64(&format!("/sys/class/block/{}/ro", device_base(path))) == Some(1) {
+        return Ok(());
+    }
+    writeback_writable_device(path)
+}
+
+fn writeback_writable_device(path: &str) -> io::Result<()> {
+    let fd = open_path(Path::new(path), libc::O_RDWR | libc::O_CLOEXEC, 0)?;
+    writeback_device(&fd)
+}
+
 fn writeback_device(fd: &OwnedFd) -> io::Result<()> {
     let mode = libc::SYNC_FILE_RANGE_WAIT_BEFORE
         | libc::SYNC_FILE_RANGE_WRITE
         | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-    // SAFETY: `fd` is a valid open block device descriptor.
-    if unsafe { libc::sync_file_range(fd.as_raw_fd(), 0, 0, mode) } < 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        // SAFETY: `fd` is open; zero length deliberately covers the whole device.
+        if unsafe { libc::sync_file_range(fd.as_raw_fd(), 0, 0, mode) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
-    Ok(())
 }
 
 // Only a missing record permits fallback. An unreadable or damaged binding
@@ -8163,7 +8165,7 @@ fn cmd_flush(args: &[String]) {
         if light {
             flush_light(&path).unwrap_or_else(|e| die_error(context(e, format!("flush {path}"))));
         } else {
-            flush_device_try(&path, false).unwrap_or_else(|e| die_io(format!("flush {path}"), e));
+            flush_device(&path).unwrap_or_else(|e| die_io(format!("flush {path}"), e));
         }
         say!("flushed {path}");
         return;
@@ -9490,6 +9492,9 @@ fn scan_nvme_namespaces(
 }
 
 const NVME_FABRICS_DEV: &str = "/dev/nvme-fabrics";
+// Linux stops keep-alives before removing namespaces. Leave time for concurrent
+// detaches to finish device removal and send the final shutdown command.
+const DEFAULT_NVME_KEEP_ALIVE_TMO_SECS: u32 = 120;
 
 struct NvmeConnectOpts<'a> {
     traddr: &'a str,
@@ -9522,9 +9527,10 @@ fn format_nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> String {
     if let Some(tmo) = opts.ctrl_loss_tmo {
         s.push_str(&format!(",ctrl_loss_tmo={tmo}"));
     }
-    if let Some(kato) = opts.keep_alive_tmo {
-        s.push_str(&format!(",keep_alive_tmo={kato}"));
-    }
+    let kato = opts
+        .keep_alive_tmo
+        .unwrap_or(DEFAULT_NVME_KEEP_ALIVE_TMO_SECS);
+    s.push_str(&format!(",keep_alive_tmo={kato}"));
     if let Some(queues) = opts.nr_io_queues {
         s.push_str(&format!(",nr_io_queues={queues}"));
     }
@@ -9639,36 +9645,36 @@ fn try_nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> Result<Option<u32>, C
     Ok(parse_nvme_fabrics_instance(&text))
 }
 
-fn nvme_delete_controller(controller: &str) {
-    let path = Path::new("/sys/class/nvme")
-        .join(controller)
-        .join("delete_controller");
-    let fd = match open_path(&path, libc::O_WRONLY | libc::O_CLOEXEC, 0) {
-        Ok(fd) => fd,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
-        Err(err) => die_io(format!("open {}", path.display()), err),
+fn nvme_delete_raced(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOENT | libc::ENODEV | libc::ESHUTDOWN)
+    )
+}
+
+fn nvme_delete_controller(
+    dir: &Path,
+    nqn: &str,
+    before_delete: impl FnOnce(),
+) -> cubestor::Result<()> {
+    let path = dir.join("delete_controller");
+    let mut attr = match fs::OpenOptions::new().write(true).open(&path) {
+        Ok(attr) => attr,
+        Err(err) if nvme_delete_raced(&err) => return Ok(()),
+        Err(err) => return Err(io_error(format!("open {}", path.display()), err)),
     };
-    let one = b"1";
-    loop {
-        // SAFETY: `fd` is an open sysfs fd and `one` is a valid 1-byte slice.
-        let rc = unsafe {
-            libc::write(
-                fd.as_raw_fd(),
-                one.as_ptr().cast::<libc::c_void>(),
-                one.len(),
-            )
-        };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if err.kind() == io::ErrorKind::NotFound {
-                return;
-            }
-            die_io(format!("write {}", path.display()), err);
-        }
-        break;
+    // Pin the delete attribute before a potentially slow writeback. Never reopen
+    // it by controller number after the kernel may have reused that number.
+    if !nvme_controller_present(dir, nqn)? {
+        return Ok(());
+    }
+    before_delete();
+    // Another detach can deactivate the pinned attribute during writeback.
+    // The detach caller still verifies disappearance before removing bindings.
+    match attr.write_all(b"1") {
+        Ok(()) => Ok(()),
+        Err(err) if nvme_delete_raced(&err) => Ok(()),
+        Err(err) => Err(io_error(format!("write {}", path.display()), err)),
     }
 }
 
@@ -9803,13 +9809,12 @@ fn wait_nvme_namespace(nqn: &str, listen: &str, instance: Option<u32>) -> NvmeNa
 /// recycled as soon as a controller is removed. Checking both controller name
 /// and `subsysnqn` prevents a concurrent attach reusing `nvme<N>` for another
 /// export from making a detach hang until timeout.
-fn nvme_controller_present(controller: &str, nqn: &str) -> bool {
-    let path = Path::new("/sys/class/nvme")
-        .join(controller)
-        .join("subsysnqn");
+fn nvme_controller_present(dir: &Path, nqn: &str) -> cubestor::Result<bool> {
+    let path = dir.join("subsysnqn");
     match fs::read_to_string(&path) {
-        Ok(raw) => raw.trim() == nqn,
-        Err(_) => false,
+        Ok(raw) => Ok(raw.trim() == nqn),
+        Err(err) if nvme_delete_raced(&err) => Ok(false),
+        Err(err) => Err(io_error(format!("read {}", path.display()), err)),
     }
 }
 
@@ -9818,19 +9823,20 @@ fn nvme_controller_present(controller: &str, nqn: &str) -> bool {
 /// Teardown order is namespace (gendisk) first, controller last, so the
 /// controller disappearing implies both are gone. Poll tightly at 1ms first so
 /// fast teardowns do not pay a 20ms tail sleep.
-fn wait_nvme_gone(controller: &str, nqn: &str, device: &str) {
+fn wait_nvme_gone(dir: &Path, nqn: &str, device: &str) -> cubestor::Result<()> {
     let deadline = mono_ns() + NVME_DISCONNECT_TIMEOUT_NS;
     let mut polls = 0u32;
-    while nvme_controller_present(controller, nqn) {
+    while nvme_controller_present(dir, nqn)? {
         if mono_ns() >= deadline {
-            die_errno(
+            return Err(Error::new(
                 libc::ETIMEDOUT,
                 format!("{device} ({nqn}) did not disconnect"),
-            );
+            ));
         }
         thread::sleep(nvme_poll_delay(polls));
         polls += 1;
     }
+    Ok(())
 }
 fn set_block_readonly(path: &str) {
     let fd = open_path(Path::new(path), libc::O_RDWR | libc::O_CLOEXEC, 0)
@@ -9843,19 +9849,21 @@ fn set_block_readonly(path: &str) {
 }
 
 fn fence_volume(dir: Option<&str>, name: &str) {
+    try_fence_volume(dir, name).unwrap_or_else(|e| die_error(e));
+}
+
+fn try_fence_volume(dir: Option<&str>, name: &str) -> cubestor::Result<()> {
     let Some(dir) = (match dir {
         Some(dir) => Some(dir),
         None => default_data_dir(),
     }) else {
-        return;
+        return Ok(());
     };
     let path = path_join_str(dir, name);
     let Ok(fd) = open_path(Path::new(&path), libc::O_RDONLY | libc::O_CLOEXEC, 0) else {
-        return;
+        return Ok(());
     };
-    if let Err(err) = lock_file_ex(fd.as_raw_fd()) {
-        die_io(format!("detach {name}"), err);
-    }
+    lock_file_ex(fd.as_raw_fd()).map_err(|err| io_error(format!("detach {name}"), err))
 }
 
 fn nvme_listen_addr(given: Option<&str>) -> String {
@@ -10028,7 +10036,8 @@ fn cmd_nvme_attach(args: &[String]) {
     let ns = wait_nvme_namespace(&nqn, &listen, instance);
     if let Some(ref ctl) = reclaim_control {
         if let Err((code, errno, msg)) = try_set_attached_reclaimable(ctl, name) {
-            nvme_delete_controller(&ns.controller);
+            let dir = Path::new("/sys/class/nvme").join(&ns.controller);
+            nvme_delete_controller(&dir, &ns.nqn, || {}).unwrap_or_else(|e| die_error(e));
             match code {
                 Some(code) => die_coded(code, errno, msg),
                 None => die_errno(errno, msg),
@@ -10087,8 +10096,38 @@ struct UnifiedBindingSnap {
     gen: Option<u64>,
 }
 
-fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&str>) {
-    let bindings_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
+fn writeback_nvme_before_detach(ns: &NvmeNamespace, dir: &Path) -> io::Result<()> {
+    // Namespace discovery already read the kernel's block device ro attribute.
+    if ns.readonly {
+        return Ok(());
+    }
+    // I/O can queue indefinitely while an NVMe/TCP controller reconnects.
+    if fs::read_to_string(dir.join("state"))?.trim() != "live" {
+        return Err(io::Error::from_raw_os_error(libc::ENOTCONN));
+    }
+    writeback_writable_device(&ns.device)
+}
+
+fn disconnect_nvme_namespaces(
+    selected: &[&NvmeNamespace],
+    local_dir: Option<&str>,
+) -> cubestor::Result<()> {
+    disconnect_nvme_namespaces_at(
+        selected,
+        local_dir,
+        Path::new("/sys/class/nvme"),
+        Path::new(cubestor::bindings::BINDINGS_DIR),
+    )
+}
+
+fn disconnect_nvme_namespaces_at(
+    selected: &[&NvmeNamespace],
+    local_dir: Option<&str>,
+    controllers: &Path,
+    bindings_dir: &Path,
+) -> cubestor::Result<()> {
+    let mut first_error = None;
+    let mut failed_exports = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::with_capacity(selected.len());
     let mut unique: Vec<(&NvmeNamespace, Option<UnifiedBindingSnap>)> =
         Vec::with_capacity(selected.len());
@@ -10108,12 +10147,28 @@ fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&st
                         gen,
                     }
                 });
-            nvme_delete_controller(&ns.controller);
+            let dir = controllers.join(&ns.controller);
+            let result = nvme_delete_controller(&dir, &ns.nqn, || {
+                // Finish the entire batch and release bindings even on writeback failure.
+                if let Err(err) = writeback_nvme_before_detach(ns, &dir) {
+                    first_error
+                        .get_or_insert_with(|| io_error(format!("detach {}", ns.device), err));
+                }
+            });
+            if let Err(err) = result {
+                first_error.get_or_insert(err);
+                failed_exports.insert(ns.name.as_str());
+                continue;
+            }
             unique.push((ns, snap));
         }
     }
     for (ns, snap) in unique {
-        wait_nvme_gone(&ns.controller, &ns.nqn, &ns.device);
+        if let Err(err) = wait_nvme_gone(&controllers.join(&ns.controller), &ns.nqn, &ns.device) {
+            first_error.get_or_insert(err);
+            failed_exports.insert(ns.name.as_str());
+            continue;
+        }
         if let Some(s) = snap {
             if s.ino != 0 || s.gen.is_some() {
                 cubestor::bindings::remove_if_matches(bindings_dir, s.major, s.minor, s.ino, s.gen);
@@ -10136,9 +10191,16 @@ fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&st
                 }
             }
         }
-        fence_volume(local_dir, &ns.name);
+        // A failed sibling controller may still hold this export's flock.
+        if !failed_exports.contains(ns.name.as_str()) {
+            if let Err(err) = try_fence_volume(local_dir, &ns.name) {
+                first_error.get_or_insert(err);
+                continue;
+            }
+        }
         say!("detached {}", ns.device);
     }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn ublk_listen_addr(given: Option<&str>) -> String {
@@ -10391,7 +10453,7 @@ fn should_handle_ublk_listen(listen: Option<&str>) -> bool {
     find_registered_server(endpoint).is_some_and(|(pid, argv)| daemon_argv_is_ublk(pid, &argv))
 }
 
-fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, light: bool) {
+fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>) {
     let dev_id = cubestor::frontend::ublk::parse_ublk_dev_id(dev)
         .unwrap_or_else(|| die(format!("device must be /dev/ublkbN, not '{dev}'")));
     let bind_dir = Path::new(cubestor::frontend::ublk::BIND_DIR);
@@ -10403,8 +10465,8 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
         .unwrap_or_else(|| cubestor::frontend::ublk::DEFAULT_UBLK_LISTEN.to_string());
     let path = format!("/dev/ublkb{dev_id}");
 
-    // Only flush and send RPC detach if the live daemon actually owns `dev_id`.
-    // Calling `fsync` on a QUIESCED orphan while the daemon is live (e.g. after
+    // Only write back and send RPC detach if the live daemon actually owns `dev_id`.
+    // Waiting for writeback on a QUIESCED orphan while the daemon is live (e.g. after
     // recovery failed for that single volume) would block indefinitely in D state.
     let (daemon_live, owned_by_daemon) =
         match cubestor::frontend::ublk::rpc_lookup_dev(&endpoint, dev_id) {
@@ -10422,7 +10484,7 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
     if owned_by_daemon {
         let mut flush_err: Option<io::Error> = None;
         if Path::new(&path).exists() {
-            if let Err(err) = flush_device_try(&path, light) {
+            if let Err(err) = writeback_before_detach(&path) {
                 flush_err = Some(err);
             }
         }
@@ -10542,7 +10604,7 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
     say!("detached {path}");
 }
 
-fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
+fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>) {
     let target = listen.map(str::to_string).or_else(default_ublk_listen);
     let mut flush_err: Option<(String, io::Error)> = None;
     let mut detached_ids = std::collections::HashSet::new();
@@ -10552,7 +10614,7 @@ fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
                 for item in &items {
                     let path = format!("/dev/ublkb{}", item.dev_id);
                     if Path::new(&path).exists() {
-                        if let Err(err) = flush_device_try(&path, light) {
+                        if let Err(err) = writeback_before_detach(&path) {
                             if flush_err.is_none() {
                                 flush_err = Some((path, err));
                             }
@@ -10594,7 +10656,6 @@ fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
             &format!("/dev/ublkb{}", binding.dev_id),
             Some(&binding.listen),
             local_dir,
-            light,
         );
     }
     if let Some((path, err)) = flush_err {
@@ -10602,19 +10663,14 @@ fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
     }
 }
 
-fn detach_ublk_by_name(
-    want: &str,
-    listen: Option<&str>,
-    local_dir: Option<&str>,
-    light: bool,
-) -> bool {
+fn detach_ublk_by_name(want: &str, listen: Option<&str>, local_dir: Option<&str>) -> bool {
     let target = listen.map(str::to_string).or_else(default_ublk_listen);
     if let Some(ref endpoint) = target {
         if let Ok(Some(dev_id)) = cubestor::frontend::ublk::rpc_lookup(endpoint, want) {
             let path = format!("/dev/ublkb{dev_id}");
             let mut flush_err: Option<io::Error> = None;
             if Path::new(&path).exists() {
-                if let Err(err) = flush_device_try(&path, light) {
+                if let Err(err) = writeback_before_detach(&path) {
                     flush_err = Some(err);
                 }
             }
@@ -10651,7 +10707,6 @@ fn detach_ublk_by_name(
             &format!("/dev/ublkb{}", binding.dev_id),
             Some(&binding.listen),
             local_dir,
-            light,
         );
         matched = true;
     }
@@ -11544,7 +11599,6 @@ struct DetachHints<'a> {
     local_dir: Option<&'a str>,
     unix: Option<&'a str>,
     export: Option<&'a str>,
-    light: bool,
 }
 
 fn find_server_local_dir(socket: &str) -> String {
@@ -11692,7 +11746,7 @@ fn detach_path(path: &str, hints: &DetachHints<'_>) {
 
     let mut flush_err: Option<io::Error> = None;
     if nbd_size_sectors(nbd) > 0 {
-        if let Err(e) = flush_device_try(path, hints.light) {
+        if let Err(e) = writeback_before_detach(path) {
             flush_err = Some(e);
         }
     }
@@ -11741,14 +11795,13 @@ fn detach_path(path: &str, hints: &DetachHints<'_>) {
     say!("detached {path}");
 }
 
-fn cmd_detach(args: &[String]) {
+fn cmd_detach(args: &[String]) -> cubestor::Result<()> {
     let mut devices: Vec<&str> = Vec::new();
     let mut name: Option<&str> = None;
     let mut all = false;
     let mut local_dir: Option<&str> = None;
     let mut unix: Option<&str> = None;
     let mut export: Option<&str> = None;
-    let mut light = false;
 
     if args.len() == 1 && !args[0].starts_with('-') {
         let a = args[0].as_str();
@@ -11767,7 +11820,6 @@ fn cmd_detach(args: &[String]) {
                 "--local-dir" => local_dir = Some(need(args, &mut i)),
                 "--listen" => unix = Some(need(args, &mut i)),
                 "--export" => export = Some(need(args, &mut i)),
-                "--light" => light = true,
                 other => die(format!("unknown option '{other}'")),
             }
             i += 1;
@@ -11786,17 +11838,17 @@ fn cmd_detach(args: &[String]) {
         local_dir,
         unix,
         export,
-        light,
     };
 
+    let mut nvme_result = Ok(());
     if all {
         if unix.is_none() {
             let namespaces = cubestor_nvme_namespaces();
             let selected: Vec<&NvmeNamespace> = namespaces.iter().collect();
-            disconnect_nvme_namespaces(&selected, local_dir);
+            nvme_result = disconnect_nvme_namespaces(&selected, local_dir);
         }
         if should_handle_ublk_listen(unix) {
-            detach_ublk_all(unix, local_dir, light);
+            detach_ublk_all(unix, local_dir);
         }
         if include_nbd_kernel_devices(unix) && resolve_frontend() != FrontendKind::Ublk {
             let owner = match hints.unix {
@@ -11815,7 +11867,7 @@ fn cmd_detach(args: &[String]) {
                 detach_path(&format!("/dev/{nbd_name}"), &hints);
             }
         }
-        return;
+        return nvme_result;
     }
 
     if !devices.is_empty() {
@@ -11853,7 +11905,7 @@ fn cmd_detach(args: &[String]) {
             }
             if !need_full_scan {
                 let selected: Vec<&NvmeNamespace> = direct.iter().collect();
-                disconnect_nvme_namespaces(&selected, local_dir);
+                nvme_result = disconnect_nvme_namespaces(&selected, local_dir);
             } else {
                 let namespaces = cubestor_nvme_namespaces();
                 let selected: Vec<&NvmeNamespace> = namespaces
@@ -11871,16 +11923,16 @@ fn cmd_detach(args: &[String]) {
                         "no attached nvme device matched",
                     );
                 }
-                disconnect_nvme_namespaces(&selected, local_dir);
+                nvme_result = disconnect_nvme_namespaces(&selected, local_dir);
             }
         }
         for dev in ublk_devs {
-            detach_ublk_dev(dev, unix, local_dir, light);
+            detach_ublk_dev(dev, unix, local_dir);
         }
         for dev in nbd_devs {
             detach_path(&normalize_device_path(dev), &hints);
         }
-        return;
+        return nvme_result;
     }
 
     let want = name.unwrap();
@@ -11914,7 +11966,7 @@ fn cmd_detach(args: &[String]) {
     };
     let selected: Vec<_> = namespaces.iter().collect();
     let ublk_detached = if should_handle_ublk_listen(unix) {
-        detach_ublk_by_name(want, unix, local_dir, light)
+        detach_ublk_by_name(want, unix, local_dir)
     } else {
         false
     };
@@ -11925,10 +11977,11 @@ fn cmd_detach(args: &[String]) {
             format!("no attached device for export '{want}'"),
         );
     }
-    disconnect_nvme_namespaces(&selected, local_dir);
+    let nvme_result = disconnect_nvme_namespaces(&selected, local_dir);
     for p in paths {
         detach_path(&p, &hints);
     }
+    nvme_result
 }
 
 fn usage() {
@@ -12299,7 +12352,7 @@ NVMe:
   --reclaimable         Mark the attached overlay volume READONLY | RECLAIMABLE via the daemon control socket (requires --readonly).
   --reconnect-delay SEC
   --ctrl-loss-tmo SEC
-  --keep-alive-tmo SEC
+  --keep-alive-tmo SEC  NVMe keep-alive timeout in seconds (default 120).
   --io-queues N         Number of I/O queues (1..=128; default from config, else 4; capped at runtime to min(online CPUs, threads)). --nr-io-queues is the same flag.
 
 ublk:
@@ -12314,15 +12367,15 @@ ublk:
 ";
 
 const DETACH_HELP: &str = "\
-Usage: cubestorcli detach {--all | --device PATH | --name NAME} [--light]
+Usage: cubestorcli detach {--all | --device PATH | --name NAME}
 
 Disconnect a kernel device and wait until the daemon releases it.
 A device path selects the handler: /dev/nbdN uses NBD, /dev/nvmeXnY uses
 NVMe, and /dev/ublkbN uses ublk. --name and --all cover all active frontends
 unless --listen pins a specific daemon.
-NBD and ublk fsync the device before disconnect. --light writes dirty
-pages back with sync_file_range and does not call fsync. NVMe disconnect
-does not fsync; --light is accepted and changes nothing.
+Detach waits for dirty device pages to be written back via sync_file_range.
+It skips read-only devices during writeback and does not call device fsync.
+For local durability, stop writers and run flush --device PATH first.
 
   --all                 Detach matching NBD, NVMe, and ublk devices.
   --device PATH         One NBD, NVMe, or ublk device. May be repeated.
@@ -12330,7 +12383,6 @@ does not fsync; --light is accepted and changes nothing.
   --local-dir DIR       Hint used while finding the daemon.
   --listen ADDR:PORT    Daemon address. Default is the listen address in --config.
   --export NAME         NBD only, with one --device.
-  --light               Do not fsync the device before disconnect.
 ";
 
 const DEVICES_HELP: &str = "\
@@ -13603,7 +13655,7 @@ fn dispatch_unified(cmd: &str, args: &[String]) {
             FrontendKind::Nvme => cmd_nvme_attach(args),
             FrontendKind::Ublk => cmd_ublk_attach(args),
         },
-        "detach" => cmd_detach(args),
+        "detach" => cmd_detach(args).unwrap_or_else(|err| die_error(err)),
         "devices" => cmd_devices_unified(args),
         "flush" => {
             let protocol = args.iter().any(|arg| arg == "--listen");
@@ -15543,8 +15595,9 @@ end
         assert!(create.contains("--type TYPE"));
         assert!(create.contains("mutually exclusive") || create.contains("Cannot be combined"));
         let detach = help_text(&["detach".to_string(), "--help".to_string()]);
-        assert!(detach.contains("--light"));
-        assert!(detach.contains("does not call fsync"));
+        assert!(!detach.contains("--light"));
+        assert!(detach.contains("sync_file_range"));
+        assert!(detach.contains("flush --device PATH"));
         assert!(detach.contains("/dev/nvmeXnY"));
 
         assert_eq!(kernel_device_kind("/dev/nbd0"), Some(KernelDevice::Nbd));
@@ -15576,6 +15629,113 @@ end
         assert!(!overview_text().contains("--frontend"));
         assert!(!overview_text().contains("following [backend]"));
         assert!(!overview_text().contains("following [frontend]"));
+    }
+
+    #[test]
+    fn nvme_detach_checks_state_and_propagates_device_errors() {
+        let dir = env::temp_dir().join(format!("nvme-detach-{}-{}", process::id(), mono_ns()));
+        fs::create_dir(&dir).unwrap();
+        let mut ns = NvmeNamespace {
+            controller: "nvme0".into(),
+            device: dir.join("missing").to_string_lossy().into_owned(),
+            name: "disk".into(),
+            nqn: cubestor::frontend::nvme::nqn_for_export("disk").unwrap(),
+            size: 4096,
+            blocksize: 512,
+            readonly: false,
+        };
+        for (state, errno) in [("connecting\n", libc::ENOTCONN), ("live\n", libc::ENOENT)] {
+            fs::write(dir.join("state"), state).unwrap();
+            let err = writeback_nvme_before_detach(&ns, &dir).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(errno));
+        }
+        ns.readonly = true;
+        writeback_nvme_before_detach(&ns, &dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nvme_delete_keeps_the_original_attribute_across_writeback() {
+        let dir = env::temp_dir().join(format!("nvme-delete-{}-{}", process::id(), mono_ns()));
+        fs::create_dir(&dir).unwrap();
+        let attr = dir.join("delete_controller");
+        let old = dir.join("original");
+        fs::write(&attr, b"").unwrap();
+        fs::write(dir.join("subsysnqn"), "original\n").unwrap();
+        nvme_delete_controller(&dir, "original", || {
+            fs::rename(&attr, &old).unwrap();
+            fs::write(&attr, b"").unwrap();
+            fs::write(dir.join("subsysnqn"), "replacement\n").unwrap();
+        })
+        .unwrap();
+        assert_eq!(fs::read(old).unwrap(), b"1");
+        assert!(fs::read(&attr).unwrap().is_empty());
+        wait_nvme_gone(&dir, "original", "disk").unwrap();
+        nvme_delete_controller(&dir, "original", || panic!("wrong controller")).unwrap();
+        assert!(fs::read(&attr).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+
+        for errno in [libc::ENOENT, libc::ENODEV, libc::ESHUTDOWN] {
+            assert!(nvme_delete_raced(&io::Error::from_raw_os_error(errno)));
+        }
+        assert!(!nvme_delete_raced(&io::Error::from_raw_os_error(libc::EIO)));
+    }
+
+    #[test]
+    fn nvme_detach_continues_after_delete_and_poll_errors() {
+        use cubestor::bindings::{read_binding, write_binding, DeviceBinding};
+
+        let root = env::temp_dir().join(format!("nvme-batch-{}-{}", process::id(), mono_ns()));
+        let bindings = root.join("bindings");
+        let mut namespaces = Vec::new();
+        for id in 0..3 {
+            let controller = format!("nvme{id}");
+            let dev = format!("{controller}n1");
+            let dir = root.join(&controller);
+            fs::create_dir_all(&dir).unwrap();
+            // First delete fails, second has vanished but cannot be verified,
+            // and the third is already gone and must still be cleaned up.
+            match id {
+                0 => fs::create_dir(dir.join("delete_controller")).unwrap(),
+                1 => fs::create_dir(dir.join("subsysnqn")).unwrap(),
+                _ => {}
+            }
+            let name = format!("disk{id}");
+            write_binding(
+                &bindings,
+                &DeviceBinding {
+                    major: 0,
+                    minor: id,
+                    frontend: "nvme".into(),
+                    dev: dev.clone(),
+                    sysfs_ino: 0,
+                    export: name.clone(),
+                    instance: "test".into(),
+                    control: String::new(),
+                    pid: 0,
+                    gen: 1,
+                },
+            )
+            .unwrap();
+            namespaces.push(NvmeNamespace {
+                controller,
+                device: root.join(dev).to_string_lossy().into_owned(),
+                nqn: cubestor::frontend::nvme::nqn_for_export(&name).unwrap(),
+                name,
+                size: 4096,
+                blocksize: 512,
+                readonly: false,
+            });
+        }
+        let selected: Vec<_> = namespaces.iter().collect();
+        let err =
+            disconnect_nvme_namespaces_at(&selected, root.to_str(), &root, &bindings).unwrap_err();
+        assert_eq!(err.errno, libc::EISDIR);
+        assert!(err.message.contains("nvme0/delete_controller"));
+        assert!(read_binding(&bindings, 0, 0).is_some());
+        assert!(read_binding(&bindings, 0, 1).is_some());
+        assert!(read_binding(&bindings, 0, 2).is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -15617,7 +15777,7 @@ end
 
     #[test]
     fn nvme_fabrics_connect_format_and_reply_parsing() {
-        let minimal = format_nvme_fabrics_connect(&NvmeConnectOpts {
+        let minimal = NvmeConnectOpts {
             traddr: "127.0.0.1",
             trsvcid: 4420,
             nqn: "nqn.2026-11.io.cubestor:disk",
@@ -15627,11 +15787,16 @@ end
             ctrl_loss_tmo: None,
             keep_alive_tmo: None,
             nr_io_queues: None,
-        });
+        };
         assert_eq!(
-            minimal,
-            "transport=tcp,traddr=127.0.0.1,trsvcid=4420,nqn=nqn.2026-11.io.cubestor:disk"
+            format_nvme_fabrics_connect(&minimal),
+            "transport=tcp,traddr=127.0.0.1,trsvcid=4420,nqn=nqn.2026-11.io.cubestor:disk,keep_alive_tmo=120"
         );
+        assert!(format_nvme_fabrics_connect(&NvmeConnectOpts {
+            keep_alive_tmo: Some(0),
+            ..minimal
+        })
+        .ends_with(",keep_alive_tmo=0"));
 
         let full = format_nvme_fabrics_connect(&NvmeConnectOpts {
             traddr: "::1",

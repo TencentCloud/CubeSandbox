@@ -353,6 +353,7 @@ impl Backend for OverlayBackend {
     }
 
     fn begin_shutdown(&self) {
+        self.state.begin_shutdown();
         self.shutdown.trigger();
     }
 

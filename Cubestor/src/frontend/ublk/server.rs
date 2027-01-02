@@ -1138,9 +1138,8 @@ fn detach_device(shared: &ServerShared, dev_id: u32) -> std::result::Result<Ublk
             );
         }
 
-        // Remove `dev_id` from `tbl.devices` and drop `runtime` (flushing the
-        // backend `Session` and releasing its `flock`) while keeping `by_export`
-        // reserved so a concurrent `ATTACH` for the same export cannot race.
+        // Release the backend session outside the table lock. Keep `by_export`
+        // reserved until then so a concurrent `ATTACH` cannot race the close.
         {
             let mut tbl = lock_unpoison(&shared.table);
             tbl.devices.remove(&dev_id);

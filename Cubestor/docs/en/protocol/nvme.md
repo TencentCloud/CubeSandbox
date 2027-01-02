@@ -19,7 +19,7 @@ Maximum in-capsule or H2C/C2H data segment size is 128 KiB. Data transfers use i
 
 If the volume name cannot form a valid NQN, `attach` fails immediately. Discovery and I/O controllers connect separately. Each I/O controller exposes `nsid = 1` for that export.
 
-On `overlay`, `cubestorcli attach` prepares the local layer first and connects directly through `/dev/nvme-fabrics` (equivalent to `nvme connect -t tcp -a <ip> -s <port> -n <nqn>`, without invoking external `nvme-cli`). `--reconnect-delay`, `--ctrl-loss-tmo`, `--keep-alive-tmo`, and `--io-queues` map to `reconnect_delay`, `ctrl_loss_tmo`, `keep_alive_tmo`, and `nr_io_queues`. `--readonly` sets `BLKROSET` once the namespace appears. Detach disconnects the controller via sysfs `delete_controller`.
+On `overlay`, `cubestorcli attach` prepares the local layer first and connects directly through `/dev/nvme-fabrics` without invoking external `nvme-cli`. `--reconnect-delay`, `--ctrl-loss-tmo`, `--keep-alive-tmo`, and `--io-queues` map to `reconnect_delay`, `ctrl_loss_tmo`, `keep_alive_tmo`, and `nr_io_queues`. `--readonly` sets `BLKROSET` once the namespace appears. Detach disconnects the controller via sysfs `delete_controller`.
 
 ## Fabrics and controller properties
 
@@ -27,7 +27,9 @@ Connect commands use Fabrics capsules. Property reads return implemented control
 
 Control workers use nonblocking socket I/O for handshakes and Admin messages. At most `accept-queue` plus the number of control workers can be handshaking at once. The 30-second handshake deadline starts when the server accepts the connection and includes time waiting for a worker. A handshake can expire before a worker reads the first message. An in-progress backend open cannot be interrupted; its result is discarded if it returns after the deadline.
 
-`KATO` controls Keep Alive timeout (`0` disables it). Receiving commands updates controller activity. If a complete command capsule is waiting on an I/O socket of an otherwise expired controller, the check allows up to one additional KATO interval. Peeking neither consumes the command nor refreshes activity; a partial capsule does not qualify. Expiry closes the controller and its I/O queues.
+`cubestorcli attach` passes `keep_alive_tmo=120` (seconds) to the kernel unless overridden with `--keep-alive-tmo`. During detach, Linux stops sending Keep Alive commands before removing block devices and sending the final controller shutdown command. The longer timeout reduces the risk of premature disconnects during concurrent detaches, but can delay detection of an unresponsive host.
+
+The negotiated KATO controls the Keep Alive timeout. A protocol value of `0` disables it, but Linux may replace a CLI value of `0` with the kernel default for non-discovery controllers. Receiving commands updates controller activity. If a complete command capsule is waiting on an I/O socket of an otherwise expired controller, the check allows up to one additional KATO interval. Peeking neither consumes the command nor refreshes activity; a partial capsule does not qualify. Expiry closes the controller and its I/O queues.
 
 A one-second timer schedules both handshake and Keep Alive timeout checks. If all control workers are blocked opening volumes, both checks and the release of unrelated controllers' volume locks can be delayed.
 

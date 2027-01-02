@@ -357,10 +357,12 @@ NVMe options:
 | `--reclaimable` | false | Mark the attached overlay volume `READONLY \| RECLAIMABLE` via the daemon control socket while the daemon holds the file lock (requires `--readonly`) |
 | `--reconnect-delay` | kernel default | `reconnect_delay` (seconds) |
 | `--ctrl-loss-tmo` | kernel default | `ctrl_loss_tmo` (seconds, `-1` = unlimited) |
-| `--keep-alive-tmo` | kernel default | `keep_alive_tmo` (seconds) |
+| `--keep-alive-tmo` | 120 | `keep_alive_tmo` passed to the kernel for new connections (seconds). With `0`, the kernel may use its own default instead of disabling Keep Alive. |
 | `--io-queues` | configured `io-queues` (default 4) | `nr_io_queues` (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
 
 NVMe connects and disconnects directly via `/dev/nvme-fabrics` and `/sys/class/nvme` (requires `nvme_tcp` / `nvme_fabrics` kernel modules; does not depend on external `nvme-cli`). NBD's `--device` is rejected for NVMe.
+
+`--keep-alive-tmo` controls Keep Alive on an established connection. `--ctrl-loss-tmo` sets the reconnect budget after connection loss. It can be shorter than the Keep Alive timeout. Setting only `--ctrl-loss-tmo` leaves Keep Alive at 120 seconds and does not shorten failure detection.
 
 ublk options:
 
@@ -382,7 +384,11 @@ ublk options:
 
 Exactly one selector must be given. `--device` may be repeated. The device path determines the protocol (`/dev/nbdN` -> NBD, `/dev/nvmeXnY` -> NVMe, `/dev/ublkbN` -> ublk) and all three may be mixed in one command regardless of `--frontend`. `--name` and `--all` handle all active frontends; adding `--listen` scopes to that NBD or ublk daemon. `--local-dir` is only a hint for finding daemon bindings. When configured for NVMe with no NBD address, `--name` and `--all` skip scanning unrelated NBD devices.
 
-For NBD and ublk, `detach` calls `fsync` before disconnecting; `--light` flushes dirty pages via `sync_file_range` without sending a cache flush. NVMe disconnect does not `fsync` (`--light` is accepted as a no-op).
+Stop writers before detaching. Before disconnecting an active writable device, `detach` waits for dirty device pages to be written back via `sync_file_range`. It skips writeback for read-only devices. If writeback fails, it still attempts to disconnect and returns an error.
+
+For a writable NVMe controller that is not `live` (for example, while reconnecting), `detach` skips writeback and still attempts to disconnect. It returns an error (`ENOTCONN`) even if removal succeeds. In a batch, the CLI continues processing other NVMe controllers and reports the first error. It removes a binding only after confirming that the original controller is gone.
+
+`detach` does not call device `fsync` or guarantee local durability. Even in Emergency the CLI does not issue an extra flush, but it may still wait for the backend's [last close](../design/data-plane.md#close). For local durability, run [`cubestorcli flush --device PATH`](#flush) and verify success before detaching.
 
 If a ublk daemon is down, `detach` on a `/dev/ublkbN` device falls back to an offline escape hatch: it verifies the cubestor binding under `/run/cubestor/ublk/` and its `sysfs_ino`, refuses to force-detach a `LIVE` device owned by an alive process, and otherwise force-stops and deletes the `QUIESCED` kernel device via `/dev/ublk-control`.
 
@@ -402,7 +408,7 @@ Flushes a block device under `/dev` (NBD, ublk, or NVMe). Quiesce writers before
 
 Upgrade the daemon before the CLI. Both must support `VOLUME_WRITE_ERROR_SEEN` to distinguish the marker from a current I/O failure. With mixed versions the marker may produce only `IO_ERROR`, and a CLI that expects the old success reply may return `EPROTO` in Emergency.
 
-Normally the CLI checks once and success does not guarantee durability: delayed backend errors can still surface later. If Emergency is active at the first check, the CLI calls `fsync` once on the original block device descriptor to flush through the data plane. On success it verifies the binding again and rechecks `WRITE_ERROR_SEEN` with the same daemon. Remaining in Emergency does not trigger another flush. Unmanaged devices get device writeback only. `detach --light` is unchanged.
+Normally the CLI checks once and success does not guarantee durability: delayed backend errors can still surface later. If Emergency is active at the first check, the CLI calls `fsync` once on the original block device descriptor to flush through the data plane. On success it verifies the binding again and rechecks `WRITE_ERROR_SEEN` with the same daemon. Remaining in Emergency does not trigger another flush. Unmanaged devices get device writeback only. Unlike `flush --light`, [`detach`](#detach) does not issue `CHECK_WRITE`.
 
 Without `--device`, socket flush (`--listen` + `--name`) is only available with the NBD frontend (`NBD_CMD_FLUSH`).
 

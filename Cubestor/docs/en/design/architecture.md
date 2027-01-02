@@ -112,7 +112,7 @@ The `--daemon` parent exits only after step 7 succeeds. On startup failure it pr
 
 | Signal | Behavior |
 | --- | --- |
-| `SIGTERM` / `SIGINT` / `SIGHUP` | Stop accepting, flush writable volumes, write a metrics snapshot, remove pidfile and control socket, exit |
+| `SIGTERM` / `SIGINT` / `SIGHUP` | Stop accepting, flush [writable volumes still open](data-plane.md#close), write a metrics snapshot, remove pidfile and control socket, exit |
 | `SIGUSR1` | Log current metrics and refresh `--stats-file` without interrupting I/O |
 
 The same signals apply during `--run`; stop signals finish the child first.

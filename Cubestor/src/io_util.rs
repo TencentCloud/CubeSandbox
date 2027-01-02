@@ -488,6 +488,13 @@ pub fn sync_file_range_write(fd: RawFd, offset: u64, len: u64) -> io::Result<()>
     sync_file_range_flags(fd, offset, len, libc::SYNC_FILE_RANGE_WRITE)
 }
 
+#[cfg(test)]
+thread_local! {
+    // Count only the calling thread, not the independent writebehind workers.
+    pub(crate) static RANGE_SYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FDATASYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Wait for any in-flight writeback on `[offset, offset + len)` to finish
 /// without initiating new writeback or waiting on later writes.
 pub fn sync_file_range_wait_before(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
@@ -495,9 +502,12 @@ pub fn sync_file_range_wait_before(fd: RawFd, offset: u64, len: u64) -> io::Resu
 }
 
 fn sync_file_range_flags(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Result<()> {
+    // Linux interprets zero length as "through EOF", not an empty range.
     if len == 0 {
         return Ok(());
     }
+    #[cfg(test)]
+    RANGE_SYNC_CALLS.set(RANGE_SYNC_CALLS.get() + 1);
     loop {
         // SAFETY: Kernel validates `fd`, `offset`, `len`, and flags.
         let rc = unsafe {
@@ -525,6 +535,8 @@ pub fn fadvise_random(fd: RawFd) -> io::Result<()> {
 }
 
 pub fn fdatasync_fd(fd: RawFd) -> io::Result<()> {
+    #[cfg(test)]
+    FDATASYNC_CALLS.set(FDATASYNC_CALLS.get() + 1);
     loop {
         // SAFETY: Kernel validates `fd` and returns EBADF if invalid.
         if unsafe { libc::fdatasync(fd) } == 0 {
@@ -1608,6 +1620,13 @@ mod tests {
             let err = super::pwrite_full_direct(-1, &buf[..len], offset).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn empty_writeback_ranges_skip_the_kernel() {
+        super::sync_file_range_write(-1, 0, 0).unwrap();
+        super::sync_file_range_wait_before(-1, 0, 0).unwrap();
+        super::sync_file_range_flags(-1, 4096, 0, libc::SYNC_FILE_RANGE_WRITE).unwrap();
     }
 
     #[test]

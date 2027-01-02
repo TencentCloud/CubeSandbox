@@ -166,7 +166,7 @@ impl StatsRegistry {
             if is_idle(stats) {
                 idle_count += 1;
                 let seq = stats.idle_seq.load(Ordering::Acquire);
-                if oldest.map_or(true, |(min_seq, _)| seq < min_seq) {
+                if oldest.is_none_or(|(min_seq, _)| seq < min_seq) {
                     oldest = Some((seq, name.as_str()));
                 }
             }

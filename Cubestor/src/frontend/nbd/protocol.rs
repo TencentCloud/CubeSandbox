@@ -422,7 +422,7 @@ pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
 
         match option {
             NBD_OPT_EXPORT_NAME => {
-                let name = validate_export_name_bytes(&data)
+                let name = validate_export_name_bytes(data)
                     .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
                 if meta_export_name.as_deref() != Some(name) {
                     meta_context_base_allocation = false;

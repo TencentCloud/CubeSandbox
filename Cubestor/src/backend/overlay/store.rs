@@ -3846,6 +3846,7 @@ struct Opening {
 struct ImageCache {
     images: Vec<CachedImage>,
     openings: Vec<Arc<Mutex<Opening>>>,
+    shutting_down: bool,
 }
 
 struct AllocTrack {
@@ -3937,6 +3938,7 @@ impl CubestorState {
             cache: Mutex::new(ImageCache {
                 images: Vec::new(),
                 openings: Vec::new(),
+                shutting_down: false,
             }),
             open_cond: Condvar::new(),
             shared_meta_cache: Arc::new(SharedMetaCache::new(DEFAULT_SHARED_META_CACHE_BYTES)),
@@ -4093,6 +4095,7 @@ impl CubestorState {
             cache: Mutex::new(ImageCache {
                 images: Vec::new(),
                 openings: Vec::new(),
+                shutting_down: false,
             }),
             open_cond: Condvar::new(),
             shared_meta_cache: Arc::new(SharedMetaCache::new(0)),
@@ -4794,30 +4797,41 @@ impl CubestorState {
         Ok(())
     }
 
+    // Frontends drop sessions before flush_all_and_drain sees the cache.
+    pub(crate) fn begin_shutdown(&self) {
+        lock_unpoison(&self.cache).shutting_down = true;
+    }
+
     pub fn image_release(&self, entry: &Arc<ImageEntry>) {
-        let mut removed = false;
-        {
+        let shutting_down = {
             let mut cache = lock_unpoison(&self.cache);
-            if let Some(idx) = cache
+            let Some(idx) = cache
                 .images
                 .iter()
                 .position(|c| Arc::ptr_eq(&c.entry, entry))
-            {
-                debug_assert!(cache.images[idx].refcount > 0);
-                cache.images[idx].refcount -= 1;
-                if cache.images[idx].refcount == 0 {
-                    cache.images.remove(idx);
-                    removed = true;
-                }
+            else {
+                return; // Already drained by shutdown.
+            };
+            debug_assert!(cache.images[idx].refcount > 0);
+            cache.images[idx].refcount -= 1;
+            if cache.images[idx].refcount != 0 {
+                return;
             }
-        }
-        if !removed {
-            return;
-        }
+            cache.images.remove(idx);
+            cache.shutting_down
+        };
         let mut img = write_unpoison(&entry.inner);
         if img.writable {
             img.reclaim_unused_prealloc();
-            let _ = img.flush_locked();
+            // Buffered data and metadata are already in the page cache. Leave
+            // normal writeback to the kernel instead of stalling the closing worker.
+            if shutting_down
+                || self.emergency.active.load(Ordering::Relaxed)
+                || img.pending_device_write_stamp()
+                || img.data_io.write_error.active()
+            {
+                let _ = img.flush_locked();
+            }
         }
     }
 
@@ -6417,7 +6431,7 @@ impl ExportSession {
             let data_fd = img.data_write_fd();
             let data_begin = img.data_begin_for_page(start_page)?;
             let block_size = img.block_size;
-            for i in 0..count {
+            for (i, &shared_entry) in shared_maps[..count].iter().enumerate() {
                 let page = start_page + i as u64;
                 let ent = img.local_map_get(page)?;
                 if cubestor_is_block(ent) {
@@ -6434,7 +6448,7 @@ impl ExportSession {
                 }
                 if ent == CUBESTOR_ABSENT {
                     if !img.block_remap && !img.full && img.has_shared() {
-                        if let Some(sent) = shared_maps[i] {
+                        if let Some(sent) = shared_entry {
                             if cubestor_is_block(sent) {
                                 let b = cubestor_block(sent);
                                 if b == 0 || b > img.block_count {
@@ -11183,6 +11197,131 @@ mod tests {
         );
         state.set_local_cache_policy(LocalCachePolicy::WriteBehind);
         Arc::new(state.open_session("vol", false).unwrap())
+    }
+
+    #[test]
+    fn last_close_uses_current_emergency_state_and_drains_on_shutdown() {
+        use crate::io_util::{FDATASYNC_CALLS, RANGE_SYNC_CALLS};
+
+        for (emergency, shutdown) in [(false, false), (true, false), (false, true)] {
+            let dir = TempDir::new("last-close");
+            let s = flush_test_session(&dir);
+            let state = Arc::clone(&s.state);
+            let last = state.open_session("vol", true).unwrap();
+            let entry = Arc::clone(&s.img);
+            s.pwrite(&[0x5a; 4096], 0).unwrap();
+            state.emergency.active.store(true, Ordering::Relaxed);
+            drop(s);
+            assert!(read_unpoison(&entry.inner).dirty());
+            state.emergency.active.store(emergency, Ordering::Relaxed);
+            if shutdown {
+                state.begin_shutdown();
+            }
+            let range_syncs = RANGE_SYNC_CALLS.get();
+            let data_syncs = FDATASYNC_CALLS.get();
+            drop(last);
+            assert_eq!(RANGE_SYNC_CALLS.get(), range_syncs);
+            assert_eq!(
+                FDATASYNC_CALLS.get() - data_syncs,
+                usize::from(emergency || shutdown)
+            );
+            // Only a completed synchronous flush may clear the dirty state.
+            assert_eq!(read_unpoison(&entry.inner).dirty(), !emergency && !shutdown);
+            drop(entry);
+            if !shutdown {
+                let reopened = state.open_session("vol", false).unwrap();
+                let mut actual = [0; 4096];
+                reopened.pread(&mut actual, 0).unwrap();
+                assert_eq!(actual, [0x5a; 4096]);
+                reopened.flush().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_drains_open_dirty_volume_before_session_drop() {
+        use crate::io_util::FDATASYNC_CALLS;
+
+        let dir = TempDir::new("shutdown-drain");
+        let session = flush_test_session(&dir);
+        let state = Arc::clone(&session.state);
+        session.pwrite(&[0x5a; 4096], 0).unwrap();
+        assert!(read_unpoison(&session.img.inner).dirty());
+
+        // With one cached image the drain runs on this thread.
+        let before = FDATASYNC_CALLS.get();
+        state.begin_shutdown();
+        state.flush_all_and_drain();
+        assert_eq!(FDATASYNC_CALLS.get() - before, 1);
+        assert!(!read_unpoison(&session.img.inner).dirty());
+        assert!(lock_unpoison(&state.cache).images.is_empty());
+        drop(session);
+        assert_eq!(FDATASYNC_CALLS.get() - before, 1);
+    }
+
+    #[test]
+    fn last_close_retries_pending_device_write_stamp() {
+        let dir = TempDir::new("last-close-stamp");
+        let s = flush_test_session(&dir);
+        let entry = Arc::clone(&s.img);
+        let header = read_unpoison(&entry.inner).local_header_begin;
+        inject_mirror_fault(header + CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME as u64, 0);
+        s.pwrite(&[0x5a; 4096], 0).unwrap();
+        assert!(read_unpoison(&entry.inner).pending_device_write_stamp());
+        drop(s);
+        assert!(!read_unpoison(&entry.inner).dirty());
+        assert_ne!(file_header(&dir.path().join("vol")).last_dev_write_time, 0);
+    }
+
+    #[test]
+    fn last_close_retries_persisting_a_recorded_write_error() {
+        let dir = TempDir::new("last-close-marker");
+        let s = flush_test_session(&dir);
+        let entry = Arc::clone(&s.img);
+        s.pwrite(&[0x5a; 4096], 0).unwrap();
+        let readonly = fs::File::open(dir.path().join("vol")).unwrap();
+        entry
+            .data_io
+            .write_error
+            .record(&readonly.into(), "vol", &"injected error");
+        assert_eq!(
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN,
+            0
+        );
+        drop(s);
+        assert!(!read_unpoison(&entry.inner).dirty());
+        assert_ne!(
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN,
+            0
+        );
+    }
+
+    #[test]
+    fn last_close_emergency_records_failed_sync() {
+        let dir = TempDir::new("last-close-error");
+        let s = flush_test_session(&dir);
+        s.pwrite(&[0x5a; 4096], 0).unwrap();
+        s.state.emergency.active.store(true, Ordering::Relaxed);
+        let entry = Arc::clone(&s.img);
+        let full = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let original = std::mem::replace(
+            &mut write_unpoison(&entry.inner).local_fd,
+            Arc::new(full.into()),
+        );
+        drop(s);
+        assert!(entry.data_io.write_error.active());
+        let mut img = write_unpoison(&entry.inner);
+        img.local_fd = original;
+        assert!(img.dirty());
+        img.flush_locked().unwrap();
+        assert_ne!(
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN,
+            0
+        );
     }
 
     #[test]

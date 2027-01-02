@@ -131,7 +131,7 @@
 
   每个分片排队中和正在提交的回写提示共用 `local-cache-writebehind-max-dirty / local-cache-writebehind-threads-max` 的额度（`local-cache-writebehind-max-dirty` 默认 `256M`），按 4 KiB 单元向下取整，最低为 8 MiB（默认 64 MiB）。额度按写入涉及的单元计算，不限制内核脏页或在途磁盘 I/O。队列满时，后台线程提前提交待处理的提示，前台写入不等待队列腾出空间。超出额度的提示可能被丢弃，内核仍会回写。
 
-  Linux 会将提交的字节范围扩展到宿主机页边界。`EINVAL` 只影响当前提示；`ENOSYS` 或 `EOPNOTSUPP` 会停用该卷的提示，直到重新打开。flush/FUA 和关闭仍使用 `fdatasync`，同步成功后仅在没有新增写入记录时清除待提交记录。
+  Linux 会将提交的字节范围扩展到宿主机页边界。`EINVAL` 只影响当前提示；`ENOSYS` 或 `EOPNOTSUPP` 会停用该卷的后台回写提示，直到重新打开。Flush/FUA 仍使用 `fdatasync`，同步成功后仅在没有新增写入记录时清除待提交记录。
 
 - **`writearound`**：可写打开时额外打开一条 `O_WRONLY | O_DIRECT` 写描述符 `local_write_fd`（校验与持 `flock` 的 `local_fd` 具备相同 `(st_dev, st_ino)`，且要求 4 KiB 对齐、`block_size >= 4096`），所有本地数据区写入（含 `shared-cache` copy-up 与原地填零）均走 `O_DIRECT`。为避免读到过期的缓存数据，`local_fd` 必须通过 `POSIX_FADV_RANDOM` 关闭内核预读。若 `fadvise_random` 失败，可写打开也会失败。
 
@@ -149,4 +149,10 @@
 
 ## 关闭
 
-最后一个使用者关闭时，先在不持有卷缓存锁的情况下刷盘，再释放文件与排他锁。守护进程退出时，对仍打开的可写卷做同样刷盘。
+正常情况下，最后一个使用者关卷时，`local` 和 `overlay` 将本地镜像的脏页交给内核回写，关卷线程不对镜像调用 `sync_file_range` 或 `fdatasync`。这与前端 [`detach`](../operations/cubestorcli.md#detach) 等待**设备**脏页写回后端是两个不同的步骤。获取镜像锁、回收未使用的预分配空间仍可能阻塞关卷线程。
+
+**关卷不保证持久化。** 宿主机崩溃时可能丢失数据，或丢失读取数据所需的文件大小、区段映射更新。延迟回写错误可能无法在重开时发现，也可能没有 `WRITE_ERROR_SEEN` 标记。需要持久化时应显式使用 `FLUSH` 或 `FUA`。
+
+关卷时若处于 Emergency、有设备写入标记待补写或已记录写错误，Cubestor 仍走同步刷新路径。对于有脏数据的卷，该路径会在释放文件锁前等待 `fdatasync`，可能拖慢同一工作线程上的其他请求。关卷时的刷盘错误不一定会传回 `detach`。
+
+正常停机时，Cubestor 会同步刷新 `begin_shutdown()` 设置停机标志时仍在打开卷缓存中的可写卷。若最后一个会话在此之前已将卷移出缓存，即使关卷操作尚未结束，停机流程也不会再对该卷补做同步。

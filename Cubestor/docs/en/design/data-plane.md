@@ -131,7 +131,7 @@ The policy affects local data writes (`>= data_begin`); `MAP_SHARED` metadata an
 
   Each shard budgets `local-cache-writebehind-max-dirty / local-cache-writebehind-threads-max` (with `local-cache-writebehind-max-dirty` defaulting to `256M`) for queued and in-flight hints, rounded down to whole 4 KiB units with a minimum of 8 MiB (64 MiB by default). The budget counts units touched, not kernel dirty pages or disk I/O. When the queue fills, the worker expedites pending hints. Foreground writes do not wait for space; excess hints may be dropped. Kernel writeback still applies.
 
-  Linux rounds the byte range to host pages. `EINVAL` drops just that hint. `ENOSYS` or `EOPNOTSUPP` disables hints for that image until it is reopened. Flush/FUA and close still use `fdatasync`; a successful sync clears queued hints only if no new write was recorded in the meantime.
+  Linux rounds the byte range to host pages. `EINVAL` drops just that hint. `ENOSYS` or `EOPNOTSUPP` disables background hints for that image until it is reopened. Flush/FUA still use `fdatasync`; a successful sync clears queued hints only if no new write was recorded in the meantime.
 
 - **`writearound`**: Writable opens attach a second `O_WRONLY | O_DIRECT` descriptor (`local_write_fd`, verified against the flocked `local_fd`'s `(st_dev, st_ino)` and requiring 4 KiB-aligned `block_size >= 4096`) for all local data-region writes, including copy-up and in-place zero-fills. To prevent stale page-cache reads, `local_fd` must disable readahead with `POSIX_FADV_RANDOM`. If `fadvise_random` fails, the writable open fails.
 
@@ -149,4 +149,10 @@ The local write path updates metadata (allocation and delta bitmaps, optional CR
 
 ## Close
 
-When the last user closes, Cubestor flushes without holding the volume cache lock, then releases the file and exclusive lock. Daemon shutdown does the same for writable volumes that remain open.
+On ordinary last close, `local` and `overlay` leave dirty pages in the local image to kernel writeback. The closing worker does not call `sync_file_range` or `fdatasync` on the image. This is separate from [`detach`](../operations/cubestorcli.md#detach), which waits for dirty **device** pages to reach the backend. Taking the image lock and reclaiming unused preallocation can still block the worker.
+
+**Close is not a durability barrier.** A host crash can lose data or the file size and extent mappings needed to read it. A delayed writeback failure may go unreported on reopen and leave `WRITE_ERROR_SEEN` unset. Use explicit `FLUSH` or `FUA` when durability is required.
+
+Cubestor still uses the synchronous flush path in Emergency, for pending device write stamps or for recorded write errors. For dirty volumes this path waits for `fdatasync` before releasing the file lock and can delay other work on the same worker. Close-time sync failures may not reach `detach`.
+
+Orderly shutdown synchronously flushes writable volumes still in the open-volume cache when `begin_shutdown()` sets the shutdown flag. If the last close already removed a volume from the cache, shutdown does not revisit it, even if the close is still in progress.
