@@ -88,6 +88,7 @@ type IdlePolicy struct {
 	SandboxID      string `json:"sandbox_id"`
 	PolicyID       string `json:"policy_id"`
 	TimeoutSeconds *int64 `json:"timeout_seconds"`
+	PolicyAgeMs    *int64 `json:"policy_age_ms,omitempty"`
 }
 
 type IdleCandidate struct {

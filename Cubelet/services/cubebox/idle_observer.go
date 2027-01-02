@@ -187,25 +187,20 @@ func (r *idleObserver) minDelay() time.Duration {
 // Arm installs or updates the per-CubeBox idle timer. Equal (policyID, ifindex)
 // revisions are idempotent and do not move the idle baseline.
 func (r *idleObserver) Arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSeconds int64, ifindex uint32) bool {
-	return r.arm(cb, policyID, timeoutSeconds, ifindex, false, false, 0)
+	return r.arm(cb, policyID, timeoutSeconds, ifindex, 0, nil, nil)
 }
 
-// ArmIfUnarmed installs an idle timer only when the sandbox has not yet been
-// armed or disarmed. Asynchronous policy fetches (rolling-upgrade
-// syncSinglePolicy) use this so a stale response cannot overwrite a newer
-// policy pushed via Create/Resume annotations or idle_sync.
-func (r *idleObserver) ArmIfUnarmed(cb *cubeboxstore.CubeBox, policyID string, timeoutSeconds int64, ifindex uint32) bool {
-	return r.arm(cb, policyID, timeoutSeconds, ifindex, true, false, 0)
+// ArmIfUnarmed applies a fetched policy only if no arm or disarm has occurred
+// since the sandbox was created. Both operations advance the initial generation.
+func (r *idleObserver) ArmIfUnarmed(cb *cubeboxstore.CubeBox, p statusclient.IdlePolicy, ifindex uint32, lastNS uint64) bool {
+	if p.TimeoutSeconds == nil {
+		return false
+	}
+	var initialGen uint64
+	return r.arm(cb, p.PolicyID, *p.TimeoutSeconds, ifindex, lastNS, p.PolicyAgeMs, &initialGen)
 }
 
-// ArmRecovered installs an idle timer for a surviving sandbox during Cubelet
-// startup bootstrap without overwriting an already-armed timer, preserving the
-// pre-restart last_active_ns timestamp so restarts do not reset idle windows.
-func (r *idleObserver) ArmRecovered(cb *cubeboxstore.CubeBox, policyID string, timeoutSeconds int64, ifindex uint32, lastNS uint64) bool {
-	return r.arm(cb, policyID, timeoutSeconds, ifindex, true, true, lastNS)
-}
-
-func (r *idleObserver) arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSeconds int64, ifindex uint32, onlyIfUnarmed, recovered bool, lastNS uint64) bool {
+func (r *idleObserver) arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSeconds int64, ifindex uint32, lastNS uint64, policyAgeMs *int64, expectedGen *uint64) bool {
 	if r == nil || cb == nil || policyID == "" || ifindex == 0 || !validIdleTimeoutSeconds(timeoutSeconds) {
 		return false
 	}
@@ -216,7 +211,7 @@ func (r *idleObserver) arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSec
 	t := r.timerFor(cb, true)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if onlyIfUnarmed && (t.disarmed || t.policyID != "") {
+	if expectedGen != nil && (t.disarmed || t.gen != *expectedGen) {
 		return false
 	}
 	if !t.disarmed && t.policyID == policyID && t.ifindex == ifindex {
@@ -233,21 +228,21 @@ func (r *idleObserver) arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSec
 	t.timeoutSeconds = timeoutSeconds
 	t.ifindex = ifindex
 	t.baseMonoNS = now
-	if recovered && lastNS > 0 && lastNS <= now {
+	delay := time.Duration(timeoutSeconds) * time.Second
+	// Policy age alone cannot establish idleness. Without a valid TAP
+	// activity timestamp, start a full idle window.
+	if lastNS > 0 && lastNS <= now {
+		// Use TAP activity alone if the age is missing or subtracting it
+		// would underflow the host's monotonic clock.
 		t.baseMonoNS = 0
+		if policyAgeMs != nil && *policyAgeMs <= int64(now/uint64(time.Millisecond)) {
+			t.baseMonoNS = now - uint64(max(*policyAgeMs, 0))*uint64(time.Millisecond)
+		}
+		elapsed := now - max(t.baseMonoNS, lastNS)
+		delay = max(0, delay-time.Duration(elapsed))
 	}
 	if timeoutSeconds == -1 {
 		return true
-	}
-	delay := time.Duration(timeoutSeconds) * time.Second
-	if recovered && lastNS > 0 && lastNS <= now {
-		elapsed := now - lastNS
-		window := uint64(timeoutSeconds) * uint64(time.Second)
-		if elapsed >= window {
-			delay = 0
-		} else {
-			delay = time.Duration(window - elapsed)
-		}
 	}
 	if delay > 0 {
 		delay += r.jitterDuration(delay)
@@ -260,46 +255,13 @@ func (r *idleObserver) arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSec
 	return true
 }
 
-// armIfGen updates the timer only if its generation has not changed.
-func (r *idleObserver) armIfGen(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64, policyID string, timeoutSeconds int64, ifindex uint32) bool {
-	if r == nil || cb == nil || t == nil || policyID == "" || ifindex == 0 || !validIdleTimeoutSeconds(timeoutSeconds) {
-		return false
+// Older Masters omit policy age. Outside bootstrap, keep starting a full
+// window in that case instead of counting activity before the policy change.
+func policyActivity(p statusclient.IdlePolicy, lastNS uint64) uint64 {
+	if p.PolicyAgeMs == nil {
+		return 0
 	}
-	now := r.now()
-	if now == 0 {
-		return false
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.disarmed || t.gen != gen {
-		return false
-	}
-	if t.policyID == policyID && t.ifindex == ifindex {
-		return t.timeoutSeconds == timeoutSeconds
-	}
-	if t.timer != nil {
-		t.timer.Stop()
-		t.timer = nil
-	}
-	t.gen++
-	t.failCount = 0
-	t.policyID = policyID
-	t.timeoutSeconds = timeoutSeconds
-	t.ifindex = ifindex
-	t.baseMonoNS = now
-	if timeoutSeconds == -1 {
-		return true
-	}
-	delay := time.Duration(timeoutSeconds) * time.Second
-	if delay > 0 {
-		delay += r.jitterDuration(delay)
-	}
-	if minD := r.minDelay(); delay < minD {
-		delay = minD
-	}
-	nextGen := t.gen
-	t.timer = time.AfterFunc(delay, func() { r.onFire(cb, t, nextGen) })
-	return true
+	return lastNS
 }
 
 func (r *idleObserver) disarmIfGen(t *idleTimer, gen uint64) {
@@ -348,7 +310,7 @@ func (r *idleObserver) TransferToRestarted(old, next *cubeboxstore.CubeBox) {
 	if hasPolicy {
 		if idx, lastNS, err := r.read(next.ID); err == nil && idx != 0 {
 			baseline := max(prevBaseNS, lastNS)
-			r.arm(next, policyID, timeoutSeconds, idx, false, baseline > 0, baseline)
+			r.arm(next, policyID, timeoutSeconds, idx, baseline, nil, nil)
 			return
 		}
 	}
@@ -456,8 +418,8 @@ func (r *idleObserver) syncSinglePolicy(cb *cubeboxstore.CubeBox) {
 	}
 	for _, p := range policies {
 		if p.SandboxID == cb.ID && p.PolicyID != "" && p.TimeoutSeconds != nil {
-			if idx, _, readErr := r.read(cb.ID); readErr == nil && idx != 0 {
-				r.ArmIfUnarmed(cb, p.PolicyID, *p.TimeoutSeconds, idx)
+			if idx, lastNS, readErr := r.read(cb.ID); readErr == nil && idx != 0 {
+				r.ArmIfUnarmed(cb, p, idx, policyActivity(p, lastNS))
 			}
 			return
 		}
@@ -536,9 +498,9 @@ func (r *idleObserver) bootstrap(ctx context.Context) {
 				}
 				cb := pending[id]
 				p, ok := byID[id]
-				if ok && p.PolicyID != "" && p.TimeoutSeconds != nil {
+				if ok {
 					s := samples[id]
-					r.ArmRecovered(cb, p.PolicyID, *p.TimeoutSeconds, s.idx, s.lastNS)
+					r.ArmIfUnarmed(cb, p, s.idx, s.lastNS)
 				}
 				delete(pending, id)
 			}
@@ -657,9 +619,9 @@ func (r *idleObserver) onFire(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64
 		r.reschedule(cb, t, gen, r.recheckDelay(), true)
 		return
 	}
-	if res.StatusCode == http.StatusConflict &&
-		res.Policy != nil && res.Policy.PolicyID != "" && res.Policy.TimeoutSeconds != nil {
-		if r.armIfGen(cb, t, gen, res.Policy.PolicyID, *res.Policy.TimeoutSeconds, idx) {
+	if p := res.Policy; res.StatusCode == http.StatusConflict &&
+		p != nil && p.PolicyID != "" && p.TimeoutSeconds != nil {
+		if r.arm(cb, p.PolicyID, *p.TimeoutSeconds, idx, policyActivity(*p, lastNS), p.PolicyAgeMs, &gen) {
 			return
 		}
 		t.mu.Lock()

@@ -6,9 +6,11 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
@@ -32,9 +34,25 @@ type IdlePolicy struct {
 	SandboxID      string `json:"sandbox_id"`
 	PolicyID       string `json:"policy_id"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
+	CreatedAtMs    int64  `json:"-"`
 	OnTimeout      string `json:"-"`
 	AutoResume     bool   `json:"-"`
 	InstanceType   string `json:"-"`
+}
+
+// MarshalJSON measures policy age after the batch's route checks and legacy
+// upgrades so their latency does not extend the recovered idle window.
+func (p IdlePolicy) MarshalJSON() ([]byte, error) {
+	type alias IdlePolicy
+	out := struct {
+		alias
+		PolicyAgeMs *int64 `json:"policy_age_ms,omitempty"`
+	}{alias: alias(p)}
+	if p.CreatedAtMs > 0 {
+		age := max(time.Now().UnixMilli()-p.CreatedAtMs, 0)
+		out.PolicyAgeMs = &age
+	}
+	return json.Marshal(out)
 }
 
 func lookupPolicies(ctx context.Context, ids []string) (map[string]IdlePolicy, error) {
