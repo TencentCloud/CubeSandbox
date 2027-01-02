@@ -36,7 +36,10 @@ func reserveCreatedSandboxRuntimeRef(ctx context.Context, req *types.CreateCubeS
 	if resolved := templateResolveResultFromContext(ctx); resolved != nil && resolved.HasChosenReplica {
 		nodeID, nodeIP = resolved.ChosenReplica.NodeID, resolved.ChosenReplica.NodeIP
 	}
-	sandboxID := strings.ReplaceAll(uuid.NewString(), "-", "")
+	sandboxID := req.Annotations[constants.CubeAnnotationDesiredSandboxID]
+	if sandboxID == "" {
+		sandboxID = strings.ReplaceAll(uuid.NewString(), "-", "")
+	}
 	if err := reserveSnapshotCreateFn(ctx, snapshotID, sandboxID, nodeID, nodeIP); err != nil {
 		return err
 	}

@@ -144,7 +144,9 @@ func InitTask(ctx context.Context, cfg *config.Config, options ...InitTaskOption
 		WorkerNum: workerNum,
 	}, l.workHandler)
 
-	recov.GoWithRecover(l.reportMetric)
+	reportMetric := l.reportMetric
+	collectInterval := cfg.Common.CollectMetricInterval
+	recov.GoWithRecover(func() { reportMetric(collectInterval) })
 
 	config.AppendConfigWatcher(l)
 }

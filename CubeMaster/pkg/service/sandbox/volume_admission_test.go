@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/glebarez/sqlite"
@@ -20,6 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/createoperation"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/admission"
@@ -29,6 +31,70 @@ import (
 	codes "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"gorm.io/gorm"
 )
+
+func TestKeyedGuardedCreatePreservesFailoverAndDispatchError(t *testing.T) {
+	for _, scenario := range []string{"settlement failed", "report failed", "dispatch store unavailable"} {
+		t.Run(scenario, func(t *testing.T) {
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			db, id, c := newGuardedCreateFixture(t, patches)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			require.NoError(t, db.AutoMigrate(&createoperation.Record{}))
+			attempt, _, code, err := createoperation.Claim(t.Context(), db, "scope", "key", "/sandboxes",
+				&types.CreateCubeSandboxReq{Request: &types.Request{RequestID: "req-create"}}, time.Minute)
+			require.NoError(t, err)
+			require.Zero(t, code)
+			c.ctx = attempt.Context(c.ctx)
+			c.cubeletReq.Annotations[constants.CubeAnnotationDesiredSandboxID] = attempt.SandboxID()
+			if scenario == "dispatch store unavailable" {
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:dispatch_store_unavailable",
+					func(tx *gorm.DB) {
+						if tx.Statement.Table == (createoperation.Record{}).TableName() {
+							tx.AddError(errors.New("dispatch write failed"))
+						}
+					}))
+			}
+			rpcs := 0
+			patches.ApplyFunc(cubelet.CreatePrepared, func(_ context.Context, _ string, req *cubebox.RunCubeSandboxRequest, admit func() error) (*cubebox.RunCubeSandboxResponse, error) {
+				if err := admit(); err != nil {
+					return nil, err
+				}
+				rpcs++
+				response := &cubebox.RunCubeSandboxResponse{RequestID: req.RequestID, SandboxID: attempt.SandboxID()}
+				if scenario == "report failed" {
+					response.Ret = &codes.Ret{RetCode: codes.ErrorCode_Unknown}
+					response.ExtInfo = map[string][]byte{cubebox.ExtVolumeCreateReportFailed: []byte("true")}
+				} else {
+					response.Ret = &codes.Ret{RetCode: codes.ErrorCode_Success}
+					response.ExtInfo = map[string][]byte{refcount.ExtInfoKey: []byte("{")}
+				}
+				return response, nil
+			})
+			var queued *task.Task
+			patches.ApplyFunc(task.AddAsyncTask, func(job *task.Task) error { queued = job; return nil })
+			require.False(t, c.callCubelet(), "keyed create must never reschedule after a node RPC")
+			c.failover()
+			if scenario == "dispatch store unavailable" {
+				require.Equal(t, createoperation.Unavailable, c.masterRsp.Ret.RetCode)
+				require.Zero(t, rpcs)
+				require.Nil(t, queued)
+				var record models.VolumeRecord
+				require.NoError(t, db.First(&record, id).Error)
+				require.Zero(t, record.InFlightCreates)
+				return
+			}
+			require.Equal(t, 1, rpcs)
+			require.NotNil(t, queued)
+			require.Equal(t, task.DestroySandbox, queued.TaskType)
+			require.Equal(t, attempt.SandboxID(), queued.Request.(*cubebox.DestroyCubeSandboxRequest).SandboxID)
+			code, err = attempt.Finish(t.Context(), c.masterRsp)
+			require.NoError(t, err)
+			require.Equal(t, createoperation.Unknown, code, "cleanup must not release the dispatched key")
+		})
+	}
+}
 
 func newGuardedCreateFixture(t *testing.T, patches *gomonkey.Patches) (*gorm.DB, uint, *createSandboxContext) {
 	t.Helper()

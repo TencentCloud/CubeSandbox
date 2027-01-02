@@ -549,6 +549,7 @@ export interface components {
         ApiError: {
             /** Format: int32 */
             code: number;
+            error_code?: string | null;
             message: string;
         };
         /**
@@ -1079,7 +1080,7 @@ export interface components {
             metadata?: null | components["schemas"]["HashMap"];
             network?: null | components["schemas"]["SandboxNetworkConfig"];
             restartBackoff?: null | components["schemas"]["RestartBackoff"];
-            /** @description Never, OnFailure or Always. Omitted defaults to OnFailure. */
+            /** @description Never, OnFailure or Always. If omitted, inherits the template policy or uses the configured default (OnFailure). */
             restartPolicy?: string | null;
             /**
              * @description Optional writable rootfs target size in Kubernetes quantity syntax (e.g. "2560Mi", "4Gi").
@@ -1853,7 +1854,10 @@ export interface operations {
     create_sandbox: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Caller-scoped create retry key. Successful results can be replayed for 24 hours. */
+                "Idempotency-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -1872,7 +1876,7 @@ export interface operations {
                     "application/json": components["schemas"]["Sandbox"];
                 };
             };
-            /** @description Invalid request */
+            /** @description Invalid request, including keyed create with mcp or secure=false */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -1890,9 +1894,20 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description A referenced resource is in a conflicting state and cannot be used to create a sandbox */
+            /** @description Resource conflict, idempotency_request_mismatch, or idempotency_in_progress */
             409: {
                 headers: {
+                    "Should-Retry"?: boolean;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description idempotency_outcome_unknown */
+            422: {
+                headers: {
+                    "Should-Retry"?: boolean;
                     [name: string]: unknown;
                 };
                 content: {
@@ -1902,6 +1917,16 @@ export interface operations {
             /** @description Unexpected backend error */
             500: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description idempotency_unavailable or idempotency_replay_route_missing */
+            503: {
+                headers: {
+                    "Should-Retry"?: boolean;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3452,7 +3477,10 @@ export interface operations {
     create_sandbox_v2: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Caller-scoped create retry key. Reusing a v1 key on this path conflicts while its record is retained. */
+                "Idempotency-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -3471,9 +3499,38 @@ export interface operations {
                     "application/json": components["schemas"]["Sandbox"];
                 };
             };
-            /** @description Invalid request */
+            /** @description Invalid request, including keyed create with mcp or secure=false */
             400: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Template or snapshot not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Resource conflict, idempotency_request_mismatch, or idempotency_in_progress */
+            409: {
+                headers: {
+                    "Should-Retry"?: boolean;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description idempotency_outcome_unknown */
+            422: {
+                headers: {
+                    "Should-Retry"?: boolean;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3483,6 +3540,16 @@ export interface operations {
             /** @description Unexpected backend error */
             500: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description idempotency_unavailable or idempotency_replay_route_missing */
+            503: {
+                headers: {
+                    "Should-Retry"?: boolean;
                     [name: string]: unknown;
                 };
                 content: {

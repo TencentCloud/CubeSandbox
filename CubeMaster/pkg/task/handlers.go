@@ -66,10 +66,10 @@ type taskHandler interface {
 	Release()
 }
 
-func (l *localTask) reportMetric() {
+func (l *localTask) reportMetric(collectInterval time.Duration) {
 	var asyncTaskLenMax int64 = math.MinInt64
 	recov.GoWithRecover(func() {
-		ticker := time.NewTicker(config.GetConfig().Common.CollectMetricInterval)
+		ticker := time.NewTicker(collectInterval)
 		defer ticker.Stop()
 		for range ticker.C {
 			select {

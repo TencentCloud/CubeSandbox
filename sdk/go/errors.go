@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -46,6 +47,11 @@ type APIError struct {
 	StatusCode int
 	Message    string
 	Kind       string
+	// ErrorCode is the server's structured error_code, when present.
+	ErrorCode string
+	// ShouldRetry is nil when the server supplied no retry guidance.
+	// A true value on a keyed create refers to the same key and options.
+	ShouldRetry *bool
 	// RetCode is the CubeMaster business code; set on per-fork errors only.
 	RetCode int
 }
@@ -85,8 +91,13 @@ func (e *APIError) Is(target error) bool {
 }
 
 func apiErrorFromResponse(resp *http.Response) error {
-	message := readErrorMessage(resp)
-	return apiErrorFromStatus(resp.StatusCode, message)
+	message, errorCode := readErrorDetails(resp)
+	result := apiErrorFromStatus(resp.StatusCode, message)
+	result.ErrorCode = errorCode
+	if shouldRetry, err := strconv.ParseBool(resp.Header.Get("Should-Retry")); err == nil {
+		result.ShouldRetry = &shouldRetry
+	}
+	return result
 }
 
 func apiErrorFromStatus(statusCode int, message string) *APIError {
@@ -146,14 +157,19 @@ func apiErrorFromStatus(statusCode int, message string) *APIError {
 const maxErrorBodyBytes = 64 << 10
 
 func readErrorMessage(resp *http.Response) string {
+	message, _ := readErrorDetails(resp)
+	return message
+}
+
+func readErrorDetails(resp *http.Response) (message, errorCode string) {
 	if resp == nil || resp.Body == nil {
-		return ""
+		return "", ""
 	}
 	// Read one extra byte to detect truncation. The caller closes the body;
 	// do not drain an unbounded error response just to reuse the connection.
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes+1))
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	if len(raw) > maxErrorBodyBytes {
 		prefix := raw[:maxErrorBodyBytes]
@@ -166,20 +182,21 @@ func readErrorMessage(resp *http.Response) string {
 		if !utf8.FullRune(prefix[start:]) {
 			prefix = prefix[:start]
 		}
-		return strings.TrimSpace(string(prefix)) + " [truncated]"
+		return strings.TrimSpace(string(prefix)) + " [truncated]", ""
 	}
 	raw = []byte(strings.TrimSpace(string(raw)))
 	if len(raw) == 0 {
-		return ""
+		return "", ""
 	}
 
 	var body map[string]any
 	if err := json.Unmarshal(raw, &body); err == nil {
+		errorCode, _ = body["error_code"].(string)
 		for _, key := range []string{"message", "detail"} {
 			if value, ok := body[key].(string); ok && strings.TrimSpace(value) != "" {
-				return value
+				return value, errorCode
 			}
 		}
 	}
-	return string(raw)
+	return string(raw), errorCode
 }
