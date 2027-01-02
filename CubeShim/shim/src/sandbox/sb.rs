@@ -20,7 +20,7 @@ use cube_hypervisor::{SnapshotType, VmRemoveDeviceData};
 use oci_spec::runtime::{LinuxResources, Process, Spec};
 use protoc::{agent, agent_ttrpc, health, health_ttrpc};
 use tokio::sync::mpsc::{channel, Sender};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, OwnedMutexGuard};
 use tokio::time::{sleep, Duration};
 use ttrpc::context::{self, Context};
 use ttrpc::r#async::Client;
@@ -66,12 +66,20 @@ const IVSHMEM_DEFAULT_SIZE: usize = 1 * 1024 * 1024; // 1MB
 /// settles. Both steps are safe to repeat (fresh channel; idempotent RPCs).
 const RECONNECT_ATTEMPTS: u32 = 5;
 const RECONNECT_BACKOFF_MS: u64 = 200;
-/// Overall deadline for the retry loop: bounds the sequence even when a
-/// single attempt parks (connect_agent has no internal timeout). With the
-/// 3 s RPC timeout, a hung agent gets ~3 attempts rather than all 5.
-/// Fast-failing attempts exhaust RECONNECT_ATTEMPTS in ~1 s; this deadline
-/// only binds when an attempt hangs.
+/// Fallback for requests without a ttrpc deadline.
 const RECONNECT_DEADLINE: Duration = Duration::from_secs(10);
+
+// ttrpc already bounds the entire handler when the caller supplied a deadline.
+async fn wait_for_reconnect<T>(
+    has_deadline: bool,
+    retry: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, tokio::time::error::Elapsed> {
+    if has_deadline {
+        Ok(retry.await)
+    } else {
+        tokio::time::timeout(RECONNECT_DEADLINE, retry).await
+    }
+}
 
 /// How often the snapshot recovery task re-checks the lease and retries a
 /// release that failed.
@@ -222,6 +230,30 @@ fn valid_container_mount_path(path: &str) -> bool {
         saw = true;
     }
     saw
+}
+
+/// Once teardown starts, both locks must stay held until rollback succeeds
+/// or the restored VM has been torn down, even if ttrpc drops the handler.
+#[derive(Default)]
+struct RollbackGuard {
+    locks: Option<(OwnedMutexGuard<SandBox>, OwnedMutexGuard<()>)>,
+}
+
+impl RollbackGuard {
+    fn start_cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let (mut sb, lifecycle) = self.locks.take()?;
+        Some(tokio::spawn(async move {
+            sb.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
+            drop(lifecycle);
+        }))
+    }
+}
+
+impl Drop for RollbackGuard {
+    fn drop(&mut self) {
+        // Dropping a JoinHandle detaches the cleanup task.
+        drop(self.start_cleanup());
+    }
 }
 
 impl SandBox {
@@ -383,14 +415,12 @@ impl SandBox {
     /// transient surfaces both at the connect handshake and at the first
     /// RPC. What follows the first RPC is not retried: it is not idempotent,
     /// and reset_guest passing is the signal that the guest can serve again.
-    /// A restored guest whose agent is dead pays the full 10 s deadline
-    /// before the create or resume fails.
-    async fn connect_agent_with_retry(&mut self, restore: bool) -> CResult<()> {
+    async fn connect_agent_with_retry(&mut self, restore: bool, has_deadline: bool) -> CResult<()> {
         // One stat for the whole sequence: a failed attempt that a later one
         // supersedes must not record an Err.
         let mut stat =
             restore.then(|| self.new_create_stat(stat_defer::CALLEE_ACT_RESET_VM.to_string()));
-        let mut last_err: Option<String> = None;
+        let mut last_err = None;
         let retry = async {
             let max_attempts = if restore { RECONNECT_ATTEMPTS } else { 1 };
             let mut attempt = 0;
@@ -407,7 +437,6 @@ impl SandBox {
                 match res {
                     Ok(()) => return Ok(()),
                     Err(e) if attempt < max_attempts => {
-                        last_err = Some(e.clone());
                         warnf!(
                             self.log,
                             "reconnect attempt {}/{} failed: {}, retrying",
@@ -415,29 +444,29 @@ impl SandBox {
                             max_attempts,
                             e
                         );
+                        last_err = Some(e);
                         tokio::time::sleep(Duration::from_millis(RECONNECT_BACKOFF_MS)).await;
                     }
                     Err(e) => return Err(e),
                 }
             }
         };
-        let res = match tokio::time::timeout(RECONNECT_DEADLINE, retry).await {
-            Ok(res) => res,
-            Err(_) => Err(format!(
-                "agent reconnect exceeded the deadline (last attempt: {})",
-                last_err.unwrap_or_else(|| "still in flight".to_string())
-            )),
-        };
-        if res.is_ok() {
-            if let Some(stat) = stat.as_mut() {
-                stat.set_ok();
-            }
+        wait_for_reconnect(has_deadline, retry)
+            .await
+            .map_err(|_| {
+                format!(
+                    "agent reconnect exceeded the deadline (last attempt: {})",
+                    last_err.as_deref().unwrap_or("still in flight")
+                )
+            })??;
+        if let Some(stat) = stat.as_mut() {
+            stat.set_ok();
         }
-        res
+        Ok(())
     }
 
     async fn connect_agent(&mut self) -> CResult<()> {
-        let conn = AsyncUtils::connect_agent(&self.id).await?;
+        let conn = AsyncUtils::connect_agent_inner(&self.id).await?;
         let client = Arc::new(Mutex::new(agent_ttrpc::AgentServiceClient::new(
             conn.clone(),
         )));
@@ -676,7 +705,7 @@ impl SandBox {
         Ok(())
     }
 
-    pub async fn create_sandbox(&mut self, trace: &Trace) -> CResult<()> {
+    pub async fn create_sandbox(&mut self, trace: &Trace, has_deadline: bool) -> CResult<()> {
         self.conf.vm_res.validate_host_arch()?;
         let snapshot = self.start_vm(trace).await?;
 
@@ -689,7 +718,7 @@ impl SandBox {
 
         trace
             .start(telemetry::SPAN_AGENT_CONNECT)
-            .run(self.connect_agent_with_retry(snapshot))
+            .run(self.connect_agent_with_retry(snapshot, has_deadline))
             .await?;
 
         infof!(self.log, "agent is ready");
@@ -2977,56 +3006,50 @@ impl SandBox {
     ///   `source_url` and `disks` are mandatory; `net`/`fs`/etc. override the
     ///   live host bindings when present.
     pub async fn rollback_vm(
-        &mut self,
+        sb: OwnedMutexGuard<Self>,
+        lifecycle: OwnedMutexGuard<()>,
         target_config: RestoreConfig,
         trace: &Trace,
+        has_deadline: bool,
     ) -> CResult<()> {
-        let merged_config = trace
+        let mut guard = RollbackGuard::default();
+        let prepared = trace
             .start(telemetry::SPAN_ROLLBACK_TEARDOWN)
             .run(async {
                 if target_config.source_url.as_os_str().is_empty() {
                     return Err("rollback restore_config.source_url is empty".to_string());
                 }
-                if self.fork_snapshot_active().await {
+                if sb.fork_snapshot_active().await {
                     return Err("snapshot is in progress".to_string());
                 }
+                if !sb.normal().await {
+                    return Err("sandbox not running, cannot rollback".to_string());
+                }
+                if sb.pause_vm_forbidding().await {
+                    return Err(capabilities::coded_pause_busy());
+                }
+                let merged = sb.merge_rollback_restore_config(target_config)?;
+                Self::validate_rollback_snapshot(&merged)?;
+
+                // The monitor may have reported a shutdown during preflight.
                 {
-                    let mut state = self.state.lock().await;
+                    let mut state = sb.state.lock().await;
                     if *state != SandBoxState::Normal {
                         return Err("sandbox not running, cannot rollback".to_string());
                     }
-                    if self.pause_vm_forbidding().await {
-                        return Err(capabilities::coded_pause_busy());
-                    }
                     *state = SandBoxState::RollingBack;
                 }
-
-                let merged = match self
-                    .merge_rollback_restore_config(target_config)
-                    .and_then(|cfg| Self::validate_rollback_snapshot(&cfg).map(|_| cfg))
-                {
-                    Ok(cfg) => cfg,
-                    Err(e) => {
-                        let mut state = self.state.lock().await;
-                        *state = SandBoxState::Normal;
-                        return Err(e);
-                    }
-                };
-
+                // Arm only after preflight. There is no await between the state
+                // change and transferring both locks.
+                let (sb, _) = guard.locks.insert((sb, lifecycle));
                 // disconnect_agent aborts the OLD monitor_vm / watch_oom tasks
                 // before we delete the VM out from under them.
-                if let Err(e) = self.disconnect_agent().await {
-                    self.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
-                    return Err(e);
-                }
+                sb.disconnect_agent().await?;
 
                 // Delete the current VM in place of a checkpoint snapshot.
                 // VmDelete shuts the VM down and destroys its object; the VMM process
                 // stays alive and can immediately host the restored VM.
-                if let Err(e) = self.delete_vm().await {
-                    self.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
-                    return Err(e);
-                }
+                sb.delete_vm().await?;
 
                 // VmDelete pushes a VmShutdown event into the hypervisor's event
                 // queue. The fresh monitor_vm spawned by resume_vm_with_config
@@ -3035,21 +3058,29 @@ impl SandBox {
                 // SandBoxState::Exited → notify_vm_shutdown to all containers,
                 // poisoning the next pause/resume request with "sandbox not in
                 // normal state". Drain everything left in the queue here.
-                if let Some(ch_arc) = self.ch.as_ref() {
+                if let Some(ch_arc) = sb.ch.as_ref() {
                     let ch = ch_arc.lock().await;
                     while let Ok(ev) = ch.try_wait_notify() {
-                        infof!(
-                            self.log,
-                            "rollback: drained stale hypervisor event {:?}",
-                            ev
-                        );
+                        infof!(sb.log, "rollback: drained stale hypervisor event {:?}", ev);
                     }
                 }
-                Ok(merged)
+                Ok((sb, merged))
             })
-            .await?;
+            .await;
 
-        self.resume_vm_with_config(merged_config, trace).await
+        let result = match prepared {
+            Ok((sb, cfg)) => sb.resume_vm_with_config(cfg, trace, has_deadline).await,
+            Err(e) => Err(e),
+        };
+        if result.is_ok() {
+            guard.locks.take();
+        } else if let Some(cleanup) = guard.start_cleanup() {
+            // Wait on ordinary errors. Cancellation here cannot stop or repeat cleanup.
+            cleanup
+                .await
+                .map_err(|e| format!("rollback cleanup failed: {e}"))?;
+        }
+        result
     }
 
     async fn delete_vm(&mut self) -> CResult<()> {
@@ -3064,6 +3095,7 @@ impl SandBox {
         &mut self,
         restore_config: RestoreConfig,
         trace: &Trace,
+        has_deadline: bool,
     ) -> CResult<()> {
         {
             let state = self.state.lock().await;
@@ -3072,7 +3104,7 @@ impl SandBox {
             }
         }
         let applied_disks: Vec<DiskConfig> = restore_config.disks.clone().unwrap_or_default();
-        let restore_result: CResult<()> = trace
+        trace
             .start(telemetry::SPAN_RESTORE_VM)
             .run(async {
                 let Some(ch) = self.ch.as_ref() else {
@@ -3081,17 +3113,13 @@ impl SandBox {
                 let ch = ch.lock().await;
                 ch.resume_vm_cube_with_config(restore_config).await
             })
-            .await;
-        if let Err(e) = restore_result {
-            self.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
-            return Err(e);
-        }
+            .await?;
         self.conf.apply_restored_disks(&applied_disks);
 
-        let reconnect_result: CResult<()> = trace
+        trace
             .start(telemetry::SPAN_ROLLBACK_RECONNECT)
             .run(async {
-                self.connect_agent_with_retry(true).await?;
+                self.connect_agent_with_retry(true, has_deadline).await?;
                 let client = self.client.as_ref().ok_or("client is None")?;
                 {
                     let mut containers = self.containers.lock().await;
@@ -3108,12 +3136,7 @@ impl SandBox {
                 self.monitor_handle = Some(Arc::new(handle));
                 Ok::<(), String>(())
             })
-            .await;
-        if let Err(e) = reconnect_result {
-            // The restored VM is running; destroy it before converging to Exited.
-            self.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
-            return Err(e);
-        }
+            .await?;
 
         {
             let mut state = self.state.lock().await;
@@ -3275,6 +3298,20 @@ mod tests {
         SandBox::new("ut".to_string(), Log::default(), false, tx)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_without_rpc_deadline_times_out_after_ten_seconds() {
+        let start = tokio::time::Instant::now();
+        let slow = tokio::time::sleep(std::time::Duration::from_secs(11));
+        assert!(super::wait_for_reconnect(false, slow).await.is_err());
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_with_rpc_deadline_can_outlast_the_fallback() {
+        let slow = tokio::time::sleep(std::time::Duration::from_secs(61));
+        super::wait_for_reconnect(true, slow).await.unwrap();
+    }
+
     /// Drops the peer so every agent RPC on this client fails immediately.
     fn attach_dead_agent(sb: &mut SandBox) {
         let (client_fd, peer_fd) = socketpair(
@@ -3423,12 +3460,20 @@ mod tests {
         assert!(!sb.snapshot_is_frozen().await);
     }
 
+    async fn rollback(
+        sb: &Arc<Mutex<SandBox>>,
+        cfg: RestoreConfig,
+        trace: &Trace,
+    ) -> crate::common::CResult<()> {
+        let lifecycle = Arc::new(Mutex::new(())).lock_owned().await;
+        SandBox::rollback_vm(sb.clone().lock_owned().await, lifecycle, cfg, trace, false).await
+    }
+
     #[tokio::test]
     async fn rollback_teardown_stage_reports_under_the_caller_span() {
         let (exporter, _guard) = crate::telemetry::testutil::install();
 
-        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
-        let mut sb = SandBox::new("ut".to_string(), Log::default(), false, tx);
+        let sb = new_ut_sandbox();
         // A sandbox that is not Normal fails teardown's first check, before any
         // VMM call, so the stage outcome is observable without a live hypervisor.
         *sb.state.lock().await = SandBoxState::Paused;
@@ -3441,7 +3486,8 @@ mod tests {
             source_url: std::path::PathBuf::from("/data/snap/1"),
             ..Default::default()
         };
-        assert!(sb.rollback_vm(cfg, &trace).await.is_err());
+        let sb = Arc::new(Mutex::new(sb));
+        assert!(rollback(&sb, cfg, &trace).await.is_err());
 
         let spans = exporter.finished();
         assert_eq!(spans.len(), 1, "one teardown span: {spans:?}");
@@ -3462,8 +3508,7 @@ mod tests {
     async fn rollback_teardown_stage_records_nothing_without_a_traceparent() {
         let (exporter, _guard) = crate::telemetry::testutil::install();
 
-        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
-        let mut sb = SandBox::new("ut".to_string(), Log::default(), false, tx);
+        let sb = new_ut_sandbox();
         *sb.state.lock().await = SandBoxState::Paused;
 
         let trace = Trace::extract(&HashMap::new(), crate::telemetry::testutil::SANDBOX_ID);
@@ -3471,7 +3516,8 @@ mod tests {
             source_url: std::path::PathBuf::from("/data/snap/1"),
             ..Default::default()
         };
-        assert!(sb.rollback_vm(cfg, &trace).await.is_err());
+        let sb = Arc::new(Mutex::new(sb));
+        assert!(rollback(&sb, cfg, &trace).await.is_err());
         assert!(
             exporter.finished().is_empty(),
             "an untraced rollback must record nothing"
@@ -3482,8 +3528,7 @@ mod tests {
     async fn rollback_teardown_stage_rejects_empty_source_url() {
         let (exporter, _guard) = crate::telemetry::testutil::install();
 
-        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
-        let mut sb = SandBox::new("ut".to_string(), Log::default(), false, tx);
+        let sb = new_ut_sandbox();
         // Normal state so the empty source_url is the check that fails, and it
         // must still be attributed to the teardown stage.
         *sb.state.lock().await = SandBoxState::Normal;
@@ -3493,7 +3538,8 @@ mod tests {
             crate::telemetry::testutil::SANDBOX_ID,
         );
         let cfg = RestoreConfig::default();
-        assert!(sb.rollback_vm(cfg, &trace).await.is_err());
+        let sb = Arc::new(Mutex::new(sb));
+        assert!(rollback(&sb, cfg, &trace).await.is_err());
 
         let spans = exporter.finished();
         assert_eq!(spans.len(), 1, "one teardown span: {spans:?}");
@@ -3574,8 +3620,10 @@ mod tests {
             }]),
             ..Default::default()
         };
-        assert!(sb.rollback_vm(cfg, &trace).await.is_err());
+        let sb = Arc::new(Mutex::new(sb));
+        assert!(rollback(&sb, cfg, &trace).await.is_err());
 
+        let sb = sb.lock().await;
         assert_eq!(sb.conf.disk[0].path, "/dev/rootfs-gen1");
         assert_eq!(sb.conf.disk_path_map.get("/dev/rootfs-gen1"), Some(&0));
         assert_eq!(sb.conf.disk_path_map.get("/dev/rootfs-gen2"), None);
@@ -4273,37 +4321,80 @@ mod tests {
 
     #[tokio::test]
     async fn rollback_preflight_missing_snapshot_file_keeps_sandbox_normal() {
-        let mut sb = host_device_sandbox();
+        let sb = Arc::new(Mutex::new(host_device_sandbox()));
         let trace = Trace::extract(&HashMap::new(), crate::telemetry::testutil::SANDBOX_ID);
         for (config, state) in [(None, Some("{}")), (Some("{}"), None)] {
             let dir = snapshot_dir_for_test(config, state);
             let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
-            let err = sb.rollback_vm(cfg, &trace).await.unwrap_err();
+            let err = rollback(&sb, cfg, &trace).await.unwrap_err();
             assert!(err.contains("rollback snapshot file is missing"), "{err}");
-            assert_eq!(*sb.state.lock().await, SandBoxState::Normal);
-            assert!(sb.exit_info().await.is_none());
+            assert!(sb.lock().await.normal().await);
+            assert!(sb.lock().await.exit_info().await.is_none());
             let _ = std::fs::remove_dir_all(dir);
         }
         let dir = snapshot_dir_for_test(Some(r#"{"disks":[{"id":"disk-1"}]}"#), Some("{}"));
         let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
-        let err = sb.rollback_vm(cfg, &trace).await.unwrap_err();
+        let err = rollback(&sb, cfg, &trace).await.unwrap_err();
         assert!(err.contains("not present in snapshot config"), "{err}");
         std::fs::write(dir.join("config.json"), "not-json").unwrap();
         let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
-        let err = sb.rollback_vm(cfg, &trace).await.unwrap_err();
+        let err = rollback(&sb, cfg, &trace).await.unwrap_err();
         assert!(err.contains("parse rollback snapshot config"), "{err}");
-        assert_eq!(*sb.state.lock().await, SandBoxState::Normal);
+        assert!(sb.lock().await.normal().await);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_rollback_keeps_both_locks_until_teardown_finishes() {
+        let dir = snapshot_dir_for_test(Some(r#"{"disks":[{"id":"disk-0"}]}"#), Some("{}"));
+        let trace = Trace::extract(&HashMap::new(), crate::telemetry::testutil::SANDBOX_ID);
+        for cancel_during_cleanup in [false, true] {
+            let sb = host_device_sandbox();
+            let state = sb.state.clone();
+            // Stall cleanup at exit_info. Either cancel before VmDelete or
+            // let the unlaunched VMM reject restore and start cleanup first.
+            let pending_exit = sb.exit_info.clone().lock_owned().await;
+            let pending_disconnect =
+                (!cancel_during_cleanup).then(|| sb.trace_puller.clone().try_lock_owned().unwrap());
+            let sb = Arc::new(Mutex::new(sb));
+            let lifecycle = Arc::new(Mutex::new(()));
+            let lifecycle_guard = lifecycle.clone().lock_owned().await;
+            let mut rollback = Box::pin(SandBox::rollback_vm(
+                sb.clone().lock_owned().await,
+                lifecycle_guard,
+                rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]),
+                &trace,
+                true,
+            ));
+            assert!(futures::poll!(&mut rollback).is_pending());
+            assert_eq!(*state.lock().await, SandBoxState::RollingBack);
+            drop(rollback);
+            tokio::task::yield_now().await;
+            assert!(lifecycle.try_lock().is_err());
+            assert!(sb.try_lock().is_err());
+            drop(pending_disconnect);
+            drop(pending_exit);
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                let _lifecycle = lifecycle.lock().await;
+                let sb = sb.lock().await;
+                assert_eq!(*state.lock().await, SandBoxState::Exited);
+                assert_eq!(sb.exit_info().await.unwrap().0, 255);
+            })
+            .await
+            .expect("rollback cleanup did not release the locks");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn rollback_restore_failure_converges_to_exited() {
         let dir = snapshot_dir_for_test(Some(r#"{"disks":[{"id":"disk-0"}]}"#), Some("{}"));
-        let mut sb = host_device_sandbox();
+        let sb = Arc::new(Mutex::new(host_device_sandbox()));
         let trace = Trace::extract(&HashMap::new(), crate::telemetry::testutil::SANDBOX_ID);
         let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
-        let err = sb.rollback_vm(cfg, &trace).await.unwrap_err();
+        let err = rollback(&sb, cfg, &trace).await.unwrap_err();
         assert!(err.contains("resume vm from snapshot failed"), "{err}");
+        let sb = sb.lock().await;
         assert_eq!(*sb.state.lock().await, SandBoxState::Exited);
         assert_eq!(sb.exit_info().await.map(|(code, _)| code), Some(255));
         let _ = std::fs::remove_dir_all(dir);

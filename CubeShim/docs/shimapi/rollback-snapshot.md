@@ -4,17 +4,17 @@ Roll back a running sandbox VM to a previously taken snapshot.
 
 ## Overview
 
-CubeShim moves the sandbox into an internal `RollingBack` state, validates the request
-and target snapshot (read-only preflight), disconnects the guest agent, deletes the VM
+CubeShim validates the request and target snapshot (read-only preflight), moves the
+sandbox into `RollingBack`, disconnects the guest agent, deletes the VM
 with `VmDelete`, restores the caller-supplied snapshot, and reconnects the agent.
 Host-side device bindings (`net`, `fs`, `pmem`, `vsock`, `ivshmem`, `disks`) are built
 from the shim's live configuration; request fields for `net`/`fs`/`vsock`/`pmem` are
 explicit overrides, while `disks` is required to supply the derived rootfs generation.
 
 No temporary safety checkpoint is taken. A preflight failure leaves the running VM
-untouched and returns the sandbox to `Normal`. Once the VM is deleted, a restore or
-reconnect failure destroys any restored VM and leaves the sandbox `Exited` (reported as
-`STOPPED`, never `Paused`).
+untouched. After teardown starts, a failure or RPC cancellation triggers VM cleanup
+and leaves the sandbox `Exited` (reported as `STOPPED`). Cleanup can finish after
+the RPC deadline. Subsequent lifecycle operations wait for it to release the locks.
 
 **Precondition:** the sandbox must be in `Normal` (running) state. The operation will
 fail if the sandbox is already paused, pausing, rolling back, or has pending exec tasks.

@@ -12,6 +12,7 @@ use cube_hypervisor::SnapshotType;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use tokio::sync::OwnedMutexGuard;
 
 // ── annotation keys ──────────────────────────────────────────────────────────
 
@@ -213,16 +214,18 @@ pub struct UpdateOutcome {
 /// Roll back the running VM to a previously-taken snapshot.
 ///
 /// Steps:
-/// 1. Mark the sandbox paused (a logical state transition, not a VMM-level pause) and
-///    disconnect the guest agent, then delete the current VM with `VmDelete`.
+/// 1. Validate the snapshot, enter RollingBack, disconnect the guest agent and
+///    delete the current VM with `VmDelete`.
 /// 2. Restore the target snapshot specified in `restore_config.source_url`, optionally
 ///    replacing backend devices via the other fields. Restore failure is terminal; the
 ///    previous VM cannot be restored because no temporary checkpoint is taken.
 async fn do_rollback_snapshot(
-    sb: &mut SandBox,
+    sb: OwnedMutexGuard<SandBox>,
+    lifecycle: OwnedMutexGuard<()>,
     annos: &HashMap<String, String>,
     log: &Log,
     trace: &Trace,
+    has_deadline: bool,
 ) -> CResult<UpdateOutcome> {
     // --- parse restore_config (required) ---
     let raw = annos
@@ -241,10 +244,12 @@ async fn do_rollback_snapshot(
     let restore_config: RestoreConfig = rollback_cfg.into();
 
     // --- delegate to sb ---
-    sb.rollback_vm(restore_config, trace).await.map_err(|e| {
-        errf!(log, "rollback snapshot failed: {}", e);
-        e
-    })?;
+    SandBox::rollback_vm(sb, lifecycle, restore_config, trace, has_deadline)
+        .await
+        .map_err(|e| {
+            errf!(log, "rollback snapshot failed: {}", e);
+            e
+        })?;
 
     infof!(log, "rollback snapshot: finished");
     Ok(UpdateOutcome { exit_shim: false })
@@ -343,10 +348,12 @@ pub(crate) fn strip_file_url(url: &str) -> String {
 // ── public router ─────────────────────────────────────────────────────────────
 
 pub async fn update_route(
-    sb: &mut SandBox,
+    mut sb: OwnedMutexGuard<SandBox>,
+    lifecycle: OwnedMutexGuard<()>,
     annos: &HashMap<String, String>,
     log: &Log,
     trace: &Trace,
+    has_deadline: bool,
 ) -> CResult<UpdateOutcome> {
     let action = match annos.get(ANNO_UPDATE_EXT_ACTION) {
         Some(a) => a.as_str(),
@@ -354,11 +361,15 @@ pub async fn update_route(
     };
 
     match action {
-        capabilities::ACTION_ROLLBACK_SNAPSHOT => do_rollback_snapshot(sb, annos, log, trace).await,
-        capabilities::ACTION_PAUSE_TO_SNAPSHOT => do_pause_to_snapshot(sb, annos, log, trace).await,
-        capabilities::ACTION_CHECK_PAUSE_ALLOWED => do_check_pause_allowed(sb, log).await,
-        capabilities::ACTION_SNAPSHOT_CAPTURE => do_snapshot_capture(sb, annos, trace).await,
-        capabilities::ACTION_SNAPSHOT_RESUME => do_snapshot_resume(sb, annos, trace).await,
+        capabilities::ACTION_ROLLBACK_SNAPSHOT => {
+            do_rollback_snapshot(sb, lifecycle, annos, log, trace, has_deadline).await
+        }
+        capabilities::ACTION_PAUSE_TO_SNAPSHOT => {
+            do_pause_to_snapshot(&mut sb, annos, log, trace).await
+        }
+        capabilities::ACTION_CHECK_PAUSE_ALLOWED => do_check_pause_allowed(&sb, log).await,
+        capabilities::ACTION_SNAPSHOT_CAPTURE => do_snapshot_capture(&mut sb, annos, trace).await,
+        capabilities::ACTION_SNAPSHOT_RESUME => do_snapshot_resume(&mut sb, annos, trace).await,
         // Keep the legacy wording for older Cubelet matchers.
         unknown => Err(capabilities::coded_unknown_action(unknown).into()),
     }

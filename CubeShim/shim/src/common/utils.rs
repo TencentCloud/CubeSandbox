@@ -565,7 +565,8 @@ impl AsyncUtils {
         })?
     }
 
-    async fn connect_agent_inner(sandbox_id: &String) -> CResult<Client> {
+    // The reconnect loop supplies its own timeout or inherits the ttrpc deadline.
+    pub(crate) async fn connect_agent_inner(sandbox_id: &str) -> CResult<Client> {
         let addr = Utils::vsock_path(sandbox_id);
 
         let mut stream = UnixStream::connect(&addr)
