@@ -6,6 +6,7 @@ package utils
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -248,4 +250,127 @@ func TestReadProcessIdentityAtReadsTheGivenProcRoot(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, uint64(777), host.StartTime)
 	assert.Equal(t, LivenessAlive, host.Status())
+}
+
+// fakeProcStat is the content of a /proc/<pid>/stat with the given state,
+// thread count and start time.
+func fakeProcStat(pid int, state string, threads int, startTime uint64) []byte {
+	return []byte(fmt.Sprintf("%d (fake) %s %s%d 0 %d\n", pid, state, strings.Repeat("0 ", 16), threads, startTime))
+}
+
+func writeFakeProcStat(t *testing.T, procRoot string, pid int, state string, threads int, startTime uint64) {
+	t.Helper()
+	dir := filepath.Join(procRoot, strconv.Itoa(pid))
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "stat"), fakeProcStat(pid, state, threads, startTime), 0o644))
+}
+
+// The main thread of a process can exit before its other threads do. /proc
+// then shows the process as a zombie while those threads still hold its fds.
+func TestProcessIdentityStatusOfZombieWithThreadsLeft(t *testing.T) {
+	procRoot := t.TempDir()
+	const pid = 4242
+
+	writeFakeProcStat(t, procRoot, pid, "Z", 3, 777)
+	id, err := ReadProcessIdentityAt(procRoot, pid)
+	require.NoError(t, err)
+	assert.Equal(t, LivenessAlive, id.Status(), "threads are left, so the fds may still be held")
+	assert.Equal(t, LivenessUnknown, ProcessIdentity{Pid: pid, procRoot: procRoot}.Status(),
+		"no start time was recorded, so it cannot be told whose threads these are")
+	assert.Equal(t, LivenessGone, ProcessIdentity{Pid: pid, StartTime: 778, procRoot: procRoot}.Status(),
+		"a recycled number is not our process")
+
+	writeFakeProcStat(t, procRoot, pid, "Z", 1, 777)
+	assert.Equal(t, LivenessGone, id.Status(), "only the zombie itself is left")
+}
+
+func TestProcessIdentityStatusRefusesUnreadableThreadCount(t *testing.T) {
+	procRoot := t.TempDir()
+	const pid = 4243
+	dir := filepath.Join(procRoot, strconv.Itoa(pid))
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "stat"),
+		[]byte(strconv.Itoa(pid)+" (fake) Z "+strings.Repeat("0 ", 16)+"x 0 777\n"), 0o644))
+
+	assert.Equal(t, LivenessUnknown, ProcessIdentity{Pid: pid, StartTime: 777, procRoot: procRoot}.Status())
+}
+
+// The wait runs on a fake clock, so the result does not depend on how fast the
+// machine is.
+func TestWaitIdentityGoneWaitsForTheThreadsOfAZombie(t *testing.T) {
+	procRoot := t.TempDir()
+	const pid = 4244
+	writeFakeProcStat(t, procRoot, pid, "Z", 2, 777)
+	id, err := ReadProcessIdentityAt(procRoot, pid)
+	require.NoError(t, err)
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := WaitIdentityGone(ctx, id)
+		cancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Contains(t, err.Error(), "still running")
+
+		ctx, cancel = context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- WaitIdentityGone(ctx, id) }()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the wait ended with a thread left: %v", err)
+		default:
+		}
+
+		// The last thread exits.
+		writeFakeProcStat(t, procRoot, pid, "Z", 1, 777)
+		require.NoError(t, <-done)
+	})
+}
+
+const zombieLeaderChildEnv = "CUBELET_TEST_ZOMBIE_LEADER_CHILD"
+
+// A child started with zombieLeaderChildEnv set ends its main thread and keeps
+// its other threads until stdin is closed. init runs on the main thread.
+func init() {
+	if os.Getenv(zombieLeaderChildEnv) != "1" {
+		return
+	}
+	go func() {
+		_, _ = os.Stdin.Read(make([]byte, 1))
+		os.Exit(0)
+	}()
+	syscall.Syscall(syscall.SYS_EXIT, 0, 0, 0)
+}
+
+// The same case on a real process: its main thread has exited and /proc shows
+// a zombie, while the threads that are left still share the fd table.
+func TestProcessIdentityStatusOfRealZombieWithThreadsLeft(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), zombieLeaderChildEnv+"=1")
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	pid := cmd.Process.Pid
+	id, err := ReadProcessIdentity(pid)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		st, err := readProcStatAt(procRootDefault, pid)
+		return err == nil && st.state == 'Z'
+	}, 10*time.Second, 5*time.Millisecond, "the main thread of the child must exit")
+	st, err := readProcStatAt(procRootDefault, pid)
+	require.NoError(t, err)
+	require.Greater(t, st.threads, 1, "the other threads of the child are still there")
+	assert.Equal(t, LivenessAlive, id.Status(), "threads are left, so the fds may still be held")
+
+	// The other threads exit.
+	require.NoError(t, stdin.Close())
+	require.Eventually(t, func() bool { return id.Status() == LivenessGone },
+		10*time.Second, 5*time.Millisecond, "only the zombie itself is left")
 }

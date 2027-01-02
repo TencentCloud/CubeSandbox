@@ -39,10 +39,10 @@ const (
 	// LivenessUnknown means /proc could not be read. Callers must treat this
 	// as "may still be holding resources" and refuse to release anything.
 	LivenessUnknown Liveness = iota
-	// LivenessGone means the pid is absent, a zombie, or belongs to a
-	// different incarnation than the one recorded.
+	// LivenessGone means the pid is absent, a zombie with no thread left, or
+	// belongs to a different incarnation than the one recorded.
 	LivenessGone
-	// LivenessAlive means the recorded incarnation is still running.
+	// LivenessAlive means the recorded incarnation still has a thread left.
 	LivenessAlive
 )
 
@@ -101,7 +101,8 @@ func ReadProcessIdentityAt(procRoot string, pid int) (ProcessIdentity, error) {
 // A zero StartTime means the caller never captured one (e.g. a record written
 // by an older version). We cannot prove identity in that case, so a live pid
 // is reported as LivenessUnknown rather than LivenessAlive — the caller has to
-// decide, and the safe decision is to refuse.
+// decide, and the safe decision is to refuse. The same goes for a zombie with
+// threads left.
 func (id ProcessIdentity) Status() Liveness {
 	if id.Pid <= 1 {
 		return LivenessGone
@@ -113,9 +114,12 @@ func (id ProcessIdentity) Status() Liveness {
 		}
 		return LivenessUnknown
 	}
-	if st.state == 'Z' {
+	if st.state == 'Z' && st.threads <= 1 {
 		// A zombie holds no fds: it cannot keep a tap or a volume open, even
-		// though the parent has not reaped it yet.
+		// though the parent has not reaped it yet. That holds only when no
+		// other thread is left: /proc shows Z as soon as the main thread has
+		// exited, and the threads still exiting share the fd table until the
+		// last of them is gone.
 		return LivenessGone
 	}
 	if id.StartTime == 0 {
@@ -175,6 +179,7 @@ func ProcessCommAt(procRoot string, pid int) string {
 
 type procStat struct {
 	state     byte   // field 3
+	threads   int    // field 20, threads of the process that have not finished exiting
 	startTime uint64 // field 22, clock ticks since boot
 }
 
@@ -183,7 +188,7 @@ type procStat struct {
 // Fields 1 and 2 (pid and comm) cannot be split on whitespace: comm is an
 // arbitrary command name wrapped in parentheses and may contain both spaces
 // and parentheses. Everything after the last ')' is regular, and the first
-// token there is field 3, so field 22 sits at index 19.
+// token there is field 3, so field 20 sits at index 17 and field 22 at 19.
 func readProcStatAt(procRoot string, pid int) (procStat, error) {
 	b, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
 	if err != nil {
@@ -194,15 +199,22 @@ func readProcStatAt(procRoot string, pid int) (procStat, error) {
 		return procStat{}, fmt.Errorf("malformed /proc/%d/stat", pid)
 	}
 	fields := strings.Fields(string(b[i+2:]))
-	const startTimeIndex = 19
+	const (
+		threadsIndex   = 17
+		startTimeIndex = 19
+	)
 	if len(fields) <= startTimeIndex {
 		return procStat{}, fmt.Errorf("malformed /proc/%d/stat: %d fields after comm", pid, len(fields))
+	}
+	threads, err := strconv.Atoi(fields[threadsIndex])
+	if err != nil {
+		return procStat{}, fmt.Errorf("parse thread count of pid %d: %w", pid, err)
 	}
 	startTime, err := strconv.ParseUint(fields[startTimeIndex], 10, 64)
 	if err != nil {
 		return procStat{}, fmt.Errorf("parse start time of pid %d: %w", pid, err)
 	}
-	return procStat{state: fields[0][0], startTime: startTime}, nil
+	return procStat{state: fields[0][0], threads: threads, startTime: startTime}, nil
 }
 
 // processKill is the syscall edge; tests replace it, never in parallel.
