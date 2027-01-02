@@ -167,9 +167,8 @@ type CommonConf struct {
 
 	// OperatorAllowOut is a node-local allowlist (IPv4 CIDRs and port-scoped
 	// IPv4 targets "<ip>[/32]:<port>:tcp|udp" or "<ip>[/32]:icmp") merged into
-	// each sandbox's allow_out_v3 (preserves L7 precedence and does not
-	// override global_deny_out). Restart to load changes; existing sandbox
-	// policies retain their grants until updated or reinstalled.
+	// each sandbox's allow_out_v3 at install/update time. Global exceptions
+	// hot-reload independently; existing sandbox grants are not rewritten.
 	OperatorAllowOut   []string `yaml:"operator_allow_out"`
 	DefaultDNSServers  []string `yaml:"default_dns_servers"`
 	DefaultDNSSearches []string `yaml:"default_dns_searches"`
@@ -180,7 +179,7 @@ type CommonConf struct {
 	// installs ship this as true in dynamicconf/conf.yaml.
 	DNSLearnServerIPCheckEnabled bool `yaml:"dns_learn_server_ip_check_enabled"`
 	// GlobalEgressPolicy configures the node-local global egress denylist
-	// enforced by CubeVS eBPF map global_deny_out.
+	// enforced by CubeVS eBPF map global_egress.
 	GlobalEgressPolicy *GlobalEgressPolicyConf `yaml:"global_egress_policy"`
 	ReconcileInterval  time.Duration           `yaml:"reconcile_interval"`
 

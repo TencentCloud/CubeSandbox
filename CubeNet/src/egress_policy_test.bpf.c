@@ -126,7 +126,7 @@ int test_global_egress_denied(struct __sk_buff *skb)
 	if (bpf_skb_load_bytes(skb, 0, &tc, sizeof(tc)))
 		return TC_ACT_SHOT;
 
-	tc.verdict = global_egress_denied(tc.daddr) ? 1 : 0;
+	tc.verdict = global_egress_denied(tc.daddr, tc.dport, tc.protocol) ? 1 : 0;
 	if (bpf_skb_store_bytes(skb, 0, &tc, sizeof(tc), 0))
 		return TC_ACT_SHOT;
 

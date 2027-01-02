@@ -31,7 +31,7 @@ You must have a working control node deployed via the [Self-Build Deployment Gui
 ```
 
 - The **control node** runs the full stack: orchestration (CubeMaster), node management (CubeOps), API gateway (cube-api), proxy (CubeProxy + CoreDNS), databases (MySQL + Redis), the bundled MinIO S3 volume store, and also acts as a compute node itself.
-- On each **compute node**, `Cubelet` registers with `CubeOps` and receives scheduling requests from `CubeMaster`. It hot-reloads the [global egress denylist](./network-policy.md#platform-global-egress-policy) (`common.global_egress_policy`) and `common.dns_learn_server_ip_check_enabled` from the local `Cubelet/dynamicconf/conf.yaml` and reads `common.operator_allow_out` only at startup. `CubeEgress` handles traffic that requires an L7 proxy.
+- On each **compute node**, `Cubelet` registers with `CubeOps` and receives scheduling requests from `CubeMaster`. It hot-reloads the [global egress policy](./network-policy.md#platform-global-egress-policy) (`common.global_egress_policy`, `common.operator_allow_out`, `common.default_dns_servers`) and `common.dns_learn_server_ip_check_enabled` from `Cubelet/dynamicconf/conf.yaml`. `CubeEgress` handles traffic that requires an L7 proxy.
 
 ## Prerequisites
 
@@ -123,7 +123,7 @@ ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR=<control-plane-ip>:3010
 
 `ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR` takes precedence over `ONE_CLICK_CONTROL_PLANE_IP` when both are set.
 
-**Check sandbox DNS before enabling global denies.** When a sandbox policy includes domain or L7 domain rules, Cubelet automatically appends `<ip>:53:udp` and `<ip>:53:tcp` for each effective IPv4 resolver into sandbox `allow_out_v3`. To customize this node's default resolvers, edit `common.default_dns_servers` in `Cubelet/dynamicconf/conf.yaml` and restart Cubelet. If you enable `common.global_egress_policy.deny_enabled: true`, make sure `common.global_egress_policy.deny_out` does not cover your DNS servers.
+**Check sandbox DNS on each node.** Fresh installs enable global denies. Explicit IPv4 `common.default_dns_servers` get global TCP/UDP 53 exceptions, but caller DNS does not. Only domain or L7 domain rules add automatic sandbox grants for effective resolvers. Changing the node defaults does not rewrite existing resolvers; see [Changing platform DNS](./network-policy.md#changing-platform-dns).
 
 ## Step 3: Install
 

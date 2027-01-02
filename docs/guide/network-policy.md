@@ -54,14 +54,13 @@ At sandbox creation time, these fields jointly control egress behavior:
 
 CubeVS evaluates the base IP policy in this order:
 
-1. **Platform global denylist (`global_deny_out`)**: evaluated before any sandbox rule:
-   - When this node enables global deny enforcement (`common.global_egress_policy.deny_enabled: true`), a `global_deny_out` match rejects the packet immediately — overriding `operator_allow_out`, sandbox `allow_out`, and CubeEgress L7 rules. Only non-matching traffic reaches the sandbox policy.
+1. **Node-wide `global_egress`**: the longest matching prefix wins; `DENY` wins an identical key. `DENY` rejects the packet before sandbox policy. `SKIP`, no match, or disabled enforcement continues to step 2. Only the operator and explicit node DNS settings can create `SKIP` entries, never a sandbox request.
 2. **Sandbox `allow_out_v3`**: the lookup key is the destination IP, port and protocol, and the longest match wins (node-local `operator_allow_out` is merged automatically, and effective sandbox IPv4 DNS TCP/UDP 53 is merged when the policy contains domain `allow_out` entries or L7 domain rules including `*`). If it matches, the packet is allowed. If the matched entry carries the `L7_REQUIRED` flag, the TCP connection is redirected to CubeEgress.
 3. **Sandbox `deny_out`**: if it matches, the packet is rejected. TCP is reset when possible; non-TCP is dropped.
 4. **Default allow if neither matches**: unless `allow_internet_access=false` installed `0.0.0.0/0` in `deny_out`.
 
 ::: warning Node-local `operator_allow_out` applies even to offline sandboxes; DNS port 53 is opened only for domain rules
-Even with `allow_internet_access=false`, Cubelet layers node-local `common.operator_allow_out` entries into every sandbox's `allow_out_v3` (while preserving CubeEgress L7 precedence and `global_deny_out` precedence). Effective sandbox IPv4 DNS grants (`<resolver>:53:udp` and `<resolver>:53:tcp`) are added **only** when the policy contains domain `allow_out` entries or L7 domain rules (including `*`); pure offline or IP-only sandboxes do not open port 53 automatically. Review the [platform policy](#platform-global-egress-policy) before relying on strict isolation.
+Even with `allow_internet_access=false`, Cubelet layers node-local `common.operator_allow_out` entries into every sandbox's `allow_out_v3` (subject to global `DENY` and CubeEgress L7 rules). Effective sandbox IPv4 DNS grants (`<resolver>:53:udp` and `<resolver>:53:tcp`) are added **only** when the policy contains domain `allow_out` entries or L7 domain rules (including `*`); pure offline or IP-only sandboxes do not open port 53 automatically. Review the [platform policy](#platform-global-egress-policy) before relying on strict isolation.
 :::
 
 ## Entry limits
@@ -70,7 +69,7 @@ Before changing a sandbox's eBPF maps, CubeVS counts the final unique map keys p
 
 | Final map counter | Limit |
 | --- | --- |
-| `global_deny_out` / `operator_allow_out`: node-local lists | `512` entries each |
+| `global_egress_policy.deny_out` / `operator_allow_out`: node-local lists | `512` entries each |
 | `network.allow_out_v3`: allow rows from `allow_out`, effective sandbox IPv4 DNS (when domain rules are configured) and `rules[].match.host/sni`: one per IP/CIDR, one per L7 (host, port), one per port-scoped entry | `8192` entries |
 | `network.deny_out`: unique sandbox deny keys, including deny-all when set | `8192` entries |
 | `network.dns_allow`: unique domain keys from `allow_out` (port-scoped domain entries included) plus `rules[].match.host/sni` | `1024` entries |
@@ -114,12 +113,12 @@ When `allow_out` contains a DNS name, the request must also establish a deny-all
 
 This is required because domain `allow_out` entries are learned into temporary IP allow entries after DNS A responses. Without a deny-all fallback, unmatched destinations would still be allowed by the default-allow policy, making the domain allow list misleading.
 
-When a sandbox policy includes domain `allow_out` entries or L7 domain rules (`match.sni` / domain `match.host`, including catch-all `*`), Cubelet automatically adds `<resolver>:53:udp` and `<resolver>:53:tcp` for each effective IPv4 DNS resolver on that sandbox (platform default `common.default_dns_servers` or explicitly configured custom resolvers) to the sandbox allow list, and retains them across subsequent policy replacements that still contain domain rules. Offline or IP-only sandboxes without domain rules do not open port 53 automatically. These entries do not open other ports or override an enabled global deny: when a node enables `common.global_egress_policy.deny_enabled: true`, make sure `common.global_egress_policy.deny_out` does not cover required DNS resolvers. For older sandboxes, see [upgrade compatibility](#upgrade-compatibility).
+When a sandbox policy includes domain `allow_out` entries or L7 domain rules (`match.sni` / domain `match.host`, including catch-all `*`), Cubelet automatically adds `<resolver>:53:udp` and `<resolver>:53:tcp` for each effective IPv4 DNS resolver on that sandbox (platform default `common.default_dns_servers` or explicitly configured custom resolvers) to the sandbox allow list, and retains them across subsequent policy replacements that still contain domain rules. Offline or IP-only sandboxes without domain rules do not open port 53 automatically. These grants do not open other ports or override a global `DENY`. Only IPv4 resolvers explicitly listed in the node's `common.default_dns_servers` get automatic global TCP/UDP 53 exceptions. A blocked custom resolver needs a separate operator exception. For older sandboxes, see [upgrade compatibility](#upgrade-compatibility).
 
 ::: warning `/etc/hosts` names are not domain `allow_out` entries
 Template `--host` entries and CubeAPI `hosts` are written to `/etc/hosts`. The sandbox resolves those names locally, so they never produce the DNS A query CubeVS uses to learn an address. Listing the hostname in `allow_out`, in a port-scoped domain entry, or as an L7 `host` / `sni` does not allow traffic to it.
 
-Under sandbox deny-all, allow the address itself: an IPv4 address, a CIDR, or a port-scoped IP such as `10.0.0.8:443:tcp`. If an enabled `global_deny_out` covers that address, remove or narrow the conflicting `deny_out` CIDR so sandbox policy can permit it.
+Under sandbox deny-all, allow the address itself: an IPv4 address, a CIDR, or a port-scoped IP such as `10.0.0.8:443:tcp`. Sandbox grants cannot override a global `DENY`. If all sandboxes on this node need access, an operator can add a port-specific `operator_allow_out` exception.
 :::
 
 #### Port- and protocol-scoped entries
@@ -338,7 +337,7 @@ The SDKs expose it as `sandbox.update_network(...)` (Python), `sandbox.updateNet
 
 ### What happens to connections that are already open
 
-CubeVS checks `global_deny_out` on **every outbound packet**, including established flows. Changes to `global_deny_out` take effect on the next outgoing packet after the node applies them, even if the sandbox policy generation has not changed. Sandbox updates separately bump `mvm_meta.policy_version` so existing sessions are rechecked against the changed sandbox rules.
+CubeVS checks `global_egress` on **every outbound packet**, including established flows. Changes to `global_egress` take effect on the next outgoing packet after the node applies them, even if the sandbox policy generation has not changed. Sandbox updates separately bump `mvm_meta.policy_version` so existing sessions are rechecked against the changed sandbox rules.
 
 - **Still allowed on the same path** — the session continues.
 - **No longer allowed, or its verdict changed** (for example a host that moved between plain SNAT and L7 interception) — the session is retired immediately: both directions of its conntrack state are deleted, so replies stop being delivered and the 4-tuple is free for a reconnect. TCP is answered with an RST, matching how every other unreachable TCP packet is handled, so the guest fails fast instead of stalling on retransmits; UDP and ICMP have nothing to reset and are dropped.
@@ -368,9 +367,9 @@ flowchart TD
     E -->|Yes| F[Internal cube-dev path]
     E -->|No| G{Local port-mapping reply?}
     G -->|Yes| H[SNAT to host mapped port and redirect]
-    G -->|No| GP{Platform global denylist}
-    GP -->|Denied| J[TCP RST / Drop non-TCP]
-    GP -->|No match| I[Sandbox allow_out_v3 then deny_out]
+    G -->|No| GP{global_egress LPM}
+    GP -->|DENY| J[TCP RST / Drop non-TCP]
+    GP -->|SKIP or no match| I[Sandbox allow_out_v3 then deny_out]
     I -->|Denied TCP| J
     I -->|Denied non-TCP| K[Drop]
     I -->|Allowed| L{TCP + L7_REQUIRED?}
@@ -402,9 +401,9 @@ For TCP traffic from a mapped sandbox listen port, `from_cube` forwards replies 
 
 ### 4. Egress network policy
 
-Normal external traffic is checked against the platform global denylist (`global_deny_out`) first. Traffic denied globally is rejected immediately (TCP is reset and existing sessions are closed; non-TCP is dropped).
+Normal external traffic is checked against `global_egress` first. A packet with a `DENY` verdict is rejected immediately (TCP is reset and existing sessions are closed; non-TCP is dropped).
 
-Packets not matched by `global_deny_out` enter sandbox evaluation:
+Packets with a `SKIP` verdict or no `global_egress` match enter sandbox evaluation:
 
 1. Look up `(destination IP, destination port, protocol)` in `allow_out_v3[ifindex]` with LPM. The longest match wins: an exact `(ip, port, TCP)/58` L7 row, then an exact `(ip, port, proto)/56` port-scoped row or a previous-release `/56` L7 row, then a legacy `(ip, port)/48` L7 row written by an older release, then an `ip/32` or subnet row. `/57` is reserved and is not written.
    - If matched and not expired: allow.
@@ -430,7 +429,7 @@ This logic happens in the `from_cube` direction. The `from_world` direction only
 
 CubeVS does not use the normal SNAT path when a TCP packet satisfies all of these conditions:
 
-- No global rule decided the packet and it matched a sandbox `allow_out_v3` row.
+- The packet received `SKIP` or no global match and it matched a sandbox `allow_out_v3` row.
 - The matched value carries `L7_REQUIRED`.
 - The destination port is one of the rule's TCP ports (`80` / `443` by default).
 
@@ -472,7 +471,7 @@ Both `allow_out` domains and L7 rule domains enable DNS learning. Neither source
 
 ### DNS query path
 
-**Tracking does not grant resolver access.** `from_cube` first checks sandbox DNS learning flags, that the UDP payload is long enough for a DNS header (`dns_payload_offset`), and `global_deny_out`. When `common.dns_learn_server_ip_check_enabled` is true, it also requires a static `allow_out_v3` `/56` row (`expires_at_ns == 0`) for `(resolver IP, 53, UDP)` before entering the query pipeline. A `/56` lookup can fall back to a broader `/48` or `/32` row, so the datapath accepts the hit only when the stored `key_prefixlen` is `56`. Sandbox `classify_egress_flow` still decides whether the UDP/53 packet itself may leave. If learning is skipped, the query still follows ordinary UDP NAT and the DNS reply is returned to the guest. Under deny-all, name resolution can succeed and a later connection to the resolved IP then fails because no learned allow row was created.
+**Tracking does not grant resolver access.** `from_cube` first checks sandbox DNS learning flags, that the UDP payload is long enough for a DNS header (`dns_payload_offset`), and `global_egress`. When `common.dns_learn_server_ip_check_enabled` is true, it also requires a static `allow_out_v3` `/56` row (`expires_at_ns == 0`) for `(resolver IP, 53, UDP)` before entering the query pipeline. A `/56` lookup can fall back to a broader `/48` or `/32` row, so the datapath accepts the hit only when the stored `key_prefixlen` is `56`. Sandbox `classify_egress_flow` still decides whether the UDP/53 packet itself may leave. If learning is skipped, the query still follows ordinary UDP NAT and the DNS reply is returned to the guest. Under deny-all, name resolution can succeed and a later connection to the resolved IP then fails because no learned allow row was created.
 
 When learning is allowed, `dns_handle_query` then parses the DNS payload:
 
@@ -530,7 +529,7 @@ The dynamic domain authorization path learns IPv4 A-record answers only. IPv6 / 
 
 ## Which traffic reaches CubeEgress
 
-Traffic matched by an enabled `global_deny_out` is rejected before reaching CubeEgress. The table and examples below describe traffic evaluated by sandbox policy. DNS examples assume the resolver is reachable.
+Traffic with a `DENY` verdict in `global_egress` is rejected before reaching CubeEgress. The table and examples below describe traffic evaluated by sandbox policy. DNS examples assume the resolver is reachable.
 
 | Traffic | Goes to CubeEgress? | Reason |
 | --- | --- | --- |
@@ -599,7 +598,7 @@ with Sandbox.create(
 Effect:
 
 - CubeVS installs `0.0.0.0/0` deny-all.
-- Node-local `operator_allow_out` entries are still merged into `allow_out_v3` unless blocked by an enabled `global_deny_out`; because this example has no domain rules, Cubelet does **not** automatically open sandbox IPv4 DNS (UDP/TCP 53). Check node-local `operator_allow_out` before treating the sandbox as completely offline.
+- Node-local `operator_allow_out` entries are still merged into `allow_out_v3` but cannot bypass a winning global `DENY`; because this example has no domain rules, Cubelet does **not** automatically open sandbox IPv4 DNS (UDP/TCP 53). Check node-local `operator_allow_out` before treating the sandbox as completely offline.
 - TCP usually receives a fast RST; UDP/ICMP is usually dropped.
 
 ### Example 2: Allow only fixed IP/CIDR targets
@@ -799,9 +798,9 @@ Unless specified, assume no global match or other grants. Domain examples assume
 | Config | Target | Result |
 | --- | --- | --- |
 | Node `operator_allow_out=["10.20.0.5:443:tcp"]`, sandbox `deny_out=["0.0.0.0/0"]` and an L7 rule for `10.20.0.5:443` | TCP `10.20.0.5:443` | Routed through CubeEgress (L7 retains precedence over `operator_allow_out` in `allow_out_v3`). |
-| Node `deny_enabled=true`, global `deny_out=["10.0.0.0/8"]`, node `operator_allow_out=["10.20.0.5:443:tcp"]` or sandbox `allow_out=["10.20.0.5"]` | `10.20.0.5` | Rejected (`global_deny_out` always takes precedence over `allow_out_v3`). |
+| Global `10.0.0.0/8` deny enabled, node `operator_allow_out=["10.20.0.5:443:tcp"]`, sandbox `allow_out=["10.20.0.5"]` | TCP `10.20.0.5:443` vs. `:80` | `:443` gets `SKIP` and proceeds to sandbox policy; `:80` is denied globally despite the sandbox grant. |
 | `allow_internet_access=False`, platform default or custom IPv4 DNS, no domain rules | Resolver UDP/TCP 53 | **Not** automatically allowed (rejected by `0.0.0.0/0` unless explicitly granted in `allow_out` or `operator_allow_out`). |
-| `allow_internet_access=False`, with domain `allow_out` or L7 domain rules (including `*`) | Effective sandbox IPv4 resolver UDP/TCP 53 | `<resolver>:53:udp` and `<resolver>:53:tcp` are automatically allowed with no other ports opened; when global deny enforcement is enabled on the node, `global_deny_out` must not cover the resolver IP. |
+| `allow_internet_access=False`, with domain `allow_out` or L7 domain rules (including `*`) | Effective sandbox IPv4 resolver UDP/TCP 53 | `<resolver>:53:udp` and `<resolver>:53:tcp` are automatically allowed with no other ports opened; only explicit node defaults get automatic global `SKIP` entries, not caller-specified DNS. |
 | `allow_internet_access=True`, no `allow_out`/`deny_out`/`rules` | Normal public IP | Allowed by default, NATed directly. |
 | `allow_internet_access=False`, no allow targets | Any public IP | Rejected by `0.0.0.0/0`. TCP RST, non-TCP drop. |
 | `allow_internet_access=False` + `allow_out=["1.1.1.1"]` | `1.1.1.1` | Allowed, NATed directly. |
@@ -825,7 +824,7 @@ Unless specified, assume no global match or other grants. Domain examples assume
 
 ```bash
 sudo cubevsmapdump --list-maps
-sudo cubevsmapdump --map global_deny_out
+sudo cubevsmapdump --map global_egress
 sudo cubevsmapdump --map dns_learn_ipchk
 sudo cubevsmapdump --map dns_allow_v2,dns_query_track,allow_out_v3,deny_out
 sudo cubevsmapdump --ifindex tapxxx --map dns_allow_v2,allow_out_v3,deny_out
@@ -835,7 +834,7 @@ Useful fields:
 
 | Field | Meaning |
 | --- | --- |
-| `global_deny_out` | Explicitly listed `common.global_egress_policy.deny_out` CIDRs when `deny_enabled: true`, otherwise empty (omitted, `null`, or `[]` denies nothing). Evaluated before sandbox policy (`allow_out_v3`, `operator_allow_out`, and L7). |
+| `global_egress` | Sorted JSON array of `{target, action}` entries, e.g. `[ {"target":"10.0.0.0/8","action":"deny"} ]`. Targets are IPv4 CIDRs, `ip:port:tcp`, `ip:port:udp` or `ip:icmp`; actions are `deny` or `skip`. Disabled: `[]`. |
 | `dns_learn_ipchk.dns_learn_server_ip_check_enabled` | Node-level DNS learning server IP check. `true` requires a static `allow_out_v3` `/56` hit (`expires_at_ns == 0`) for `(resolver, 53, UDP)` before tracking a query. |
 | `ifindex_to_mvmmeta[].dns_policy_flags` | Raw sandbox-level DNS policy mode flags. |
 | `ifindex_to_mvmmeta[].dns_learning_enabled` | Whether DNS response learning is enabled for this sandbox. |
@@ -859,14 +858,17 @@ sudo systemctl restart cube-sandbox-compute.target
 
 ## Platform global egress policy
 
-Compute nodes enforce three complementary node-local controls configured in `Cubelet/dynamicconf/conf.yaml`:
+Configure the following controls on each compute node in `Cubelet/dynamicconf/conf.yaml`:
 
-- **Global denylist (`common.global_egress_policy` → `global_deny_out`):** Evaluated per-packet **before** any sandbox policy (including `operator_allow_out`, sandbox DNS grants, user `allow_out`, and CubeEgress L7). A match immediately rejects the packet and revokes established sessions. Only explicitly listed IPv4 CIDRs in `deny_out` (up to 512 entries) are enforced when `deny_enabled: true`; when `deny_enabled: false`, `deny_out` is inactive, and omitting `deny_out` or setting it to `null` / `[]` denies nothing. The packaged `Cubelet/dynamicconf/conf.yaml` ships with 14 RFC 6890 special-use IPv4 CIDRs pre-populated in `deny_out` and `deny_enabled: false`. Host addresses are not added automatically. Cubelet hot-reloads `common.global_egress_policy` and `common.dns_learn_server_ip_check_enabled` automatically without restarting (invalid YAML edits are rejected while keeping the last valid configuration active).
-- **Node-local allowlist (`common.operator_allow_out`):** Layered into every sandbox's `allow_out_v3` map at runtime (never persisted as caller state), up to 512 entries. Accepts IPv4 CIDRs (e.g. `10.200.0.0/24`) and port-scoped IPv4 targets (`<ip>[/32]:<port>:tcp|udp`, `<ip>[/32]:icmp`). Because entries live in `allow_out_v3`, more specific **CubeEgress L7 rules retain precedence** (credential injection and auditing are preserved), and `operator_allow_out` **never overrides** an enabled `global_deny_out`. Restart Cubelet after editing `common.operator_allow_out` (newly created sandboxes and subsequent live policy updates pick up the change; existing sandboxes keep their programmed `allow_out_v3` until updated or recreated).
+- **Global policy (`common.global_egress_policy`):** Fresh installs enable `deny_enabled: true` with 14 special-use IPv4 CIDRs. With enforcement off, `global_egress` is empty. With enforcement on, `deny_out` supplies `DENY` entries (up to 512 IPv4 CIDRs). An omitted, `null` or empty list supplies none. Host addresses are not added automatically.
+- **Operator grants (`common.operator_allow_out`):** Up to 512 IPv4 CIDRs or single-IP TCP/UDP ports or ICMP targets become `SKIP` entries when enforcement is on. Independently of that switch, Cubelet merges these grants into every sandbox's `allow_out_v3` at policy installation or update, without changing caller state or bypassing CubeEgress L7, credential injection or auditing.
+- **Node DNS (`common.default_dns_servers`):** When enforcement is on, each explicitly configured IPv4 resolver gets `SKIP` for TCP and UDP port 53. Caller DNS and sandbox `allow_out` never create global exceptions. `SKIP` does not grant DNS access or authorize learning: automatic sandbox DNS grants require domain or L7 domain rules.
 - **DNS learning server IP check (`common.dns_learn_server_ip_check_enabled`):** Fresh installs default to `true`. When enabled, CubeVS learns DNS answers only if the query destination hits a static `allow_out_v3` `/56` row (`expires_at_ns == 0`) for `(resolver IP, 53, UDP)`. Domain-policy sandboxes already receive those rows for effective IPv4 resolvers; a user or `operator_allow_out` grant of `<ip>:53:udp` also authorizes learning. A CIDR `operator_allow_out` entry can restore UDP/53 reachability without authorizing learning. DNS-learned temporary rows do not authorize learning. A missing key is treated as `false` so upgrades from older releases keep the previous learning path. Cubelet hot-reloads the switch into the node-level `dns_learn_ipchk` map; existing and new sandboxes pick it up on the next query. Turning the switch on does not revoke already learned rows. Queries already tracked can still be learned for up to 10 seconds.
 
-::: warning Enable global deny protection per node after verification
-Global denylist enforcement is controlled by `common.global_egress_policy.deny_enabled` in `Cubelet/dynamicconf/conf.yaml` (default `false`): while `false`, `global_deny_out` is empty. Ensure `deny_out` does **not** cover required DNS resolvers or `operator_allow_out` targets. **We strongly recommend enabling `deny_enabled: true` on a canary node first (hot-reloaded without restarting Cubelet), then rolling it out across all nodes**.
+::: warning Review overlapping rules before upgrading
+`global_egress` uses longest-prefix matching. A single-IP port/protocol or ICMP `SKIP` has a 56-bit key (IPv4, port, protocol), so it beats even a `/32` or `0.0.0.0/0` deny. A more specific `DENY` beats a broader CIDR `SKIP`; for identical keys `DENY` wins. `SKIP` only passes the packet to sandbox policy.
+
+On nodes already enforcing denies, previously blocked operator targets or node DNS ports may become reachable after upgrade. Test overlaps on a canary. Rolling back to the old deny-only map restores unconditional deny precedence and can break those connections.
 :::
 
 ### Configuration in `Cubelet/dynamicconf/conf.yaml`
@@ -878,40 +880,39 @@ common:
   # Require DNS learning to hit a static allow_out_v3 /56 row for the resolver.
   # Fresh install default: true. Missing key is treated as false.
   dns_learn_server_ip_check_enabled: true
-  # Node-local allowlist layered into every sandbox's allow_out_v3 (restart Cubelet after edits).
-  # Preserves CubeEgress L7 precedence; does NOT override global_deny_out.
+  # Global SKIP plus a sandbox grant at policy install/update; L7 still applies.
   operator_allow_out:
     - 10.200.0.0/24            # IPv4 CIDR, all ports and protocols
     - 10.0.0.123:123:udp       # port-scoped UDP (<ipv4>[/32]:<port>:udp)
     - 10.0.0.80:443:tcp        # port-scoped TCP (<ipv4>[/32]:<port>:tcp)
     - 10.0.0.80:icmp           # ICMP (<ipv4>[/32]:icmp)
-  # Node-local global denylist (hot-reloaded into global_deny_out without restarting Cubelet).
+  # Example subset of the 14 packaged CIDRs.
   global_egress_policy:
-    deny_enabled: true         # default: false (deny_out is inactive while false)
+    deny_enabled: true
     # Explicit IPv4 CIDRs to deny (max 512); omitted, null, or [] denies nothing.
-    # Packaged conf.yaml ships with 14 RFC 6890 CIDRs pre-populated and deny_enabled: false.
-    # Ensure deny_out excludes required DNS resolvers and operator_allow_out targets.
     deny_out:
+      - 10.0.0.0/8
       - 169.254.0.0/16
       - 172.16.0.0/12
       - 192.168.0.0/16
 ```
 
-`deny_out` accepts strict IPv4 CIDRs only (not domains or ports). `operator_allow_out` accepts IPv4 CIDRs and single-address protocol/port rules (`<ipv4>[/32]:<port>:tcp|udp`, `<ipv4>[/32]:icmp`). Avoid `0.0.0.0/0` in `deny_out` unless intended, as it blocks all IPv4 egress when `deny_enabled` is `true`.
+In this example, TCP `10.0.0.80:443` and ICMP to that address reach sandbox policy. TCP `10.0.0.80:80` is denied by `10.0.0.0/8`. The DNS exception for `10.96.0.10` covers only TCP/UDP 53.
 
 ### Back up, apply and verify
 
-File events trigger a reload of `Cubelet/dynamicconf/conf.yaml`. After validation, Cubelet immediately syncs `common.global_egress_policy` to `global_deny_out` and `common.dns_learn_server_ip_check_enabled` to `dns_learn_ipchk`. Two independent checks run every 10 seconds: one catches missed file events, the other retries failed writes and repairs map drift. This interval is not a deadline for changes to take effect. Verify the maps after applying or rolling back a change:
+Cubelet hot-reloads `Cubelet/dynamicconf/conf.yaml` and reconciles `global_egress` from one validated snapshot of `common.global_egress_policy`, `common.operator_allow_out` and `common.default_dns_servers`. Invalid edits leave the previous valid configuration active. Writes are **not atomic**: intermediate combinations may be visible. Each effective change applies on the next outgoing packet, including established flows. The DNS learning switch is synced separately to `dns_learn_ipchk`. Independent 10-second checks catch missed file events, retry failed writes and repair map drift; this is not a propagation deadline.
+
+Reload does not rewrite running sandboxes. Added or removed operator grants reach their `allow_out_v3` only on policy update or recreation. Policy updates use the sandbox's saved resolver, not a new node default. Verify both maps and test existing and new sandboxes after changes or rollback:
 
 ```bash
 # 1. Back up the current node config before editing
 sudo cp /usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml /tmp/cubelet-conf.yaml.bak
 
-# 2. Edit common.global_egress_policy and/or
-#    common.dns_learn_server_ip_check_enabled in Cubelet/dynamicconf/conf.yaml
+# 2. Edit the node settings in Cubelet/dynamicconf/conf.yaml
 
 # 3. Verify the active eBPF maps on the node
-sudo cubevsmapdump --map global_deny_out
+sudo cubevsmapdump --map global_egress
 sudo cubevsmapdump --map dns_learn_ipchk
 
 # 4. Roll back by restoring the backup file (hot-reloaded automatically)
@@ -922,30 +923,30 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
 
 Manage the global denylist only through `common.global_egress_policy` in each compute node's `Cubelet/dynamicconf/conf.yaml`. One-click (including hybrid compute nodes), Helm and container environment variables do not offer denylist overrides.
 
-- **Upgrade, container recreation, and full reinstall:** One-click `--mode=upgrade`, Kubernetes upgrades, and container recreation preserve the entire existing policy without merging individual fields (one-click `--mode=upgrade` also preserves `common.default_dns_servers`, `common.operator_allow_out`, and `common.dns_learn_server_ip_check_enabled`; if the old file lacks the DNS-learn key, the upgrade writes `false` so the upgrade keeps the previous learning path. `--mode=install` resets `conf.yaml` to packaged defaults, including `dns_learn_server_ip_check_enabled: true`). Only a missing file or missing policy block uses the package defaults (off, 14 prefilled IPv4 CIDRs). An omitted, `null` or empty `deny_out` in an existing policy denies nothing. Set `deny_enabled: false` to disable enforcement without losing the list.
-- **New and replacement nodes:** Kubernetes relies on the original node's toolbox hostPath. Direct container deployments also need persistent configuration. Policies do not sync between nodes. If enforcement is required from the first workload, configure the node and verify `sudo cubevsmapdump --map global_deny_out` before allowing scheduling. Back up the configuration before rolling back to a release without this feature.
+- **Upgrade vs. install:** One-click `--mode=upgrade`, Kubernetes upgrades and container recreation preserve `common.global_egress_policy` without filling in missing fields. An absent or `null` block stays disabled with no list. An omitted `deny_enabled` means off; an omitted, `null` or empty `deny_out` denies nothing. Set `deny_enabled: false` to retain the list without enforcing it. A missing DNS learning switch upgrades to `false`. If the entire `conf.yaml` is missing, one-click upgrades and Kubernetes staging with an installed Cubelet binary stop. Restore the file before retrying. Fresh nodes and explicit `--mode=install` use packaged defaults: enforcement on, 14 CIDRs and DNS learning checks on.
+- **New and replacement nodes:** Kubernetes relies on the original node's toolbox hostPath. Direct container deployments also need persistent configuration. Policies do not sync between nodes. If enforcement is required from the first workload, configure the node and verify `sudo cubevsmapdump --map global_egress` before allowing scheduling. Back up the configuration before rolling back to a release without this feature.
 - **Operator grants:** For one-click deployments, edit `common.operator_allow_out` directly in `Cubelet/dynamicconf/conf.yaml` (`--mode=upgrade` preserves `common.global_egress_policy`, `common.default_dns_servers`, `common.operator_allow_out`, and `common.dns_learn_server_ip_check_enabled` automatically). Direct container launches accept `CUBE_SANDBOX_OPERATOR_ALLOW_OUT` (unset preserves `conf.yaml`; `""` or `"[]"` clears the list to `[]`). For Helm, keep `cubeNode.operatorAllowOut` in `runtime-values.yaml` on every upgrade — supply a full replacement list or `[]` to clear it.
 
 ### Changing platform DNS
 
 **Rebuild memory snapshot templates that inherited the old platform DNS settings.** Restoring a snapshot preserves its `/etc/resolv.conf`. Even after Cubelet loads the new defaults, new sandboxes created from an old template still use the old resolvers.
 
-1. **Check `deny_out` coverage first.** Ensure `common.global_egress_policy.deny_out` does not cover either the old or new IPv4 resolvers while both are in use (when domain or L7 domain rules are configured, Cubelet automatically grants TCP/UDP 53 for each sandbox's effective IPv4 resolvers in sandbox `allow_out_v3`).
+1. **Keep both resolvers reachable.** Removing an old IPv4 resolver from `common.default_dns_servers` removes its automatic global `SKIP`, even for sandboxes still using it. If a deny covers it, plan temporary TCP/UDP 53 operator exceptions before the switch. These are node-wide grants; review their scope.
 2. **Update the defaults and rebuild templates.** Change `common.default_dns_servers` on each compute node or update `cubeNode.dns.sandbox.nameservers` in Helm. Once the new settings take effect, rebuild affected memory snapshot templates. Omit `--dns` to continue inheriting platform DNS.
 3. **Verify and migrate workloads.** Create a sandbox from the new template, inspect `/etc/resolv.conf` and resolve a hostname used by the workload. Once verified, switch workloads to the new template and replace sandboxes still using the old resolvers.
-4. **Retire old resolvers last.** Keep the old resolvers reachable until old templates are out of use and no running or paused sandbox needs them. To explicitly block a retired resolver IP across all sandboxes on a node, add its `/32` to `common.global_egress_policy.deny_out`.
+4. **Retire old resolvers last.** Once no running or paused sandbox or template needs them, remove temporary exceptions and refresh affected sandbox policies. To block a retired resolver globally, also remove any matching `/56` exceptions before relying on a `/32` deny.
 
 ## Upgrading from v0.9.0 and earlier (global egress impact and production upgrade plan) {#upgrade-from-v0-9-0}
 
-This release introduces a **node-local global egress denylist (`global_deny_out`)** configured in `Cubelet/dynamicconf/conf.yaml` (`common.global_egress_policy`), a **DNS learning server IP check** (`common.dns_learn_server_ip_check_enabled`), and extends node-local `common.operator_allow_out` to support both IPv4 CIDRs and port-scoped IPv4 targets. Review the impacts below and follow the staged production upgrade plan before rolling your cluster.
+This release introduces a **node-local global egress denylist (`global_egress`)** configured in `Cubelet/dynamicconf/conf.yaml` (`common.global_egress_policy`), a **DNS learning server IP check** (`common.dns_learn_server_ip_check_enabled`), and extends node-local `common.operator_allow_out` to support both IPv4 CIDRs and port-scoped IPv4 targets. Review the impacts below and follow the staged production upgrade plan before rolling your cluster.
 
 ### Impact of platform global egress policy
 
 | Area | `v0.9.0` and earlier | New release | Production impact |
 | --- | --- | --- | --- |
-| **Platform default DNS authorization** | Cubelet added node default DNS servers to a sandbox's `allow_out_v3` when domain or L7 domain rules were configured | Same on-demand gating as `v0.9.0`: UDP/TCP 53 is granted for effective IPv4 resolvers only when domain or L7 domain rules are configured (air-gapped and IP-only sandboxes do not open port 53) | Preserves `v0.9.0` isolation for offline/IP-only sandboxes; before enabling `deny_enabled: true`, verify `common.global_egress_policy.deny_out` does not cover required DNS resolvers |
-| **Node-local `operator_allow_out`** | `common.operator_allow_out` accepted IPv4 CIDRs and merged them into each sandbox's `allow_out_v3` (preserving L7 precedence) | Supported on both fresh installs and upgrades; now also accepts `<ip>[/32]:<port>:tcp\|udp` and `<ip>[/32]:icmp`, still merged into sandbox `allow_out_v3` (preserving L7 precedence) | While `deny_enabled: false` (default), `operator_allow_out` preserves `v0.9.0` behavior with **no upgrade outage**; before enabling `deny_enabled: true`, ensure `deny_out` excludes required `operator_allow_out` targets |
-| **Global denylist enforcement** | Relied on built-in private ranges or per-sandbox policies | `common.global_egress_policy` enforces explicitly configured `deny_out` CIDRs (packaged `conf.yaml` ships with 14 RFC 6890 CIDRs pre-populated; omitted/`null`/`[]` denies nothing) gated per node via `deny_enabled` (default `false`) | Nodes keep denies off by default during rollout, enabling **per-node canary** denylist rollout without a cluster-wide cutover |
+| **Platform default DNS authorization** | Cubelet added node default DNS servers to a sandbox's `allow_out_v3` when domain or L7 domain rules were configured | Same on-demand gating as `v0.9.0`: UDP/TCP 53 is granted for effective IPv4 resolvers only when domain or L7 domain rules are configured (air-gapped and IP-only sandboxes do not open port 53) | Only explicit node defaults get automatic global DNS exceptions |
+| **Node-local `operator_allow_out`** | `common.operator_allow_out` accepted IPv4 CIDRs and merged them into each sandbox's `allow_out_v3` (preserving L7 precedence) | Supported on both fresh installs and upgrades; now also accepts `<ip>[/32]:<port>:tcp\|udp` and `<ip>[/32]:icmp`, still merged into sandbox `allow_out_v3` (preserving L7 precedence) | With enforcement on, operator targets also supply global `SKIP` entries; check overlapping CIDRs |
+| **Global denylist enforcement** | Relied on built-in private ranges or per-sandbox policies | Fresh installs enable `deny_enabled: true` with 14 IPv4 CIDRs | An upgraded file with no policy stays disabled with no CIDRs. Configure both fields on a canary |
 | **DNS learning server IP check** | Any reachable resolver could teach `allow_out_v3` | Fresh installs default `dns_learn_server_ip_check_enabled` to `true`. Upgrade with a missing key stages `false` | After upgrade the node keeps the previous learning path until an operator sets the key to `true` and verifies `dns_learn_ipchk` |
 
 ### Node-local `operator_allow_out` and sandbox DNS behavior
@@ -953,16 +954,16 @@ This release introduces a **node-local global egress denylist (`global_deny_out`
 #### 1. Node-local `operator_allow_out`
 
 - **Supported on fresh installs and upgrades**: Configure `common.operator_allow_out` in `Cubelet/dynamicconf/conf.yaml` (or via Helm `cubeNode.operatorAllowOut`). Accepts up to `512` IPv4 CIDRs or port-scoped targets (`<ip>[/32]:<port>:tcp|udp`, `<ip>[/32]:icmp`).
-- **When changes apply**: Cubelet reads the list at startup. An ordinary restart leaves existing `allow_out_v3` entries intact, including grants removed from the configuration. Cubelet merges the current list when creating a sandbox, updating its policy, or reinstalling it (for example, during legacy network-agent migration). These grants are not persisted as caller policy.
+- **When changes apply**: Cubelet hot-reloads the list. A reload or ordinary restart leaves existing `allow_out_v3` entries intact, including grants removed from the configuration. Cubelet merges the current list when creating a sandbox, updating its policy, or reinstalling it (for example, during legacy network-agent migration). These grants are not persisted as caller policy.
 - **L7 precedence and global deny interaction**:
   - Because `operator_allow_out` lives in sandbox `allow_out_v3`, CubeEgress L7 rules retain precedence (a conflicting TCP port rule on the same `(ip, port)` as an L7 rule yields to L7).
-  - Once `common.global_egress_policy.deny_enabled: true` is enabled on a node, `global_deny_out` overrides sandbox `allow_out_v3` (including `operator_allow_out`). Narrow `deny_out` so it does not cover IPv4 addresses that sandboxes must reach via `operator_allow_out`.
+  - With enforcement on, a more specific operator `SKIP` reaches sandbox policy; a matching global `DENY` of equal or greater specificity blocks it.
 
 #### 2. Sandbox DNS authorization (platform default and custom DNS)
 
 - Cubelet records each sandbox's effective IPv4 DNS servers (both platform `common.default_dns_servers` and explicitly requested custom resolvers) under `dnsAllowOutCIDRs` at creation time, and appends `<ip>:53:udp` and `<ip>:53:tcp` to sandbox `allow_out_v3` whenever the policy contains domain `allow_out` targets or L7 domain rules (including catch-all `*`). Pure offline (`allow_internet_access=false` with no domain rules) and IP-only sandboxes do not open port 53; IPv6 resolvers are skipped.
 - Grants are restricted to **UDP 53 and TCP 53 only**, leaving non-DNS ports on the resolver IP closed. If workloads also access other ports on that same IP (such as `80` or `443`), allow those ports explicitly via `operator_allow_out` or sandbox `allow_out`.
-- Because `global_deny_out` takes precedence over sandbox `allow_out_v3`, ensure `common.global_egress_policy.deny_out` does not cover required DNS resolver IPs when `deny_enabled: true`.
+- A custom resolver inside a denied range needs a global exception. A sandbox DNS grant alone cannot override `DENY`.
 
 ### Upgrade compatibility
 
@@ -970,7 +971,7 @@ This release introduces a **node-local global egress denylist (`global_deny_out`
 - **Compute-node kernel:** CubeEgress requires Linux kernel **≥ 5.4.259** on compute nodes. See [Egress Proxy · Host kernel](./security-proxy.md#host-kernel).
 - **Cubelet and CubeEgress together:** This release stores the L3 fallback verdict on `ingress_sessions` and CubeEgress reads only that map. CubeVS writes that map; CubeEgress only looks it up. Cubelet still pins `ingress_sessions` at `/sys/fs/bpf/ingress_sessions` and publishes a second pin of the same map at `/sys/fs/bpf/cube-egress/ingress_sessions`. CubeEgress mounts only that subdirectory; inside the container the pin is `/sys/fs/bpf/ingress_sessions`. On Kubernetes, apply the new chart and bump `images.nodeInit`, `images.cubelet`, and `images.cubeEgress` in the same compute-node upgrade so the subdirectory mount and node-init directory exist. Upgrade Cubelet and CubeEgress on the same node in the same change. A node that runs only one of the two new versions will not apply shared-IP L3 fallback. CubeEgress waits up to 10 seconds for the host export pin `/sys/fs/bpf/cube-egress/ingress_sessions` to appear. If the pin is still missing after that, named L7 rules keep serving, L3 fallback stays closed, and `/admin/v1/health` reports `fallback_ready: false`. When the pin later appears, worker 0 reloads nginx. After Cubelet recover re-attaches the TAP program, it converges leftover `/56` and `/48` L7 rows to `/58` and bumps `policy_version` only when that rewrite happened, so established L7 sessions restamp. Until that converge finishes, a leftover `/56` or `/48` L7 row can hide a shorter L3 allow during the `/56` fallback lookup. One-click `--mode=upgrade` replaces the CubeEgress start script with the rest of the node package. Operators do not install that file by hand.
 - **DNS in existing sandboxes:** An ordinary restart leaves the installed policy intact. Subsequent live policy replacements retain UDP/TCP 53 grants when domain rules are present, using the sandbox's recorded `dnsAllowOutCIDRs` (or falling back to the node's default DNS servers for legacy sandboxes created before `dnsAllowOutCIDRs` was persisted).
-- **Long-lived HostPort connections:** On `v0.9.0` and earlier, later traffic could rebuild a port-mapping session after idle expiry. The client must now open a new TCP connection, even with `global_deny_out` empty. For long idle periods, set the TCP keepalive idle time and probe interval below three hours and make sure the client can reconnect.
+- **Long-lived HostPort connections:** On `v0.9.0` and earlier, later traffic could rebuild a port-mapping session after idle expiry. The client must now open a new TCP connection, even with `global_egress` empty. For long idle periods, set the TCP keepalive idle time and probe interval below three hours and make sure the client can reconnect.
 
 ### Production upgrade plan (`v0.9.0` and earlier to the new release)
 
@@ -982,7 +983,7 @@ Follow a staged rollout in production: **inventory read-only -> roll compute nod
    - **Kubernetes (Helm)**: Back up the active release `values.yaml` and check `cubeNode.operatorAllowOut` plus `cubeNode.dns.sandbox.nameservers` (or `followNodeDns` and host `/etc/resolv.conf` when the list is empty).
    - **One-click / hybrid compute hosts**: Review `common.default_dns_servers` and `common.operator_allow_out` in `/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml`.
 2. **Design `deny_out` carefully**:
-   - Ensure `deny_out` covers sandbox hosts, cloud metadata (`169.254.169.254/32`), and control-plane subnets while excluding required DNS resolver IPs and any `operator_allow_out` / shared-service targets.
+   - Cover sandbox hosts, cloud metadata (`169.254.169.254/32`) and control-plane subnets. Review overlapping operator and node DNS exceptions, including private `nodeIP:hostPort` access.
    - Optionally narrow broad `operator_allow_out` CIDRs to `<ip>:<port>:tcp|udp` or `<ip>:icmp`.
 3. **Keep transition protection non-blocking**: Keep `common.global_egress_policy.deny_enabled: false` during rollout.
 
@@ -997,21 +998,21 @@ Start with **one or a small canary batch** of compute nodes before advancing rem
 2. **Custom builds**: Run `make -C CubeNet/cubevs gen` before compiling Cubelet to refresh both the embedded eBPF objects and Go bindings.
 3. **Batch verification gate**:
    - Node health: `cubeopscli node list --json` reports `ReportedReady=true` and `Healthy=true` for every node in the batch.
-   - Local maps: `sudo cubevsmapdump --map global_deny_out` reflects `common.global_egress_policy`, and `sudo cubevsmapdump --map dns_learn_ipchk` reflects `common.dns_learn_server_ip_check_enabled`, in `Cubelet/dynamicconf/conf.yaml`.
+   - Local maps: check `sudo cubevsmapdump --map global_egress` against the node deny, operator and DNS settings, and `sudo cubevsmapdump --map dns_learn_ipchk` against `common.dns_learn_server_ip_check_enabled`.
    - Functional smoke test: create a restricted (`allow_internet_access=False`) sandbox with domain rules on the upgraded batch to confirm DNS resolution, reachability of `operator_allow_out` targets, CubeEgress L7 proxying / credential injection, and recovered sandbox connectivity.
 
 #### Phase 2: Enable global deny protection node by node (canary rollout and rollback)
 
-1. **Back up `conf.yaml` and review `deny_out`**: Confirm that `common.global_egress_policy.deny_out` does not block the node's platform DNS or required `operator_allow_out` targets.
+1. **Back up `conf.yaml` and configure `deny_out`**: Add the intended CIDRs explicitly if absent. Review all operator and DNS exceptions before enabling enforcement.
 2. **Enable denies on one canary node first**:
    - Set `common.global_egress_policy.deny_enabled: true` in the canary node's `Cubelet/dynamicconf/conf.yaml`. For Kubernetes, edit the file under the host's toolbox directory. No Cubelet restart is needed.
-   - Verify active eBPF entries with `sudo cubevsmapdump --map global_deny_out`.
+   - Verify active eBPF entries with `sudo cubevsmapdump --map global_egress`.
 3. **Verify canary traffic before expanding**:
    - Verify sandboxes on the canary node are blocked from protected destinations (such as cloud metadata `169.254.169.254`, host IPs, or control-plane private CIDRs).
    - Verify platform DNS, public internet access, and `operator_allow_out` services remain reachable.
    - Roll `deny_enabled: true` out to the remaining compute nodes in batches.
 4. **Fast rollback**:
-   - Flip `common.global_egress_policy.deny_enabled` back to `false` (or restore the backed-up `Cubelet/dynamicconf/conf.yaml`) on affected nodes. Verify the rollback with `sudo cubevsmapdump --map global_deny_out`. No Cubelet restart is required.
+   - Flip `common.global_egress_policy.deny_enabled` back to `false` (or restore the backed-up `Cubelet/dynamicconf/conf.yaml`) on affected nodes. Verify the rollback with `sudo cubevsmapdump --map global_egress`. No Cubelet restart is required.
 
 #### Phase 3: Enable the DNS learning server IP check node by node
 

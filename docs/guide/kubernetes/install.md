@@ -183,11 +183,11 @@ The operator deploys one `cube-node` StatefulSet per compute node. **Pod network
 
 **Platform global egress policy and node allowlist**
 
-Helm does not configure the global denylist. Edit `common.global_egress_policy` in each compute node's `Cubelet/dynamicconf/conf.yaml`. New nodes default to enforcement off with 14 prefilled IPv4 CIDRs. Reusing the same toolbox hostPath preserves the existing policy.
+Helm does not set the denylist. Edit `common.global_egress_policy` in each compute node's `Cubelet/dynamicconf/conf.yaml`. Fresh nodes enable `deny_enabled: true` with 14 IPv4 CIDRs. Reusing a toolbox hostPath with an existing file preserves the entire block, including absence or `null` (disabled with no list) and omitted fields.
 
 Configure operator grants in `runtime-values.yaml`:
 
-- `cubeNode.operatorAllowOut: []` configures node-local `common.operator_allow_out` (IPv4 CIDRs or `<ip>[/32]:<port>:tcp|udp`, `<ip>[/32]:icmp`), layered into every sandbox's `allow_out_v3` without bypassing CubeEgress L7 or overriding `global_deny_out`.
+- `cubeNode.operatorAllowOut: []` configures `common.operator_allow_out` (IPv4 CIDRs, `<ip>[/32]:<port>:tcp|udp` or `<ip>[/32]:icmp`). When enforcement is on, these targets and explicit node IPv4 DNS servers (TCP/UDP 53) supply global `SKIP` entries. `SKIP` defers to sandbox policy. Operator grants merge into each sandbox's `allow_out_v3` at policy install/update without bypassing L7.
 
 The container applies the operator list at startup. See the [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy-and-node-allowlist) for complete examples.
 
@@ -411,7 +411,7 @@ More detail in the other docs in this directory:
 
 ## Next steps
 
-- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: Check that `deny_out` covers sandbox hosts and control-plane services but excludes required DNS and shared services. Set `deny_enabled: true` on a canary first. If new nodes require enforcement, verify `sudo cubevsmapdump --map global_deny_out` before allowing scheduling. New nodes use packaged `dns_learn_server_ip_check_enabled: true`; see the same page for DNS learning semantics.
+- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: Before scheduling, run `sudo cubevsmapdump --map global_egress` on each new node. Check that hosts and control-plane services are protected and that only intended exceptions apply. Private host ports may need an explicit operator port exception. Fresh nodes use `dns_learn_server_ip_check_enabled: true`.
 - [Kubernetes Deployment Overview](./index.md)
 - [Architecture](./architecture.md)
 - [Upgrade](./upgrade.md)

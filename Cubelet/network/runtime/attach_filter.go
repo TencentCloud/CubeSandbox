@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
@@ -84,9 +85,21 @@ func (s *NetworkController) releaseUnattachedTap(owner string, tap *tapDevice, e
 func (s *NetworkController) startAsyncAttachFilters() {
 	ifindexes := s.recoveredFilterIfindexes()
 	if len(ifindexes) == 0 {
+		s.unpinLegacyGlobalDenyOut()
 		return
 	}
 	go s.attachRecoveredFilters(ifindexes)
+}
+
+// Active TAPs attach synchronously in recover. Retire the old pin only
+// after all remaining TAPs have also switched to the new program.
+func (s *NetworkController) unpinLegacyGlobalDenyOut() {
+	if !s.initialGlobalEgressSynced {
+		return
+	}
+	if err := s.cubevsAdapter.UnpinLegacyGlobalDenyOut(); err != nil {
+		CubeLog.WithContext(context.Background()).Warnf("unpin legacy global_deny_out: %v", err)
+	}
 }
 
 func (s *NetworkController) recoveredFilterIfindexes() []int {
@@ -113,14 +126,17 @@ func (s *NetworkController) attachRecoveredFilters(ifindexes []int) {
 	logger.Infof("network runtime async AttachFilter start: count=%d concurrency=%d",
 		len(ifindexes), recoverAttachFilterConcurrency)
 	start := time.Now()
-	s.attachFiltersWithLimit(ifindexes)
+	if s.attachFiltersWithLimit(ifindexes) {
+		s.unpinLegacyGlobalDenyOut()
+	}
 	logger.Infof("network runtime async AttachFilter done: count=%d elapsed=%s",
 		len(ifindexes), time.Since(start))
 }
 
-func (s *NetworkController) attachFiltersWithLimit(ifindexes []int) {
+func (s *NetworkController) attachFiltersWithLimit(ifindexes []int) bool {
 	sem := make(chan struct{}, recoverAttachFilterConcurrency)
 	var wg sync.WaitGroup
+	var failed atomic.Bool
 	for _, ifindex := range ifindexes {
 		sem <- struct{}{}
 		wg.Add(1)
@@ -128,6 +144,7 @@ func (s *NetworkController) attachFiltersWithLimit(ifindexes []int) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			if err := s.ensureAttachFilter(ifindex); err != nil {
+				failed.Store(true)
 				CubeLog.WithContext(context.Background()).Warnf(
 					"network runtime async AttachFilter failed: ifindex=%d err=%v",
 					ifindex, err,
@@ -136,4 +153,5 @@ func (s *NetworkController) attachFiltersWithLimit(ifindexes []int) {
 		}(ifindex)
 	}
 	wg.Wait()
+	return !failed.Load()
 }

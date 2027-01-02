@@ -706,7 +706,8 @@ func TestLegacyStateScannerReadsLegacyStateWithoutWritingSuccess(t *testing.T) {
 
 func TestStartupRecoverRestoresLegacyStateAfterReplayAndDeletesLegacyFile(t *testing.T) {
 	controller := newRecoverTestController(t)
-	controller.cfg.OperatorAllowOut = []string{"10.20.0.5:443:tcp"}
+	const grant = "10.20.0.5:443:tcp"
+	controller.operatorAllowOut = func() []string { return []string{grant} }
 	oldDir := t.TempDir()
 	controller.legacyStateDir = oldDir
 	legacyPath := filepath.Join(oldDir, "legacy-sandbox.json")
@@ -744,7 +745,7 @@ func TestStartupRecoverRestoresLegacyStateAfterReplayAndDeletesLegacyFile(t *tes
 		t.Fatalf("legacy restore convergedAndBumped = %#v, want [%d]", adapter.convergedAndBumped, state.TapIfIndex)
 	}
 	// Unlike ordinary startup, legacy migration reinstalls the entire policy.
-	if allow := adapter.installedPolicies[0].AllowOut; allow == nil || !slices.Contains(*allow, controller.cfg.OperatorAllowOut[0]) {
+	if allow := adapter.installedPolicies[0].AllowOut; allow == nil || !slices.Contains(*allow, grant) {
 		t.Fatalf("legacy migration missing current operator grant: %v", allow)
 	}
 	if len(adapter.deletePortMappings) != 1 || adapter.deletePortMappings[0].HostPort != 20081 {

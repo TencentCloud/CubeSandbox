@@ -40,7 +40,10 @@ func (s *NetworkController) watchNodeNetworkConfig(ctx context.Context, interval
 }
 
 func (s *NetworkController) syncInitialGlobalEgressPolicy(policy cubeletconfig.ResolvedGlobalEgressPolicy) error {
-	if err := s.syncGlobalEgressPolicy(policy); err != nil && policy.DenyEnabled {
+	err := s.syncGlobalEgressPolicy(policy)
+	// A disabled policy can start after a failed sync, but must keep the old pin.
+	s.initialGlobalEgressSynced = err == nil
+	if err != nil && policy.DenyEnabled {
 		return fmt.Errorf("sync initial global egress policy: %w", err)
 	}
 	return nil
@@ -50,6 +53,9 @@ func (s *NetworkController) syncGlobalEgressPolicy(policy cubeletconfig.Resolved
 	opts := cubevs.GlobalEgressPolicyOptions{}
 	if policy.DenyEnabled {
 		opts.DenyOut = policy.Spec.DenyOut
+		// Only node defaults are trusted here, never per-sandbox resolvers.
+		// Append to the freshly expanded DNS list, not the shared config.
+		opts.SkipOut = append(ResolverAllowOutTargets(policy.DefaultDNSServers), policy.OperatorAllowOut...)
 	}
 	// CubeVS diffs the actual map, so an unchanged config still repairs drift
 	// and partial writes without rewriting entries that already match.

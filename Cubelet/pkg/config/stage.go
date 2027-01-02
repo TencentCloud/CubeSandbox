@@ -31,11 +31,13 @@ const (
 type preserveRule struct {
 	path            []string
 	strategy        mergeStrategy
+	preserveAbsence bool
 	missingFallback func() *yaml.Node
 }
 
 var defaultPreserveRules = []preserveRule{
-	{path: []string{"common", "global_egress_policy"}, strategy: preserveVerbatim},
+	// Only fresh installs inherit the packaged switch and denylist.
+	{path: []string{"common", "global_egress_policy"}, strategy: preserveVerbatim, preserveAbsence: true},
 	{path: []string{"common", "default_dns_servers"}, strategy: preserveVerbatim},
 	{path: []string{"common", "operator_allow_out"}, strategy: preserveVerbatim},
 	{path: []string{"common", "default_liveness_probe"}, strategy: preserveVerbatim},
@@ -156,14 +158,21 @@ func applyPreserveRules(stagedRoot, installedRoot *yaml.Node, rules []preserveRu
 			} else if rule.missingFallback != nil {
 				val = rule.missingFallback()
 			}
-			if val == nil {
-				continue
-			}
 			parent := stagedRoot
 			for _, k := range rule.path[:len(rule.path)-1] {
 				parent = lookupMappingValue(parent, k)
 			}
-			replaceNodeValue(ensureMappingValue(parent, rule.path[len(rule.path)-1]), val)
+			key := rule.path[len(rule.path)-1]
+			if val != nil {
+				replaceNodeValue(ensureMappingValue(parent, key), val)
+			} else if rule.preserveAbsence {
+				for i := 0; i < len(parent.Content); i += 2 {
+					if parent.Content[i].Value == key {
+						parent.Content = append(parent.Content[:i], parent.Content[i+2:]...)
+						break
+					}
+				}
+			}
 		case preserveDeepMerge:
 			if !found || isNullNode(src) {
 				continue

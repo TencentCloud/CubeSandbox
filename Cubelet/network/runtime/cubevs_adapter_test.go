@@ -42,6 +42,7 @@ type fakeCubeVSAdapter struct {
 	attachMaxInFlight      int
 	syncGlobalPolicyErr    error
 	syncedGlobalPolicies   []cubevs.GlobalEgressPolicyOptions
+	legacyDenyUnpins       int
 	globalPolicySynced     chan struct{}
 	syncDNSLearnErr        error
 	syncedDNSLearnChecks   []bool
@@ -256,12 +257,18 @@ func (f *fakeCubeVSAdapter) DeletePortMappingsByIfindex(ifindex uint32) error {
 func (f *fakeCubeVSAdapter) SyncGlobalEgressPolicy(opts cubevs.GlobalEgressPolicyOptions) error {
 	f.syncedGlobalPolicies = append(f.syncedGlobalPolicies, cubevs.GlobalEgressPolicyOptions{
 		DenyOut: append([]string(nil), opts.DenyOut...),
+		SkipOut: append([]string(nil), opts.SkipOut...),
 	})
 	select {
 	case f.globalPolicySynced <- struct{}{}:
 	default:
 	}
 	return f.syncGlobalPolicyErr
+}
+
+func (f *fakeCubeVSAdapter) UnpinLegacyGlobalDenyOut() error {
+	f.legacyDenyUnpins++
+	return nil
 }
 
 func (f *fakeCubeVSAdapter) SyncDNSLearnServerIPCheck(enabled bool) error {

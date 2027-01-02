@@ -1643,8 +1643,7 @@ test_cubelet_config_staging_wiring() {
 }
 
 # The config package tests exercise the real packaged YAML. Here verify that
-# one-click passes --installed only on upgrade (when an existing conf.yaml is
-# present), while install resets to the packaged defaults.
+# one-click always passes --installed on upgrade, while install resets defaults.
 test_cubelet_config_staging() (
   local package="${TMP_DIR}/gep-pkg" old="${TMP_DIR}/gep-old"
   local config=Cubelet/dynamicconf/conf.yaml
@@ -1657,7 +1656,7 @@ set -eu
 shift 3
 case "$#" in
   0) [[ "${EXPECT_INSTALLED}" == "0" ]] || exit 1 ;;
-  1) [[ "${EXPECT_INSTALLED}" == "1" && "$1" == "--installed=${EXPECTED_OLD}" ]] || exit 1 ;;
+  1) [[ "${EXPECT_INSTALLED}" == "1" && "$1" == "--installed=${EXPECTED_OLD}" && -f "${EXPECTED_OLD}" ]] || exit 1 ;;
   *) exit 1 ;;
 esac
 EOF
@@ -1666,7 +1665,9 @@ EOF
 
   EXPECT_INSTALLED=0 stage_cubelet_config install "${TMP_DIR}/new" "${package}"
   EXPECT_INSTALLED=0 stage_cubelet_config install "${old}" "${package}"
-  EXPECT_INSTALLED=0 stage_cubelet_config upgrade "${TMP_DIR}/new" "${package}"
+  if EXPECT_INSTALLED=0 stage_cubelet_config upgrade "${TMP_DIR}/new" "${package}"; then
+    fail "upgrade without conf.yaml silently adopted fresh defaults"
+  fi
   EXPECT_INSTALLED=1 stage_cubelet_config upgrade "${old}" "${package}"
 
   if EXPECT_INSTALLED=1 stage_cubelet_config install "${old}" "${package}"; then

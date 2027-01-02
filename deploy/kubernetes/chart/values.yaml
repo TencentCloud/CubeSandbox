@@ -852,7 +852,11 @@ cubeNode:
   # Cubelet/dynamicconf/conf.yaml and layered into every sandbox's allow_out_v3.
   # Accepts IPv4 CIDRs (e.g. "10.200.0.0/24") and port-scoped IPv4 targets
   # ("<ip>[/32]:<port>:tcp|udp", "<ip>[/32]:icmp"). Preserves CubeEgress L7
-  # precedence and does NOT override global_deny_out.
+  # precedence. With global enforcement on (fresh installs: 14 denied CIDRs),
+  # these entries also produce global_egress SKIP exceptions. Longest prefix
+  # wins; DENY wins identical keys. SKIP only defers to sandbox policy.
+  # Reload updates global exceptions; update or recreate existing sandboxes
+  # to refresh their grants.
   # Keep the desired list in your upgrade values; [] clears it.
   operatorAllowOut: []
   enabled: true

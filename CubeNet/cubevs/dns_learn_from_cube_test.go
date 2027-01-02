@@ -48,6 +48,21 @@ func TestFromCubeDNSLearnServerIPCheck(t *testing.T) {
 			t.Fatal("unauthorized resolver must not write dns_query_track")
 		}
 	})
+
+	t.Run("only UDP skip permits tracking and NAT of authorized queries", func(t *testing.T) {
+		setDNSLearnSwitch(t, env, true)
+		attachResolverAllow(t, env, lpmKeyV3{Prefixlen: 56, IP: resolver, Port: htons(53), Proto: ipprotoUDP}, netPolicyValueV3{KeyPrefixlen: 56})
+		clearDNSQueryTrack(t, env)
+		deny := []string{dnsLearnResolverIP + "/32"}
+		env.setGlobalPolicy(t, deny, dnsLearnResolverIP+":53:tcp")
+		if ret, _ := env.runFromCubeRaw(t, query); ret != 2 || dnsQueryTracked(t, env, resolver) {
+			t.Fatal("TCP exception allowed a UDP query or tracking")
+		}
+		env.setGlobalPolicy(t, deny, dnsLearnResolverIP+":53:udp")
+		if ret := env.runUDPFromCube(t, query); ret != tcActRedirectRet || !dnsQueryTracked(t, env, resolver) {
+			t.Fatalf("authorized UDP exception: ret=%d, want redirect and tracking", ret)
+		}
+	})
 }
 
 func setDNSLearnMvmMeta(t *testing.T, env *portmapTestEnv) {

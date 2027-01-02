@@ -124,10 +124,10 @@ The suite still requires a ready `CUBE_TEMPLATE_ID` for preflight.
   requires that static `(resolver, 53, UDP)` `/56` grant; a `/32` allow
   restores UDP/53 without authorizing learning. See
   [network policy](../../../docs/guide/network-policy.md#platform-global-egress-policy).
-- Choose probe destinations (including resolved IPs) outside node-local
-  `operator_allow_out` and any enabled `global_deny_out` ranges so node policy
-  does not override the expected sandbox verdict. Enabled `global_deny_out`
-  overrides sandbox allows, and `operator_allow_out` overrides sandbox denies.
+- Choose probe destinations (including resolved IPs) outside `operator_allow_out`
+  and globally denied ranges. Check `sudo cubevsmapdump --map global_egress`:
+  `deny` blocks sandbox grants; `skip` defers to sandbox policy. Operator grants
+  in `allow_out_v3` can also change an expected sandbox denial.
 - IP protocol isolation tests bind TCP and UDP to the same ephemeral port
   on the test host, independent of DNS grants. Set `SDK_E2E_NODE_IP` to a
   local address if the default route's source address is unsuitable. The fixture

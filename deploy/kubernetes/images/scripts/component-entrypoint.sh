@@ -325,7 +325,8 @@ atomic_replace_dir() {
   fi
 
   # Merge node-local Cubelet settings before either promotion path replaces conf.yaml.
-  if [[ "${dst}" == "${TOOLBOX_ROOT}/Cubelet" && -f "${dst}/dynamicconf/conf.yaml" ]]; then
+  # An installed binary without its config must not receive fresh policy defaults.
+  if [[ "${dst}" == "${TOOLBOX_ROOT}/Cubelet" && ( -f "${dst}/dynamicconf/conf.yaml" || -f "${dst}/bin/cubelet" ) ]]; then
     chmod +x "${new}/bin/cubecli" 2>/dev/null || true
     if ! "${new}/bin/cubecli" config stage \
       --staged="${new}/dynamicconf/conf.yaml" --installed="${dst}/dynamicconf/conf.yaml" \

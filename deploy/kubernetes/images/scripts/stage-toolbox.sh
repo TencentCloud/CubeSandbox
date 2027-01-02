@@ -55,7 +55,8 @@ cubelet="${HOST_TOOLBOX_ROOT}/Cubelet"
 if [[ ! -e "${cubelet}" && -d "${cubelet}.legacy" ]]; then
   mv "${cubelet}.legacy" "${cubelet}"
 fi
-if [[ -f "${cubelet}/dynamicconf/conf.yaml" ]]; then
+# Fail staging if an existing installation lost its config.
+if [[ -f "${cubelet}/dynamicconf/conf.yaml" || -f "${cubelet}/bin/cubelet" ]]; then
   rm -rf "${cubelet}.new" "${cubelet}.legacy"
   cp -a "${IMAGE_TOOLBOX_ROOT}/Cubelet" "${cubelet}.new"
   chmod +x "${cubelet}.new/bin/cubecli" 2>/dev/null || true
