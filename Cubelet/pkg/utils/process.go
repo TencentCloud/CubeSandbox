@@ -42,7 +42,7 @@ const (
 	// LivenessGone means the pid is absent, a zombie with no thread left, or
 	// belongs to a different incarnation than the one recorded.
 	LivenessGone
-	// LivenessAlive means the recorded incarnation is still running.
+	// LivenessAlive means the recorded incarnation still has a thread left.
 	LivenessAlive
 )
 
@@ -101,7 +101,8 @@ func ReadProcessIdentityAt(procRoot string, pid int) (ProcessIdentity, error) {
 // A zero StartTime means the caller never captured one (e.g. a record written
 // by an older version). We cannot prove identity in that case, so a live pid
 // is reported as LivenessUnknown rather than LivenessAlive — the caller has to
-// decide, and the safe decision is to refuse.
+// decide, and the safe decision is to refuse. The same goes for a zombie with
+// threads left.
 func (id ProcessIdentity) Status() Liveness {
 	if id.Pid <= 1 {
 		return LivenessGone
