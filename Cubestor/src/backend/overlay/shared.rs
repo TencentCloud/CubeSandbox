@@ -1050,6 +1050,7 @@ struct VolumeHeaderIdentity {
 struct VolSlot {
     fd: Arc<OwnedFd>,
     epoch: u64,
+    last_remount_epoch: u64,
     mount_gen: u64,
     dev: u64,
     ino: u64,
@@ -1067,9 +1068,13 @@ pub struct DirectoryVolume {
     name: String,
     reopen_flags: i32,
     slot: RwLock<VolSlot>,
+    reopen_lock: Mutex<()>,
     mount_gen: AtomicU64,
     exclusive: AtomicBool,
+    lock_lost: AtomicBool,
     identity: RwLock<Option<VolumeHeaderIdentity>>,
+    #[cfg(test)]
+    reopen_attempts: AtomicU64,
 }
 
 impl DirectoryShared {
@@ -1117,13 +1122,18 @@ impl DirectoryShared {
             slot: RwLock::new(VolSlot {
                 fd: Arc::new(fd),
                 epoch: 1,
+                last_remount_epoch: 0,
                 mount_gen: dir_snap.mount_gen,
                 dev: st.st_dev,
                 ino: st.st_ino,
             }),
+            reopen_lock: Mutex::new(()),
             mount_gen: AtomicU64::new(dir_snap.mount_gen),
             exclusive: AtomicBool::new(false),
+            lock_lost: AtomicBool::new(false),
             identity: RwLock::new(None),
+            #[cfg(test)]
+            reopen_attempts: AtomicU64::new(0),
         })
     }
 }
@@ -1598,35 +1608,48 @@ fn run_volume_retry_loop<H, T>(
     }
 }
 
+fn flock_retry_eintr(fd: RawFd, op: i32) -> io::Result<()> {
+    loop {
+        // SAFETY: `fd` is a live open file descriptor owned by the caller.
+        if unsafe { libc::flock(fd, op) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn is_flock_would_block(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EAGAIN)
+}
+
 impl DirectoryVolume {
     fn current(&self) -> (Arc<OwnedFd>, u64, u64) {
         let slot = read_unpoison(&self.slot);
         (Arc::clone(&slot.fd), slot.epoch, slot.mount_gen)
     }
 
-    pub fn as_raw_fd(&self) -> RawFd {
-        self.current().0.as_raw_fd()
-    }
-
-    pub fn into_fd(self) -> OwnedFd {
-        let path = self.mount.path.join(&self.name);
-        let flags = self.reopen_flags;
+    /// Consume this volume and return an exclusively owned file descriptor,
+    /// duplicating with `FD_CLOEXEC` if another handle still references the
+    /// current slot descriptor.
+    pub fn into_fd(self) -> io::Result<OwnedFd> {
         let slot = self
             .slot
             .into_inner()
             .unwrap_or_else(|err| err.into_inner());
         match Arc::try_unwrap(slot.fd) {
-            Ok(owned) => owned,
+            Ok(owned) => Ok(owned),
             Err(shared) => {
-                let dup = unsafe { libc::dup(shared.as_raw_fd()) };
+                // SAFETY: `shared` holds a live open file descriptor.
+                let dup = unsafe { libc::fcntl(shared.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
                 if dup < 0 {
-                    open_path(&path, flags, 0).unwrap_or_else(|_| {
-                        panic!("dup shared volume fd");
-                    })
-                } else {
-                    // SAFETY: `dup >= 0` is a new descriptor exclusively owned here.
-                    unsafe { OwnedFd::from_raw_fd(dup) }
+                    return Err(io::Error::last_os_error());
                 }
+                // SAFETY: `dup >= 0` is a freshly duplicated descriptor exclusively owned here.
+                Ok(unsafe { OwnedFd::from_raw_fd(dup) })
             }
         }
     }
@@ -1688,7 +1711,24 @@ impl DirectoryVolume {
         seen_epoch: u64,
         force_dir_probe: bool,
         replace_same_mount_fd: bool,
+        allow_lock_lost: bool,
     ) -> VolumeReopenResult {
+        let _reopen_guard = lock_unpoison(&self.reopen_lock);
+        if !allow_lock_lost && self.lock_lost.load(Ordering::Acquire) {
+            return VolumeReopenResult::Fatal(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        let (expected_dev, expected_ino, prev_mount_gen, old_fd) = {
+            let slot = read_unpoison(&self.slot);
+            if slot.epoch != seen_epoch {
+                return if slot.last_remount_epoch > seen_epoch {
+                    VolumeReopenResult::ReopenedRemount
+                } else {
+                    VolumeReopenResult::ReopenedSameMount
+                };
+            }
+            (slot.dev, slot.ino, slot.mount_gen, Arc::clone(&slot.fd))
+        };
+
         let cur_dir = self.mount.current_dir();
         let dir_snap = match self.mount.refresh_dir(cur_dir.epoch, force_dir_probe) {
             Ok(snap) => snap,
@@ -1696,6 +1736,9 @@ impl DirectoryVolume {
             Err(RefreshError::Transient(err)) => return VolumeReopenResult::WaitTransient(err),
             Err(RefreshError::Fatal(err)) => return VolumeReopenResult::Fatal(err),
         };
+
+        #[cfg(test)]
+        self.reopen_attempts.fetch_add(1, Ordering::AcqRel);
 
         let opened = match openat_fd(dir_snap.fd.as_raw_fd(), &self.name, self.reopen_flags, 0) {
             Ok(fd) => fd,
@@ -1720,10 +1763,6 @@ impl DirectoryVolume {
             return VolumeReopenResult::Fatal(err);
         }
 
-        let (expected_dev, expected_ino, prev_mount_gen) = {
-            let slot = read_unpoison(&self.slot);
-            (slot.dev, slot.ino, slot.mount_gen)
-        };
         let remounted = dir_snap.mount_gen != prev_mount_gen;
         if remounted {
             // FUSE filesystems (and remounted object-backed FUSE mounts) may
@@ -1748,33 +1787,62 @@ impl DirectoryVolume {
             }
         }
 
-        let mut slot = write_unpoison(&self.slot);
-        if slot.epoch != seen_epoch {
-            return if remounted {
-                VolumeReopenResult::ReopenedRemount
-            } else {
-                VolumeReopenResult::ReopenedSameMount
-            };
-        }
+        // Transfer advisory flock outside the `slot` write lock (serialized by
+        // `reopen_lock`) and strictly non-blocking so lock contention can never
+        // stall concurrent `with_vol_fd` readers.
         if self.exclusive.load(Ordering::Acquire) {
-            let old = slot.fd.as_raw_fd();
-            // flock is per open file description and does not follow the new fd.
-            let _ = unsafe { libc::flock(old, libc::LOCK_UN) };
-            if unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                let err = io::Error::last_os_error();
-                let _ = unsafe { libc::flock(old, libc::LOCK_EX) };
-                if is_transient_io(&err) {
+            if let Err(err) = flock_retry_eintr(opened.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) {
+                if is_flock_would_block(&err) {
+                    // `old_fd` may still hold the exclusive lock on the same
+                    // open file description's inode; release it and retry
+                    // immediately without blocking.
+                    let _ = flock_retry_eintr(old_fd.as_raw_fd(), libc::LOCK_UN);
+                    if let Err(retry_err) =
+                        flock_retry_eintr(opened.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+                    {
+                        // Best-effort non-blocking rollback on `old_fd`; if that
+                        // fails too, mark the handle as lock-lost so subsequent
+                        // ops fail closed instead of running unlocked.
+                        if flock_retry_eintr(old_fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+                            .is_err()
+                        {
+                            self.exclusive.store(false, Ordering::Release);
+                            self.lock_lost.store(true, Ordering::Release);
+                            observe::warn(format_args!(
+                                "shared volume {} lost exclusive flock during reopen ({})",
+                                self.name, retry_err
+                            ));
+                        }
+                        if !is_flock_would_block(&retry_err) && is_transient_io(&retry_err) {
+                            return self.classify_volume_transient(retry_err);
+                        }
+                        return VolumeReopenResult::Fatal(retry_err);
+                    }
+                } else if is_transient_io(&err) {
                     return self.classify_volume_transient(err);
+                } else {
+                    return VolumeReopenResult::Fatal(err);
                 }
-                return VolumeReopenResult::Fatal(err);
             }
         }
-        slot.fd = Arc::new(opened);
-        slot.epoch = slot.epoch.wrapping_add(1);
-        slot.mount_gen = dir_snap.mount_gen;
-        slot.dev = st.st_dev as u64;
-        slot.ino = st.st_ino as u64;
-        self.mount_gen.store(dir_snap.mount_gen, Ordering::Release);
+
+        let prev_fd = {
+            let mut slot = write_unpoison(&self.slot);
+            debug_assert_eq!(slot.epoch, seen_epoch);
+            let prev = std::mem::replace(&mut slot.fd, Arc::new(opened));
+            slot.epoch = slot.epoch.wrapping_add(1);
+            if remounted {
+                slot.last_remount_epoch = slot.epoch;
+            }
+            slot.mount_gen = dir_snap.mount_gen;
+            slot.dev = st.st_dev as u64;
+            slot.ino = st.st_ino as u64;
+            self.mount_gen.store(dir_snap.mount_gen, Ordering::Release);
+            prev
+        };
+        drop(prev_fd);
+        drop(old_fd);
+
         if remounted {
             VolumeReopenResult::ReopenedRemount
         } else {
@@ -1789,6 +1857,18 @@ impl DirectoryVolume {
     fn with_vol_fd_with_deadline<T>(
         &self,
         deadline: Option<Instant>,
+        op: impl FnMut(RawFd) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.lock_lost.load(Ordering::Acquire) {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        self.with_vol_fd_with_deadline_unchecked(deadline, false, op)
+    }
+
+    fn with_vol_fd_with_deadline_unchecked<T>(
+        &self,
+        deadline: Option<Instant>,
+        allow_lock_lost: bool,
         mut op: impl FnMut(RawFd) -> io::Result<T>,
     ) -> io::Result<T> {
         run_volume_retry_loop(
@@ -1801,7 +1881,12 @@ impl DirectoryVolume {
                 (fd, epoch, vol_mount_gen != self.mount.current_mount_gen())
             },
             |epoch, force_dir_probe, replace_same_mount_fd| {
-                self.try_reopen(epoch, force_dir_probe, replace_same_mount_fd)
+                self.try_reopen(
+                    epoch,
+                    force_dir_probe,
+                    replace_same_mount_fd,
+                    allow_lock_lost,
+                )
             },
             |fd| op(fd.as_raw_fd()),
         )
@@ -1841,30 +1926,40 @@ impl DirectoryVolume {
         } else {
             libc::LOCK_EX
         };
-        let acquired = self.with_vol_fd(|fd| {
-            if unsafe { libc::flock(fd, flags) } == 0 {
-                return Ok(true);
-            }
-            let err = io::Error::last_os_error();
-            if nonblock && err.raw_os_error() == Some(libc::EAGAIN) {
-                return Ok(false);
-            }
-            Err(err)
-        })?;
+        let acquired = self.with_vol_fd_with_deadline_unchecked(
+            self.mount.policy.effective_deadline(),
+            true,
+            |fd| {
+                if unsafe { libc::flock(fd, flags) } == 0 {
+                    return Ok(true);
+                }
+                let err = io::Error::last_os_error();
+                if nonblock && err.raw_os_error() == Some(libc::EAGAIN) {
+                    return Ok(false);
+                }
+                Err(err)
+            },
+        )?;
         if acquired {
             self.exclusive.store(true, Ordering::Release);
+            self.lock_lost.store(false, Ordering::Release);
         }
         Ok(acquired)
     }
 
     fn unlock_inner(&self) -> io::Result<()> {
         self.exclusive.store(false, Ordering::Release);
-        self.with_vol_fd(|fd| {
-            if unsafe { libc::flock(fd, libc::LOCK_UN) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        })
+        self.lock_lost.store(false, Ordering::Release);
+        self.with_vol_fd_with_deadline_unchecked(
+            self.mount.policy.effective_deadline(),
+            true,
+            |fd| {
+                if unsafe { libc::flock(fd, libc::LOCK_UN) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            },
+        )
     }
 
     #[cfg(test)]
@@ -1872,6 +1967,7 @@ impl DirectoryVolume {
         // `O_PATH` is a live descriptor whose `pread` returns `EBADF`.
         let path = self.mount.path.join(&self.name);
         let fd = open_path(&path, libc::O_PATH | libc::O_CLOEXEC, 0)?;
+        let _reopen_guard = lock_unpoison(&self.reopen_lock);
         let mut slot = write_unpoison(&self.slot);
         slot.fd = Arc::new(fd);
         slot.epoch = slot.epoch.wrapping_add(1);
@@ -3427,6 +3523,249 @@ mod tests {
         );
         let d = explicit.control_plane_deadline().unwrap();
         assert!(d.saturating_duration_since(Instant::now()) > Duration::from_secs(20));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_invalidation_wave_reopens_once() {
+        use std::sync::{mpsc, Barrier};
+
+        const WORKERS: usize = 8;
+        let dir = temp_dir("reopen-dedup-wave");
+        let payload = b"single-reopen-wave";
+        std::fs::write(dir.join("vol"), payload).unwrap();
+        let store = DirectoryShared::open(&dir).unwrap();
+        let volume = Arc::new(
+            store
+                .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
+                .unwrap(),
+        );
+
+        for wave in 1..=2u64 {
+            volume.poison().unwrap();
+            let barrier = Arc::new(Barrier::new(WORKERS));
+            let (tx, rx) = mpsc::channel();
+            let mut handles = Vec::with_capacity(WORKERS);
+            for _ in 0..WORKERS {
+                let vol = Arc::clone(&volume);
+                let barrier = Arc::clone(&barrier);
+                let tx = tx.clone();
+                handles.push(thread::spawn(move || {
+                    barrier.wait();
+                    let mut buf = vec![0u8; payload.len()];
+                    let res = volume_read(vol.as_ref(), 0, &mut buf).map(|()| buf);
+                    let _ = tx.send(res);
+                }));
+            }
+            drop(tx);
+
+            for _ in 0..WORKERS {
+                let got = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("worker timed out during reopen wave")
+                    .expect("worker read failed");
+                assert_eq!(got.as_slice(), payload);
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(
+                volume.reopen_attempts.load(Ordering::Acquire),
+                wave,
+                "expected exactly one reopen per invalidation wave"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_flock_contention_does_not_block_reopen_or_with_fd_readers() {
+        use std::sync::{mpsc, Barrier};
+
+        let dir = temp_dir("flock-contention");
+        let path = dir.join("vol");
+        std::fs::write(&path, b"flock-contention").unwrap();
+        let store = DirectoryShared::open(&dir).unwrap();
+        let volume = Arc::new(
+            store
+                .open_file("vol", libc::O_RDWR | libc::O_CLOEXEC, 0)
+                .unwrap(),
+        );
+        assert!(volume.lock_exclusive(true).unwrap());
+
+        // 1. Same-mount self-lock handoff: `old_fd` holds LOCK_EX; `try_reopen`
+        //    unlocks `old_fd` on EAGAIN and immediately re-acquires LOCK_EX | LOCK_NB.
+        let (_, epoch_before, _) = volume.current();
+        assert!(matches!(
+            volume.try_reopen(epoch_before, false, true, false),
+            VolumeReopenResult::ReopenedSameMount
+        ));
+        let probe = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
+        assert!(is_flock_would_block(
+            &flock_retry_eintr(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap_err()
+        ));
+        drop(probe);
+
+        // 2. External holder acquires LOCK_EX while our slot FD is poisoned
+        //    (simulating FUSE restart where the old FD lost its kernel flock).
+        volume.poison().unwrap();
+        let external = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
+        flock_retry_eintr(external.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap();
+
+        let barrier = Arc::new(Barrier::new(3));
+        let (reopen_tx, reopen_rx) = mpsc::channel();
+        let (reader_tx, reader_rx) = mpsc::channel();
+
+        let vol_reopen = Arc::clone(&volume);
+        let b_reopen = Arc::clone(&barrier);
+        let reopen_thread = thread::spawn(move || {
+            b_reopen.wait();
+            let res = vol_reopen.write_at(0, b"should-not-block");
+            let _ = reopen_tx.send(res);
+        });
+
+        let vol_reader = Arc::clone(&volume);
+        let b_reader = Arc::clone(&barrier);
+        let reader_thread = thread::spawn(move || {
+            b_reader.wait();
+            for _ in 0..32 {
+                // `fstat_fd` works on `O_PATH` as well as normal FDs, proving
+                // `with_vol_fd` readers are never stalled on `slot` write lock.
+                // If `reopen_thread` already marked `lock_lost`, `EBUSY` is also
+                // non-blocking and valid.
+                match vol_reader.with_vol_fd(fstat_fd) {
+                    Ok(st) => assert_eq!(st.st_size as usize, b"flock-contention".len()),
+                    Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            let _ = reader_tx.send(Ok::<(), io::Error>(()));
+            Ok::<(), io::Error>(())
+        });
+
+        barrier.wait();
+
+        let reopen_err = reopen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reopen blocked under external flock contention")
+            .unwrap_err();
+        assert!(
+            is_flock_would_block(&reopen_err),
+            "expected EAGAIN/EWOULDBLOCK, got {reopen_err}"
+        );
+        reader_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("with_vol_fd reader blocked during contended reopen")
+            .unwrap();
+
+        reopen_thread.join().unwrap();
+        reader_thread.join().unwrap().unwrap();
+
+        // 3. After a failed rollback, data-plane ops must fail closed with EBUSY
+        //    until the caller explicitly re-acquires the exclusive lock.
+        drop(external);
+        let lost_err = volume.write_at(0, b"must-fail-closed").unwrap_err();
+        assert_eq!(lost_err.raw_os_error(), Some(libc::EBUSY));
+
+        assert!(volume.lock_exclusive(true).unwrap());
+        volume.write_at(0, b"recovered-locked").unwrap();
+        let probe2 = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
+        assert!(is_flock_would_block(
+            &flock_retry_eintr(probe2.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).unwrap_err()
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deduped_reopen_preserves_remount_vs_same_mount_classification() {
+        let dir = temp_dir("reopen-remount-class");
+        let payload = b"remount-classification";
+        std::fs::write(dir.join("vol"), payload).unwrap();
+        let store = DirectoryShared::open(&dir).unwrap();
+        let volume = store
+            .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
+            .unwrap();
+
+        // 1. Remount wave: both the winner and a deduped caller holding the
+        //    pre-remount epoch must observe `ReopenedRemount`.
+        let (_, pre_remount_epoch, _) = volume.current();
+        store.mount.set_test_remount(999_201, 777_201);
+        assert!(matches!(
+            volume.try_reopen(pre_remount_epoch, true, true, false),
+            VolumeReopenResult::ReopenedRemount
+        ));
+        let attempts_after_remount = volume.reopen_attempts.load(Ordering::Acquire);
+        assert!(matches!(
+            volume.try_reopen(pre_remount_epoch, true, true, false),
+            VolumeReopenResult::ReopenedRemount
+        ));
+        assert_eq!(
+            volume.reopen_attempts.load(Ordering::Acquire),
+            attempts_after_remount,
+            "deduped remount caller must not reopen again"
+        );
+
+        // 2. Subsequent same-mount wave: once the caller has observed the
+        //    remount epoch, deduped callers must observe `ReopenedSameMount`.
+        let (_, post_remount_epoch, _) = volume.current();
+        volume.poison().unwrap();
+        let (_, poisoned_epoch, _) = volume.current();
+        assert!(post_remount_epoch < poisoned_epoch);
+        assert!(matches!(
+            volume.try_reopen(poisoned_epoch, false, true, false),
+            VolumeReopenResult::ReopenedSameMount
+        ));
+        let attempts_after_same_mount = volume.reopen_attempts.load(Ordering::Acquire);
+        assert!(matches!(
+            volume.try_reopen(poisoned_epoch, false, true, false),
+            VolumeReopenResult::ReopenedSameMount
+        ));
+        assert_eq!(
+            volume.reopen_attempts.load(Ordering::Acquire),
+            attempts_after_same_mount,
+            "deduped same-mount caller must not reopen again"
+        );
+
+        // A stale caller still holding the pre-remount epoch still sees remount.
+        assert!(matches!(
+            volume.try_reopen(pre_remount_epoch, false, true, false),
+            VolumeReopenResult::ReopenedRemount
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn into_fd_handles_sole_and_shared_owners() {
+        let dir = temp_dir("into-fd");
+        let payload = b"safe-into-fd";
+        std::fs::write(dir.join("vol"), payload).unwrap();
+        let store = DirectoryShared::open(&dir).unwrap();
+
+        // 1. Sole owner unwraps the Arc directly without duplicating.
+        let vol1 = store
+            .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
+            .unwrap();
+        let fd1 = vol1.into_fd().unwrap();
+        let mut buf = vec![0u8; payload.len()];
+        assert!(pread_full_checked(fd1.as_raw_fd(), &mut buf, 0).is_ok());
+        assert_eq!(buf.as_slice(), payload);
+
+        // 2. Shared owner duplicates with FD_CLOEXEC.
+        let vol2 = store
+            .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
+            .unwrap();
+        let (shared2, _, _) = vol2.current();
+        let fd2 = vol2.into_fd().unwrap();
+        assert_ne!(fd2.as_raw_fd(), shared2.as_raw_fd());
+        let fd_flags = unsafe { libc::fcntl(fd2.as_raw_fd(), libc::F_GETFD) };
+        assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+        let mut buf2 = vec![0u8; payload.len()];
+        assert!(pread_full_checked(fd2.as_raw_fd(), &mut buf2, 0).is_ok());
+        assert_eq!(buf2.as_slice(), payload);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
