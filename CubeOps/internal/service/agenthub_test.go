@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -1245,6 +1247,228 @@ func TestCloneAgent_SourceNotFound(t *testing.T) {
 
 // ── wrapCMError tests ───────────────────────────────────────────────────────
 
+func TestHostMountDisabledAgentHubError(t *testing.T) {
+	disabled := &cubemaster.CMError{
+		RetCode: 130400,
+		RetMsg:  "host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration",
+	}
+	got := hostMountDisabledAgentHubError(disabled)
+	if got == nil {
+		t.Fatal("expected host-mount disabled error to be rewritten")
+	}
+	if got.Status != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", got.Status)
+	}
+	if got.Message != hostMountDisabledAgentHubMessage {
+		t.Errorf("message = %q, want %q", got.Message, hostMountDisabledAgentHubMessage)
+	}
+
+	httpDisabled := &cubemaster.HTTPError{
+		Status: 400,
+		Body:   `{"ret":{"ret_code":130400,"ret_msg":"host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration"}}`,
+	}
+	if hostMountDisabledAgentHubError(httpDisabled) == nil {
+		t.Fatal("expected HTTPError body with host-mount disabled to be rewritten")
+	}
+	if hostMountDisabledAgentHubError(&cubemaster.CMError{RetCode: 130400, RetMsg: "template is not ready"}) != nil {
+		t.Fatal("unrelated CubeMaster errors must not be rewritten")
+	}
+}
+
+func TestCreateInstance_HostMountDisabledIsBadRequest(t *testing.T) {
+	cm := &fakeServiceCM{
+		createSandboxErr: &cubemaster.CMError{
+			RetCode: 130400,
+			RetMsg:  "host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration",
+		},
+	}
+	svc := newTestService(llmKeyStore(), cm)
+
+	_, err := svc.CreateInstance(context.Background(), CreateInstanceRequest{
+		Name:       "my-agent",
+		Engine:     "openclaw",
+		TemplateID: "tpl-1",
+	})
+	var svcErr *Error
+	if !errors.As(err, &svcErr) {
+		t.Fatalf("error is not *service.Error: %v", err)
+	}
+	if svcErr.Status != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", svcErr.Status)
+	}
+	if svcErr.Message != hostMountDisabledAgentHubMessage {
+		t.Errorf("message = %q, want %q", svcErr.Message, hostMountDisabledAgentHubMessage)
+	}
+}
+
+func TestCreateInstance_HostMountDisabledCleansStateDir(t *testing.T) {
+	root := t.TempDir()
+	prev := openclawHostStateRoot
+	openclawHostStateRoot = root
+	t.Cleanup(func() { openclawHostStateRoot = prev })
+
+	cm := &fakeServiceCM{
+		createSandboxErr: &cubemaster.CMError{
+			RetCode: 130400,
+			RetMsg:  "host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration",
+		},
+	}
+	svc := newTestService(llmKeyStore(), cm)
+
+	_, err := svc.CreateInstance(context.Background(), CreateInstanceRequest{
+		Name:            "my-agent",
+		Engine:          "openclaw",
+		TemplateID:      "tpl-1",
+		PersistenceMode: "shared_files",
+	})
+	var svcErr *Error
+	if !errors.As(err, &svcErr) {
+		t.Fatalf("error is not *service.Error: %v", err)
+	}
+	if svcErr.Status != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", svcErr.Status)
+	}
+
+	entries, readErr := os.ReadDir(root)
+	if readErr != nil {
+		t.Fatalf("ReadDir(%s): %v", root, readErr)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("failed shared_files create left state dirs: %v", names)
+	}
+}
+
+func TestCreateInstance_EmptySandboxIDCleansStateDir(t *testing.T) {
+	root := t.TempDir()
+	prev := openclawHostStateRoot
+	openclawHostStateRoot = root
+	t.Cleanup(func() { openclawHostStateRoot = prev })
+
+	cm := &fakeServiceCM{
+		createSandboxResp: json.RawMessage(`{"ret":{"ret_code":0},"sandbox_id":""}`),
+	}
+	svc := newTestService(llmKeyStore(), cm)
+
+	_, err := svc.CreateInstance(context.Background(), CreateInstanceRequest{
+		Name:            "my-agent",
+		Engine:          "openclaw",
+		TemplateID:      "tpl-1",
+		PersistenceMode: "shared_files",
+	})
+	if err == nil {
+		t.Fatal("expected empty sandbox_id to fail create")
+	}
+
+	entries, readErr := os.ReadDir(root)
+	if readErr != nil {
+		t.Fatalf("ReadDir(%s): %v", root, readErr)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("empty sandbox_id left state dirs: %v", names)
+	}
+}
+
+func TestCreateInstance_SharedFilesSuccessKeepsStateDir(t *testing.T) {
+	root := t.TempDir()
+	prev := openclawHostStateRoot
+	openclawHostStateRoot = root
+	t.Cleanup(func() { openclawHostStateRoot = prev })
+
+	cm := &fakeServiceCM{
+		createSandboxResp: json.RawMessage(`{"ret":{"ret_code":0},"sandbox_id":"sb-shared-1"}`),
+	}
+	st := llmKeyStore()
+	st.upsertInstance = func(_ context.Context, inst *store.AgentInstance) error {
+		if inst.OpenclawStatePath == nil || *inst.OpenclawStatePath == "" {
+			t.Fatal("shared_files create must persist the host state path")
+		}
+		if _, err := os.Stat(*inst.OpenclawStatePath); err != nil {
+			t.Fatalf("state dir missing after successful create: %v", err)
+		}
+		return nil
+	}
+	svc := newTestService(st, cm)
+
+	got, err := svc.CreateInstance(context.Background(), CreateInstanceRequest{
+		Name:            "my-agent",
+		Engine:          "openclaw",
+		TemplateID:      "tpl-1",
+		PersistenceMode: "shared_files",
+	})
+	if err != nil {
+		t.Fatalf("CreateInstance: %v", err)
+	}
+	if got == nil || got.Instance == nil || got.Instance.OpenclawStatePath == nil {
+		t.Fatal("expected persisted shared_files instance")
+	}
+	if _, err := os.Stat(*got.Instance.OpenclawStatePath); err != nil {
+		t.Fatalf("successful create must keep the state dir: %v", err)
+	}
+	if filepath.Dir(*got.Instance.OpenclawStatePath) != root {
+		t.Fatalf("state dir %q is not under test root %q", *got.Instance.OpenclawStatePath, root)
+	}
+	annotations, ok := cm.createSandboxBody["annotations"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("create request missing annotations: %#v", cm.createSandboxBody["annotations"])
+	}
+	rawMount, ok := annotations["host-mount"].(string)
+	if !ok || strings.TrimSpace(rawMount) == "" {
+		t.Fatalf("shared_files create must send host-mount annotation, got %#v", annotations["host-mount"])
+	}
+	var opts []map[string]interface{}
+	if err := json.Unmarshal([]byte(rawMount), &opts); err != nil {
+		t.Fatalf("invalid host-mount annotation %q: %v", rawMount, err)
+	}
+	if len(opts) != 1 || opts[0]["hostPath"] == "" || opts[0]["mountPath"] == "" {
+		t.Fatalf("host-mount annotation = %s, want one hostPath/mountPath entry", rawMount)
+	}
+}
+
+func TestCloneAgent_HostMountDisabledIsBadRequest(t *testing.T) {
+	cm := &fakeServiceCM{
+		createSandboxErr: &cubemaster.CMError{
+			RetCode: 130400,
+			RetMsg:  "host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration",
+		},
+	}
+	sourcePersistence := "full_snapshot"
+	st := llmKeyStore()
+	st.getInstance = func(_ context.Context, agentID string) (*store.AgentInstance, error) {
+		return &store.AgentInstance{
+			ID:              agentID,
+			Name:            "source-agent",
+			Engine:          "openclaw",
+			SandboxID:       "sb-source-1",
+			TemplateID:      "tpl-1",
+			PersistenceMode: &sourcePersistence,
+		}, nil
+	}
+	svc := newTestService(st, cm)
+
+	_, err := svc.CloneAgent(context.Background(), CloneAgentRequest{
+		AgentID: "agent-source-1",
+		Name:    "clone-1",
+	})
+	var svcErr *Error
+	if !errors.As(err, &svcErr) {
+		t.Fatalf("error is not *service.Error: %v", err)
+	}
+	if svcErr.Status != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", svcErr.Status)
+	}
+	if svcErr.Message != hostMountDisabledAgentHubMessage {
+		t.Errorf("message = %q, want %q", svcErr.Message, hostMountDisabledAgentHubMessage)
+	}
+}
+
 // TestWrapCMError verifies the CubeMaster error → service.Error mapping for
 // the ret codes that the handler previously handled via writeCMError.
 func TestWrapCMError(t *testing.T) {
@@ -1259,6 +1483,7 @@ func TestWrapCMError(t *testing.T) {
 		{"conflict", &cubemaster.CMError{RetCode: 130409, RetMsg: "already exists"}, 409, "conflict"},
 		{"pausing (retryable)", &cubemaster.CMError{RetCode: 130490, RetMsg: "pausing"}, 503, "retry-after:2"},
 		{"resume failed (retryable)", &cubemaster.CMError{RetCode: 130589, RetMsg: "resume failed"}, 503, "retry-after:5"},
+		{"host-mount disabled", &cubemaster.CMError{RetCode: 130400, RetMsg: "host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration"}, 400, ""},
 		{"generic CM error", &cubemaster.CMError{RetCode: 500, RetMsg: "internal"}, 502, ""},
 		{"non-CM error", errors.New("network timeout"), 502, ""},
 	}

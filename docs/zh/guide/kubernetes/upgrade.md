@@ -12,12 +12,16 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 
 ::: tip 升级前确认
 - **保留出网配置**：备份各节点 `Cubelet/dynamicconf/conf.yaml`。同节点升级会保留节点本地网络配置，含 `common.dns_learn_server_ip_check_enabled`（缺键写入 `false`）。升级后节点继续按旧路径学习，直到运维把该键改成 `true`。详见[平台全局出网策略](../network-policy.md#平台全局出网策略)。每次升级仍需通过 `-f runtime-values.yaml` 指定 DNS 和 `cubeNode.operatorAllowOut`，使用 `[]` 清空放行列表。
+- **计算节点内核：** CubeEgress 要求计算节点 Linux 内核 **≥ 5.4.259**。见[出网安全代理 · 宿主机内核](../security-proxy.md#宿主机内核)。
+- **Cubelet 与 CubeEgress 一起升级：** 共享 IP 的 L3 回落由 CubeVS 写入 `ingress_sessions`，再由 CubeEgress 读取。同一次计算节点升级里应用新 chart，并同时更新 `images.nodeInit`、`images.cubelet` 和 `images.cubeEgress`。chart 只把宿主机目录 `/sys/fs/bpf/cube-egress` 挂进 CubeEgress，node-init 会创建该目录。CubeEgress 保留 `CAP_SYS_ADMIN`，worker 保持 root，以便查找 `ingress_sessions`。chart 为 CubeEgress 设置 `seccompProfile: RuntimeDefault`；Docker 和 containerd 的 RuntimeDefault 在容器带有 `CAP_SYS_ADMIN` 时允许 `bpf()`。Cubelet 仍把 `ingress_sessions` pin 在 `/sys/fs/bpf/ingress_sessions`，并把同一张表再 pin 到 `/sys/fs/bpf/cube-egress/ingress_sessions`。该子目录挂到容器内 `/sys/fs/bpf` 之后，CubeEgress 看到的是 `/sys/fs/bpf/ingress_sessions`。master 打开这张表后，master 和 worker 0 允许 lookup、`BPF_OBJ_GET` 和 map info，以便在导出 pin 被替换时 reload；其余 worker 只能 lookup。CubeEgress 最多等待 10 秒，直到宿主机导出 pin `/sys/fs/bpf/cube-egress/ingress_sessions` 出现（容器内路径是 `/sys/fs/bpf/ingress_sessions`）。超时后仍找不到这张表时，具名 L7 规则继续服务，L3 回落保持关闭，`/admin/v1/health` 返回 `fallback_ready: false`。pin 随后出现时，worker 0 会 reload nginx。Cubelet recover 重新挂上 TAP 程序后，会把残留的 `/56` 和 `/48` L7 行收敛到 `/58`，并且只在这次改写发生时递增 `policy_version`，让已建立的 L7 连接重新打标。这次收敛完成前，残留 `/56` 或 `/48` L7 行可能在 `/56` 回落查找里挡住更短的 L3 放行。
 - **从 `v0.9.0` 及更早版本升级**：引入由各计算节点本地 `Cubelet/dynamicconf/conf.yaml`（`common.global_egress_policy`，Cubelet 自动热重载；`deny_enabled` 默认 `false`）管理的 `global_deny_out` 全局黑名单，以及 DNS 学习服务器 IP 校验（`common.dns_learn_server_ip_check_enabled`；升级缺键写入 `false`）。计算节点级 `cubeNode.operatorAllowOut`（`common.operator_allow_out`）在全新安装与升级时均继续支持（并扩展支持 IPv4 CIDR 及 `<ip>[/32]:<port>:tcp|udp`、`<ip>[/32]:icmp`），合入沙箱级 `allow_out_v3` 且保留 L7 优先级。与 `v0.9.0` 一致，仅在沙箱配置域名或 L7 域名规则时为生效 IPv4 解析器（默认或自定义）按需放行 UDP/TCP 53。开启节点黑名单（`deny_enabled: true`）前，请确保 `deny_out` 不覆盖节点必需访问的 DNS 服务器及 `operatorAllowOut` 目标。升级后先在金丝雀节点将 `dns_learn_server_ip_check_enabled` 设为 `true` 并核对 `dns_learn_ipchk`，再推广该校验。详见[升级方案](../network-policy.md#upgrade-from-v0-9-0)。
 - **从 `v0.8.0` 及更早版本升级到 `v0.9.0`**：计算节点工作负载已由旧 DaemonSet 改为每节点 StatefulSet，无法保留旧节点存量沙箱，请先阅读[从旧 DaemonSet 迁移（v0.8.0 → v0.9.0）](#从旧-daemonset-迁移)。
 - 若本次跨版本升级涉及数据库表结构变更（尤其是从 `v0.8.0` 及更早版本升级且使用 PostgreSQL），请先阅读文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 - 建议每次升级只修改 `runtime-values.yaml` 中需要变更的镜像 `tag`，各镜像对应哪条工作负载见[工作负载分工与重建边界](#工作负载分工与重建边界)。
 - 本版本默认开启 Cubestor。原本关闭的集群若要保持关闭，升级时设置 `cubeCubestor.enabled: false`。
-- 本版本默认将控制面业务日志输出到容器标准输出（`stdout`/`stderr`）。若需保持原有文件日志行为，升级时设置 `controlPlane.logs.console.enabled=false`，详见文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
+- 本版本默认将控制面业务日志输出到容器标准输出（`stdout`/`stderr`）。若需保持容器内文件日志行为（仅 `cubeProxy.logs.hostPath` 保留在宿主机），升级时设置 `controlPlane.logs.console.enabled=false`，详见文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
+- 本版本新建沙箱默认启用 `restartPolicy: OnFailure`，并默认关闭隐式 `envd` 存活探针。如需保持原有行为，可在 `runtime-values.yaml` 中设置 `controlPlane.master.defaultRestartPolicy: Never`，或在 `Cubelet/dynamicconf/conf.yaml` 设置 `common.default_liveness_probe.enabled: true`。
+- 本版本全新安装默认关闭宿主机目录挂载。存量集群随本 Chart 执行 `helm upgrade` 时会自动保留原有开关状态（如需关闭请显式设置 `hostMount.enabled: false`）；使用离线/GitOps 渲染（`helm template`、Argo CD、Flux）时，需显式设置 `hostMount.enabled`（保持开启请设为 `true`）。
 :::
 
 **从使用旧生命周期服务的版本升级时，不能直接滚动更新。** 先暂停生命周期写入和入口唤醒，排空旧服务已受理的操作，并暂停可能重建旧服务的自动化。再以前台级联方式删除旧 Deployment，等其 ReplicaSet 和 Pod 全部消失。仅将 Deployment 缩容到零不够。
@@ -76,13 +80,19 @@ kubectl label nodes <worker-03> <worker-04> cube.tencent.com/upgrade-group=blue 
 ```yaml
 images:
   cubelet:
-    tag: v0.9.1
+    tag: v1.0.0-rc2
+  cubeEgress:
+    tag: v1.0.0-rc2
+  nodeInit:
+    tag: v1.0.0-rc2
   # 需要一起升级控制面或工具链时再补上对应键，例如：
   # master:
-  #   tag: v0.9.1
+  #   tag: v1.0.0-rc2
   # cubeShim:
-  #   tag: v0.9.1
+  #   tag: v1.0.0-rc2
 ```
+
+本版本的共享 IP L3 回落需要在同一次计算节点升级里同时改这三个 tag。详见本页开头的提示。
 
 基础 `runtime-values.yaml` 不保存批次筛选条件。把当次范围放到单独的文件，例如 `rollout-green.yaml`：
 
@@ -218,6 +228,8 @@ kubectl rollout status deploy/cube-master -n cube-system
 | 升级内容 | 目标工作负载 | values 镜像键 | 是否重建 Big Pod |
 | --- | --- | --- | --- |
 | `cubelet`（含内嵌网络运行时） | **Big Pod**（`cube-node` StatefulSet） | `images.cubelet` | **是** |
+| `cube-egress`（L7 代理） | **Big Pod**（`cube-node` StatefulSet） | `images.cubeEgress` | **是** |
+| `cube-egress-net`（主机 TPROXY 规则） | **Big Pod**（`cube-node` StatefulSet） | `images.cubeEgressNet` | **是** |
 | `wait-node-prep` init / Bootstrap 就绪标记 | **Big Pod** / **Bootstrap** / **JuiceFS** / **Cubestor** | `images.waitNodePrep` | **是** |
 | shim / kernel / guest 工具链产物、沙箱 agent 磁盘 | **Installer**（`cube-node-installer`） | `images.cubeShim`、`images.cubeKernel`、`images.cubeGuest`、`images.cubeAgent` | 否 |
 | node-init / 节点预检逻辑 | **Bootstrap**（`cube-node-bootstrap`） | `images.nodeInit` | 否 |
@@ -225,6 +237,8 @@ kubectl rollout status deploy/cube-master -n cube-system
 | 节点本地 JuiceFS 挂载 | **JuiceFS**（`cube-juicefs`） | `images.juicefs` | 仅在 Big Pod 模板也变更时重建；两者共用一次暂停恢复 |
 | 节点本地 Cubestor 挂载与守护进程 | **Cubestor**（`cube-cubestor`） | `images.cubestord`、`images.juicefs` | 仅在 Big Pod 模板也变更时重建；两者共用一次暂停恢复 |
 | 节点遥测采集 | **Node Collector**（`node-otelcol`） | `observability.otelCollector.image` | 否 |
+
+本版本的共享 IP L3 回落需要在同一次计算节点升级里同时更新 `images.cubelet` 和 `images.cubeEgress`，并更新 `images.nodeInit`，这样 bootstrap 才会创建 `/sys/fs/bpf/cube-egress`。详见本页开头的提示。
 
 ### 也会触发 Big Pod 重建的配置变更
 
@@ -352,10 +366,15 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
 - **PostgreSQL 从 `v0.8.0` 及更早版本升级**：若迁移向现有表添加列（`ADD COLUMN`），旧版连接上的缓存查询可能返回 `SQLSTATE 0A000`（[Issue #2380](https://github.com/TencentCloud/CubeSandbox/issues/2380)）。请先将读取受影响表的旧实例全部摘流并停止（注意 CubeOps 默认 `RollingUpdate` 且 `maxSurge: 1`，若 CubeMaster 配置了多副本 `RollingUpdate` 同样需确认所有旧副本已停止），再启动新版组件或执行带外迁移，待迁移成功且新连接建立后再恢复流量。
 :::
 
+::: warning GHSA-hrph-w9wm-p3hg 修复前更新过的私有沙箱
+- 受影响版本中，网络更新若省略 `allowPublicTraffic`，会把该字段从存储的 create spec 中清掉，而运行中沙箱仍然是私有的。本次修复把入站设置改为创建时锁定并保留创建时值，**不会回填**已经被清掉的 spec。
+- 升级后，凡是做过这种更新的私有沙箱，在 fork 或 clone 之前请重建。之后再在更新请求里带 `"allowPublicTraffic": false` 也无法修复 spec —— 该字段会被忽略。在重建之前，请把没有 `trafficAccessToken` 的 fork 响应当作公开沙箱处理。
+:::
+
 ::: info 控制面控制台日志（默认开启）
 - **控制面滚动与混合版本**：从旧版 Chart 首次升级会滚动全部 5 个控制面 Deployment。若分步做混合版本升级，请在所有控制面镜像更新完成前保持 `controlPlane.logs.console.enabled=false`。
 - **本地留存与集中采集**：容器日志由 kubelet 按 CRI 规则轮转，Pod 重建后本地副本即消失。如需持久化留存，请开启集中组件日志采集（详见[可观测性部署](../observability.md)）。
-- **外部 CubeProxy 日志采集**：控制台模式下，CubeProxy 改为输出到 `stdout`/`stderr` 而不再写入 `cubeProxy.logs.hostPath`。若集群有外部日志 Agent 采集该宿主机目录，请切换为容器日志采集并手动清理旧宿主机文件，或设置 `controlPlane.logs.console.enabled=false` 保持原文件采集方式。
+- **外部 CubeProxy 日志采集**：控制台模式下，CubeProxy 改为输出到 `stdout`/`stderr` 而不再写入 `cubeProxy.logs.hostPath`。若集群有外部日志 Agent 采集该宿主机目录，请切换为采集 `/var/log/pods` 容器日志并手动清理旧宿主机文件，或设置 `controlPlane.logs.console.enabled=false` 保持 CubeProxy 宿主机文件采集方式（其他控制面组件在该模式下仅写入容器内，仅 `cubeProxy.logs.hostPath` 为兼容历史采集保留）。
 - **权限确认**：CubeProxy 访问日志（含请求路径与查询参数）可通过 `kubectl logs` 查看，共享集群请确认命名空间的 Pod 日志查看权限。
 :::
 

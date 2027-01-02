@@ -1079,7 +1079,7 @@ export interface components {
             metadata?: null | components["schemas"]["HashMap"];
             network?: null | components["schemas"]["SandboxNetworkConfig"];
             restartBackoff?: null | components["schemas"]["RestartBackoff"];
-            /** @description Never, OnFailure or Always. Omitted means Never. */
+            /** @description Never, OnFailure or Always. Omitted defaults to OnFailure. */
             restartPolicy?: string | null;
             /**
              * @description Optional writable rootfs target size in Kubernetes quantity syntax (e.g. "2560Mi", "4Gi").
@@ -1671,8 +1671,9 @@ export interface components {
         /**
          * @description Request body for PUT /sandboxes/{id}/network.
          *
-         *     The body is the complete desired egress policy, not a patch: any field left
-         *     out clears what the sandbox currently has.
+         *     The body is the complete desired egress policy, not a patch: any egress
+         *     field left out clears what the sandbox currently has (see the create-only
+         *     inbound exception below).
          *
          *     The policy fields sit at the top level rather than under `network`, matching
          *     E2B's update endpoint so a client written against either SDK reaches the same
@@ -1691,6 +1692,11 @@ export interface components {
          *     Failing the request is the only outcome that cannot be mistaken for success.
          *     E2B's own update body carries only `allowOut`, `denyOut`, `rules` and
          *     `allowInternetAccess`, all accepted here, so strictness costs no compatibility.
+         *     The two CubeSandbox extensions below are accepted for compatibility with
+         *     existing clients, but their values are ignored: inbound access is create-only
+         *     and the stored spec keeps its create-time values. `maskRequestHost` is still
+         *     validated on update, so an invalid value returns 400. A body carrying only
+         *     these extensions is an empty egress policy and clears the egress rules.
          */
         UpdateSandboxNetworkRequest: {
             allowInternetAccess?: boolean | null;
@@ -3382,7 +3388,27 @@ export interface operations {
                  *     Defaults to running and paused sandboxes; any unrecognised or empty value is a 400.
                  */
                 state?: string;
-                /** @description Continuation cursor from the previous response's `x-next-token` header. */
+                /**
+                 * @description Sort direction by start time (`startedAt`) across the full filtered set before pagination: `asc` or `desc`.
+                 *     Omitting `order` (or passing an empty value) preserves the legacy `sandboxID`-ascending order. Any other value is a 400.
+                 */
+                order?: string;
+                /**
+                 * @description RFC 3339 timestamp; keeps sandboxes started at or after this instant (`startedAt >= startedAfter`).
+                 *     An empty value is treated as omitted; malformed timestamps return 400.
+                 */
+                startedAfter?: string;
+                /**
+                 * @description Filter sandboxes by template ID or template alias (exact match).
+                 *     Sandboxes created without a template alias have no `alias` field and can only be matched by `templateID`.
+                 *     An empty value is treated as omitted.
+                 */
+                template?: string;
+                /**
+                 * @description Continuation cursor from the previous response's `x-next-token` header.
+                 *     Must be replayed with the same `order` and filter parameters (`state`, `metadata`, `template`, `startedAfter`);
+                 *     a mismatched `order` returns 400 and changing filters mid-pagination can cause duplicates or skipped items.
+                 */
                 nextToken?: string;
                 limit?: number;
             };
@@ -3395,7 +3421,7 @@ export interface operations {
             /** @description Sandbox list */
             200: {
                 headers: {
-                    /** @description Continuation cursor for the next page. Omitted on the last page. */
+                    /** @description Continuation cursor for the next page. Omitted on the last page. Replay with the same order and filter query parameters. */
                     "x-next-token"?: string;
                     [name: string]: unknown;
                 };
@@ -3403,7 +3429,7 @@ export interface operations {
                     "application/json": components["schemas"]["ListedSandbox"][];
                 };
             };
-            /** @description Malformed nextToken, invalid state or invalid metadata */
+            /** @description Malformed nextToken, invalid state, metadata, order, or startedAfter */
             400: {
                 headers: {
                     [name: string]: unknown;

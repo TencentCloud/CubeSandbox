@@ -16,7 +16,7 @@
 
 目标节点的软硬件要求与在线部署完全一致（详见[快速开始 — 前置条件](./quickstart.md#前置条件)）：
 
-- **架构与系统**：`x86_64` 或 `aarch64` Linux，内核版本 **≥ 5.4**（`uname -r`），`glibc >= 2.31`，具备 `root` 权限。
+- **架构与系统**：`x86_64` 或 `aarch64` Linux，内核版本 **≥ 5.4**（`uname -r`），`glibc >= 2.31`，具备 `root` 权限。CubeEgress 要求计算节点内核 **≥ 5.4.259**。见[出网安全代理 · 宿主机内核](./security-proxy.md#宿主机内核)。
 - **内存**：至少 **8 GB**（安装脚本会做硬性检查，低于该值将直接中止）。
 - **磁盘**：`/data/cubelet` 挂载点须使用 **XFS** 文件系统，可用空间至少 **50 GB**。
 - **虚拟化支持（KVM / PVM）**：
@@ -186,9 +186,9 @@ cp env.example .env
 
 2. **按离线环境编辑 `.env`：**
 
-按需配置节点 IP、外部数据库/Redis 和 PVM 开关。在目标主机上准备[一键部署所需的生命周期凭据](./quickstart.md#前置条件)，不要将凭据打入镜像包或共享 `.env`。
+按需配置节点 IP、外部数据库/Redis 和 PVM 开关。如需预置生命周期凭据（如多机或升级场景），详见[一键部署说明](https://github.com/tencentcloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md#生命周期安装前提控制和计算节点)，不要将凭据打入镜像包或共享 `.env`。
 
-- **使用 `docker load` 预载镜像时**：显式将 `CUBE_SANDBOX_CUBE_PROXY_IMAGE` 设为与发布包匹配的本地镜像引用。其他默认 `-int` 镜像无需覆盖；若导入对应的 `-cn` 镜像，在 `.env` 中设置 `MIRROR=cn`。
+- **使用 `docker load` 预载镜像时**：默认 `-int` 镜像（含 `cube-proxy`）无需额外覆盖；若导入对应的 `-cn` 镜像，在 `.env` 中设置 `MIRROR=cn`。如需固定本地引用或镜像摘要，可按需设置 `CUBE_SANDBOX_CUBE_PROXY_IMAGE`。
 - **使用内网镜像仓库时**：在 `.env` 中配置对应镜像覆盖变量（示例）：
 
 ```bash
@@ -291,7 +291,7 @@ cubemastercli tpl create-from-image \
   ./install.sh --mode=upgrade
   ```
 
-  > 关于升级时的 `.env` 三方合并规则及开关项注意事项，请参阅 [one-click README — Target Machine Installation](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md)。
+  > 关于升级时的 `.env` 合并规则及组件静态配置（`CubeMaster/conf.yaml`、`CubeTemplateCenter/conf.yaml`、`Cubelet/config/config.toml`）的备份与替换行为，请参阅 [one-click README — 升级与组件配置文件](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md#升级与组件配置文件)。
 
 - **卸载**：与在线部署一致，直接执行：
 

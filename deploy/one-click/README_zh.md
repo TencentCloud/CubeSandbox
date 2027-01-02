@@ -24,7 +24,7 @@
 
 ## 生命周期安装前提（控制和计算节点）
 
-CubeMaster 管理生命周期变更，Cubelet 观察节点流量，Proxy 直接向 Master 申请唤醒；没有模式开关。首次安装或升级前，在控制主机的 `.env` 中用 `CUBE_SANDBOX_CUBE_PROXY_IMAGE` 指定与当前版本匹配的 Proxy 镜像（建议用镜像摘要），并按下表配置凭据。systemd 与 pidfile 启动均使用这些文件，安装器不会生成用于兜底的共享令牌。
+CubeMaster 管理生命周期变更，Cubelet 观察节点流量，Proxy 直接向 Master 申请唤醒；没有模式开关。控制节点默认按 `MIRROR` 自动选择与当前版本匹配的 Proxy 镜像；如需覆盖（如私仓或严格固定版本），可在控制主机的 `.env` 中设置 `CUBE_SANDBOX_CUBE_PROXY_IMAGE`（建议用镜像摘要）。首次安装或升级前，请按下表配置凭据。systemd 与 pidfile 启动均使用这些文件，安装器不会生成用于兜底的共享令牌。
 
 保留 Proxy 的服务注册和可达的 `CUBE_PROXY_ADMIN_URL`：Master 恢复后仍调用 `/admin/backend_cache/delete` 清理路由。在 `cubemaster.env` 和 `cube-proxy.env` 中配置**同一 `CUBE_PROXY_ADMIN_TOKEN`**。升级时把原有 `CUBE_ADMIN_TOKEN` 迁入这两个角色文件（或在排空期间同时轮换），从共享环境中删除。仅向可信控制面开放管理监听。
 
@@ -180,6 +180,7 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 
 - `configs/single-node/cubemaster.yaml` -> `CubeMaster/conf.yaml`
   - `cubelet_conf.default_timeout_insec`: cluster default sandbox idle TTL when the client omits `timeout`; unset or `<= 0` means **no cluster-wide idle timeout** (shipped default `-1`). See [lifecycle — 设计与运维要点](../../docs/zh/guide/lifecycle.md#集群默认空闲超时default_timeout_insec)。
+  - `cubelet_conf.default_restart_policy`：客户端未传 `restartPolicy` 时的集群默认重启策略（`OnFailure` / `Never` / `Always`），未配置时默认为 **`OnFailure`**。详见[生命周期 — 进程退出后的自动重启](../../docs/zh/guide/lifecycle.md#四、进程退出后的自动重启)。
 - `Cubelet/config/` -> `Cubelet/config/`
 - `Cubelet/dynamicconf/` -> `Cubelet/dynamicconf/`
 - `CUBE_L7_MARK_{HTTP,HTTPS,MASK}`（环境变量） -> `/etc/cubeegress/l7-marks.conf` —— L7 egress 的 skb->mark 值，由 Cubelet 内置 network runtime 的 eBPF 数据面（负责打标）与 `cube-egress-iptables-init` 的 TPROXY 规则（负责匹配）共用。两侧读取同一文件并各自校验（`HTTP != HTTPS`、取值只能落在 mask 位内）。默认值与覆盖方式见 `env.example`。
@@ -232,6 +233,29 @@ cd cube-sandbox-one-click-<version>
 cp env.example .env
 sudo ./install.sh
 ```
+
+### 升级与组件配置文件
+
+在已有环境上执行升级（`--mode=upgrade`，或检测到已有安装时的默认 `auto` 模式）时，配置文件分两类处理：
+
+- **自动保留**：`.one-click.env`（与包内 `.env` 合并）、`Cubelet/dynamicconf/conf.yaml`（网络与宿主机配置）以及 Volume 插件配置。
+- **用新包替换**：`CubeMaster/conf.yaml`、`CubeTemplateCenter/conf.yaml`、`Cubelet/config/config.toml`，以及 `coredns/Corefile.template` 等其他静态模板。这些文件中的手工修改不会自动合并（`CubeMaster/conf.yaml` 中的 `extra_conf.enable_host_mount` 除外）。
+
+替换前，安装器会自动把旧文件备份到 `/usr/local/services/cubetoolbox/.backup/upgrade-<时间戳>/`。
+
+针对三个主要组件配置（`CubeMaster/conf.yaml`、`CubeTemplateCenter/conf.yaml`、`Cubelet/config/config.toml`），安装器会在停服前检查是否相对上次安装有过改动：
+
+- **检测到本地修改时**：升级会默认暂停，避免静默覆盖。可先按错误提示中的 `diff` 命令查看具体改动，确认可以覆盖后再传入 `ONE_CLICK_CONFIRM_CONFIG_RESET=1` 继续执行：
+
+  ```bash
+  sudo env ONE_CLICK_CONFIRM_CONFIG_RESET=1 ./install.sh --mode=upgrade
+  ```
+
+  升级完成后，可对照备份目录中的 `config-changes.diff` 重新应用改动（或从备份拷回原文件），再重启对应服务。
+
+- **从旧版本首次升级**：由于还没有历史配置快照，安装器会提示无法判断是否做过手工修改，但仍会先备份旧文件再继续升级。
+
+其他静态模板（如 `coredns/Corefile.template`）目前不会在升级前拦截检测；如曾手工修改，升级后请自行重新应用。
 
 ### 在线安装与可选组件开关
 

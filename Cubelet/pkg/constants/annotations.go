@@ -48,5 +48,6 @@ const (
 const (
 	AnnotationCubeletInternalPrefix = "cubelet.internal.param/"
 
+	// Deprecated: Cubelet ignores this legacy annotation when selecting the shim.
 	AnnotationCubeletInternalRuntimePath = AnnotationCubeletInternalPrefix + "runtime-path"
 )

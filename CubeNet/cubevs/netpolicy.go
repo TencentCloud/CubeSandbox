@@ -28,7 +28,7 @@ type allowOutPolicyEntry struct {
 	key   lpmKey
 	flags uint8
 	// ports holds the (port, scheme) tuples this entry expands into, one exact
-	// (ip, port, TCP)/56 row each — see expandAllowOutEntry. Empty means the default
+	// (ip, port, TCP)/58 row each — see expandAllowOutEntry. Empty means the default
 	// {80/http, 443/https} set. The port lives in the LPM key, not in the
 	// value: net_policy_value_v3 carries only flags, scheme and expiry.
 	ports  []l7PortEntry
@@ -534,7 +534,7 @@ const (
 func classifyL7Target(host string) (l7TargetKind, error) {
 	if isIPv4Target(host) {
 		// An L7 host must be a single host, not a subnet CIDR: the datapath
-		// matches exact (ip, port, proto)/56 keys and cannot express a subnet+port
+		// matches exact (ip, port, proto)/58 keys and cannot express a subnet+port
 		// rule, so reject network blocks here instead of silently narrowing
 		// them to the network address downstream.
 		key, err := parseCIDR(host)
@@ -786,7 +786,7 @@ func buildNetPolicyPlan(opts MVMOptions) (*netPolicyPlan, error) {
 	dnsAllowRules = mergeDNSAllowRules(dnsAllowRules, l7DNSRules)
 	// Mark each L7 domain rule that is also covered by a plain (non-L7)
 	// allow_out domain — an exact same-host entry or a leading-"*." wildcard —
-	// so the datapath keeps the plain /32 L3 access alongside the L7 /56
+	// so the datapath keeps the plain /32 L3 access alongside the L7 /58
 	// interception for that host.
 	markL3AllowedByPlainCover(dnsAllowRules, dnsAllowDomains)
 	if opts.DNSCatchAll != nil {
@@ -855,7 +855,7 @@ func l7DNSDomainNames(rules []dnsAllowRule) []string {
 // mergeAllowOutWithL7 combines the non-L7 base entries with the L7 entries.
 // When the same LPM key appears in both, the L7 version's flags and port set
 // win, and the merged entry is also marked netPolicyFlagL3Allowed so
-// expandAllowOutEntry emits the plain /32 any-port row alongside the L7 /56
+// expandAllowOutEntry emits the plain /32 any-port row alongside the L7 /58
 // rows — otherwise an L7 rule would silently narrow a same-host plain
 // allow_out to only the rule's ports. (Domain hosts get the same treatment in
 // mergeDNSAllowRules.)
@@ -912,7 +912,7 @@ func mergeDNSAllowRules(base, l7 []dnsAllowRule) []dnsAllowRule {
 // markL3AllowedByPlainCover sets netPolicyFlagL3Allowed on each L7 dns_allow
 // rule whose host is also covered by a plain (non-L7) allow_out domain. This
 // is what lets a host keep its plain /32 L3 access (SNAT on non-rule ports)
-// alongside the L7 /56 interception on the rule's ports — both when the host
+// alongside the L7 /58 interception on the rule's ports — both when the host
 // appears verbatim in allow_out and when a leading-"*." wildcard covers it
 // (the exact rule otherwise shadows the wildcard in the DNS LPM match, which
 // would silently deny the host's non-rule ports under deny-all).
@@ -1256,7 +1256,7 @@ type allowOutRow struct {
 }
 
 // expandAllowOutEntry materialises the rows one entry occupies: an L7 entry
-// becomes one exact (ip, port, TCP)/56 row per (port, scheme) tuple (see
+// becomes one exact (ip, port, TCP)/58 row per (port, scheme) tuple (see
 // l7_rows.go) — an empty port set means the default {80/http, 443/https} —
 // plus, when the host is also in plain allow_out (netPolicyFlagL3Allowed), the
 // any-port row that keeps L3 access on every other port and protocol. A plain
@@ -1328,6 +1328,49 @@ func UpdateTAPDevicePolicy(ifindex uint32, opts MVMOptions) error {
 		return err
 	}
 	return bumpPolicyVersion(ifindex)
+}
+
+// ConvergeAndBumpPolicyVersion rewrites leftover /56 and /48 L7 rows to /58
+// when they are still present, then advances policy_version so established
+// flows restamp. Call only after the new TAP program is attached.
+//
+// GetNetPolicyManager already reconciles on first load. A second no-op
+// converge is skipped when the live maps are already on /58. The bump
+// itself runs only when that first-load path or this call rewrote leftover
+// L7 rows: already-current sandboxes keep their cached l3_fallback until
+// a later policy change.
+func ConvergeAndBumpPolicyVersion(ifindex uint32) error {
+	mgr, err := GetNetPolicyManager(ifindex)
+	if err != nil {
+		return err
+	}
+	legacy, err := liveHasLegacyL7Rows(ifindex)
+	if err != nil {
+		return fmt.Errorf("inspect TAP L7 rows: %w", err)
+	}
+	if legacy {
+		if err := mgr.apply(func(*PolicySnapshot) error { return nil }); err != nil {
+			return fmt.Errorf("converge TAP policy: %w", err)
+		}
+	}
+	rewritten := mgr.takeLegacyL7Rewritten()
+	if legacy || rewritten {
+		return bumpPolicyVersion(ifindex)
+	}
+	return nil
+}
+
+func liveHasLegacyL7Rows(ifindex uint32) (bool, error) {
+	rows, err := dumpAllowOutMirror(ifindex)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range rows {
+		if isL7AllowRow(e) && e.Prefixlen != l7RowPrefixlen {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // applyPolicyPlan validates opts and installs the resulting plan through the

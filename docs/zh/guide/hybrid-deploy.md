@@ -7,6 +7,8 @@
 ::: tip 为什么选择混合部署？
 - **控制面云原生运维**：`cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-webui` 等控制面与入口组件运行在 Kubernetes 中，天然获得多副本、滚动升级、自愈、监控与标准 Ingress/LB 接入能力。
 - **数据面零 K8s 耦合**：计算节点直接运行在物理机或虚拟机上，无需向 K8s 引入特权 `cube-node` StatefulSet，避免宿主机网络与 CNI（如 Cilium eBPF）或 Pod Security Admission 的冲突，也不受 kubelet 驱逐或 Pod 重建影响存量沙箱。
+
+如果更看重打标签自动部署，见[生产部署选型指南](./deployment-selection.md)与[Kubernetes 部署](./kubernetes/)。
 :::
 
 ::: warning 生产环境注意
@@ -48,7 +50,7 @@
 - **硬件规格**：单节点最低 **4C8G**、系统盘 ≥ 50 GB；生产环境建议 **16C32G+** 并挂载独立数据盘。
 - **文件系统（硬性要求）**：`/data/cubelet` 必须位于 **XFS** 文件系统上（`df -T /data/cubelet` 输出为 `xfs`），否则 `install-compute.sh` 预检会直接中止。生产环境建议为每台计算节点挂载独立数据盘并格式化为 XFS。
 - **容器运行时（必需）**：已安装并运行 **Docker**（**不支持 Snap 版 Docker**）。即使计算节点不跑控制面容器，`cube-egress` 仍以宿主机网络 Docker 容器形态运行。
-- **cgroup 与内核**：Linux 内核版本 **≥ 5.4**（`uname -r`），cgroup v2 需启用 `cpu` 控制器（或使用 cgroup v1），且需要 **root** 权限执行安装。
+- **cgroup 与内核**：Linux 内核版本 **≥ 5.4**（`uname -r`），cgroup v2 需启用 `cpu` 控制器（或使用 cgroup v1），且需要 **root** 权限执行安装。CubeEgress 要求计算节点内核 **≥ 5.4.259**。见[出网安全代理 · 宿主机内核](./security-proxy.md#宿主机内核)。
 - **版本一致**：物理机 / 虚拟机使用的发布包（`cube-sandbox-one-click-<version>-<arch>.tar.gz`）应与 Kubernetes Helm Chart 使用的组件镜像版本保持一致。
 
 ### 2.3 网络连通性与端口矩阵
@@ -1144,6 +1146,7 @@ sudo ./install-compute.sh --mode=upgrade --yes
 ```
 
 - 升级前，安装器会自动把原配置快照备份到 `/usr/local/services/cubetoolbox/.backup/upgrade-<时间戳>/`。
+- `Cubelet/config/config.toml` 会用新包替换而非合并。如果安装后改过该文件，升级会先暂停以防静默覆盖；按提示中的 `diff` 命令确认后通过 `ONE_CLICK_CONFIRM_CONFIG_RESET=1` 继续，升级完成后可参照备份目录中的 `config-changes.diff` 补回自定义修改。详见 [one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md#升级与组件配置文件)。
 
 3. **单节点验收**（在升级后的计算节点执行）：
 
@@ -1307,7 +1310,7 @@ helm rollback cube <上一版本号> -n cube-system
 2. **之前单独补装过可观测性 Collector 的节点**：升级前在 `.env` 中写上 `ONE_CLICK_ENABLE_OBSERVABILITY=1` 及对应指标/日志端点，否则升级器看到默认 `0` 会卸载 `cube-sandbox-otelcol.service`。
 3. **PVM 节点不要只靠命令行传参**：`CUBE_PVM_ENABLE=1` 必须落在 `.env`（或已保存在 `.one-click.env` 中），避免被 `.env` 中的默认值覆盖。
 4. **放开节点前先做 `tpl redo`**：未预热模板的节点直接 `unisolate`，容易因 `template_locality` 过滤或首次拉取超时导致创建失败。
-5. **配置改坏了可随时对照还原**：每次 `--mode=upgrade` 都会在 `/usr/local/services/cubetoolbox/.backup/upgrade-<时间戳>/` 下留存完整配置快照和 `env-diff.txt`。
+5. **配置改坏了可随时对照还原**：每次 `--mode=upgrade` 都会在 `/usr/local/services/cubetoolbox/.backup/upgrade-<时间戳>/` 下留存旧配置快照、`env-diff.txt` 以及本地修改的 `config-changes.diff`；若计算节点的 `Cubelet/config/config.toml` 做过手工调优，升级后可据此快速补回。
 
 ---
 

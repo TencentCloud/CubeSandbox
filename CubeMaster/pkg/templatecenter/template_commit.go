@@ -227,6 +227,16 @@ func prepareTemplateCommitRequest(ctx context.Context, requestID, sandboxID, tem
 		// Hotplug capacity ceilings are baked into the captured VM snapshot
 		// metadata (cpu_max / memory_max) and must match the live sandbox.
 		inheritVMHotplugLimitAnnotations(source, base)
+		// Public create_request responses omit artifact download annotations and
+		// image tokens. Restore them from the source sandbox when the override
+		// still names the same artifact or image, then reject a request that
+		// still cannot be downloaded or that replays a blank inject secret.
+		if err := restoreCommitOverrideCredentials(source, base); err != nil {
+			return nil, err
+		}
+		if err := validateCommitOverrideInjectSecrets(source.CubeNetworkConfig); err != nil {
+			return nil, err
+		}
 	}
 	if source.Request == nil {
 		source.Request = &sandboxtypes.Request{}
@@ -281,6 +291,143 @@ func inheritTemplateManagedQosAnnotations(dst, src *sandboxtypes.CreateCubeSandb
 			dst.Annotations[key] = value
 		}
 	}
+}
+
+func rejectCallerSuppliedArtifactDownloadAnnotations(req *sandboxtypes.CreateCubeSandboxReq) error {
+	if req == nil {
+		return nil
+	}
+	checkMap := func(annotations map[string]string) error {
+		for _, key := range constants.TemplateManagedArtifactDownloadAnnotationKeys {
+			if _, ok := annotations[key]; ok {
+				return fmt.Errorf("%w: %s is managed by CubeMaster and cannot be supplied", ErrInvalidCommitOverride, key)
+			}
+		}
+		return nil
+	}
+	if err := checkMap(req.Annotations); err != nil {
+		return err
+	}
+	for _, ctr := range req.Containers {
+		if ctr == nil {
+			continue
+		}
+		if err := checkMap(ctr.Annotations); err != nil {
+			return err
+		}
+		if ctr.Image != nil {
+			if err := checkMap(ctr.Image.Annotations); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func restoreCommitOverrideCredentials(dst, src *sandboxtypes.CreateCubeSandboxReq) error {
+	if dst == nil || src == nil {
+		return nil
+	}
+	if err := rejectCallerSuppliedArtifactDownloadAnnotations(dst); err != nil {
+		return err
+	}
+	topArtifactID := strings.TrimSpace(dst.Annotations[constants.CubeAnnotationRootfsArtifactID])
+	matchedTopArtifact := false
+	for i, dstCtr := range dst.Containers {
+		if dstCtr == nil || dstCtr.Image == nil {
+			continue
+		}
+		srcCtr := matchingCommitContainer(src.Containers, dstCtr, i)
+		if srcCtr == nil || srcCtr.Image == nil {
+			if artifactID := imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactID); artifactID != "" {
+				return fmt.Errorf("%w: container %d artifact %s has no download url", ErrInvalidCommitOverride, i, artifactID)
+			}
+			continue
+		}
+		if sameImageRef(dstCtr.Image, srcCtr.Image) &&
+			strings.TrimSpace(dstCtr.Image.Token) == "" &&
+			imageAnnotation(dstCtr.Image, constants.CubeAnnotationsImageToken) == "" {
+			dstCtr.Image.Token = srcCtr.Image.Token
+			copyMissingImageAnnotation(dstCtr.Image, srcCtr.Image, constants.CubeAnnotationsImageToken)
+		}
+		dstArtifactID := imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactID)
+		srcArtifactID := imageAnnotation(srcCtr.Image, constants.CubeAnnotationRootfsArtifactID)
+		if dstArtifactID != "" && dstArtifactID == srcArtifactID {
+			copyMissingImageAnnotation(dstCtr.Image, srcCtr.Image, constants.CubeAnnotationRootfsArtifactURL)
+			copyMissingImageAnnotation(dstCtr.Image, srcCtr.Image, constants.CubeAnnotationRootfsArtifactToken)
+		}
+		if imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactURL) != "" {
+			if topArtifactID != "" && dstArtifactID == topArtifactID {
+				matchedTopArtifact = true
+			}
+		} else if dstArtifactID != "" {
+			return fmt.Errorf("%w: container %d artifact %s has no download url", ErrInvalidCommitOverride, i, dstArtifactID)
+		}
+	}
+	if topArtifactID != "" && !matchedTopArtifact {
+		return fmt.Errorf("%w: artifact %s has no download url", ErrInvalidCommitOverride, topArtifactID)
+	}
+	return nil
+}
+
+func matchingCommitContainer(containers []*sandboxtypes.Container, want *sandboxtypes.Container, index int) *sandboxtypes.Container {
+	if want != nil && want.Name != "" {
+		for _, candidate := range containers {
+			if candidate != nil && candidate.Name == want.Name {
+				return candidate
+			}
+		}
+	}
+	if index >= 0 && index < len(containers) {
+		return containers[index]
+	}
+	return nil
+}
+
+func sameImageRef(dst, src *sandboxtypes.ImageSpec) bool {
+	return dst != nil && src != nil && strings.TrimSpace(dst.Image) != "" && strings.TrimSpace(dst.Image) == strings.TrimSpace(src.Image)
+}
+
+func imageAnnotation(image *sandboxtypes.ImageSpec, key string) string {
+	if image == nil || image.Annotations == nil {
+		return ""
+	}
+	return strings.TrimSpace(image.Annotations[key])
+}
+
+func copyMissingImageAnnotation(dst, src *sandboxtypes.ImageSpec, key string) {
+	if dst == nil || imageAnnotation(dst, key) != "" {
+		return
+	}
+	value := imageAnnotation(src, key)
+	if value == "" {
+		return
+	}
+	if dst.Annotations == nil {
+		dst.Annotations = map[string]string{}
+	}
+	dst.Annotations[key] = value
+}
+
+func validateCommitOverrideInjectSecrets(cfg *sandboxtypes.CubeNetworkConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	for ruleIdx, rule := range cfg.Rules {
+		if rule == nil || rule.Action == nil || !rule.Action.Allow {
+			continue
+		}
+		for injectIdx, inject := range rule.Action.Inject {
+			if inject != nil && strings.TrimSpace(inject.Secret) == "" {
+				return fmt.Errorf(
+					"%w: cube_network_config.rules[%d].action.inject[%d].secret is empty; "+
+						"public create_request responses omit inject secrets, so re-supply the secret or omit create_request",
+					ErrInvalidCommitOverride, ruleIdx, injectIdx,
+				)
+			}
+		}
+	}
+	return nil
 }
 
 func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP string, createReq, storedReq *sandboxtypes.CreateCubeSandboxReq) {
@@ -906,7 +1053,7 @@ func ResolveSharedCommittedTemplateScope(ctx context.Context, templateID, instan
 				meta.originMachineType = frozenOriginMachineTypeFromReplicas(replicas, meta.originNodeID)
 			}
 		}
-		templateCommitCompatCache.Set(templateID, meta, templateCacheTTL())
+		templateCommitCompatCache.Set(templateID, meta, templateCacheSetTTL())
 	}
 	if !meta.committed {
 		return nil, false, nil

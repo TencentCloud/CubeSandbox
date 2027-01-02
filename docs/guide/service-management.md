@@ -111,6 +111,10 @@ The two most common config entry points:
 - Top-level env: `/usr/local/services/cubetoolbox/.one-click.env`
 - Per-component: `Cubelet/config/config.toml`, `Cubelet/dynamicconf/conf.yaml`, `CubeMaster/conf.yaml`, `cubeproxy/global.conf`, `coredns/Corefile.template`
 
+::: warning Static component configs are replaced on upgrade
+`--mode=upgrade` preserves `.one-click.env` and `Cubelet/dynamicconf/conf.yaml`, but replaces static configs (`CubeMaster/conf.yaml`, `CubeTemplateCenter/conf.yaml`, `Cubelet/config/config.toml`, `coredns/Corefile.template`, etc.) from the new package. The installer backs up your old files beforehand and pauses if it detects local edits to the first three; re-apply your customizations from the backup after upgrading. See [one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#upgrading-and-component-config-files).
+:::
+
 Restart the **service that consumes that config**:
 
 ```bash
@@ -249,6 +253,7 @@ Under `cubelet_conf`:
 | `common_timeout_insec` | Generic CubeMaster→Cubelet RPC timeout for non-create paths. |
 | `create_image_timeout_insec` | Timeout for CubeMaster to instruct a single compute node to **download an image**. It covers downloading, validating, and storing the rootfs artifact. Increase it for large images, low-bandwidth connections, or slow disks. The default is `300` seconds. |
 | `app_snapshot_timeout_insec` | Timeout for CubeMaster to instruct a single compute node to **create a template**. It covers starting the temporary VM, waiting for its readiness probe, saving memory and disk state, cleaning up the temporary VM, and returning the result. If unset or set to a non-positive value, it defaults to `300` seconds. Increase it when network conditions are poor or the template is large. |
+| `default_restart_policy` | Cluster default restart policy when a create request omits `restartPolicy` (`OnFailure`, `Never`, or `Always`). Defaults to `OnFailure` when unset. |
 
 The image-download and template-creation timeouts are independent and each starts when its corresponding RPC begins. Example configuration:
 
@@ -265,6 +270,21 @@ sudo systemctl restart cube-sandbox-cubemaster.service
 ```
 
 For relevant details, see [Sandbox lifecycle — Operational Notes](lifecycle.md#cluster-default-idle-timeout-default_timeout_insec).
+
+### Host directory mounts {#host-mount}
+
+Host directory mounts (`metadata["host-mount"]`) are **disabled by default**. To enable them, edit `extra_conf` in `CubeMaster/conf.yaml` and restart CubeMaster:
+
+```yaml
+extra_conf:
+  enable_host_mount: true
+  allowed_host_mount_prefixes:
+    - "/data/shared/"
+```
+
+This setting only applies to newly created sandboxes; existing sandboxes keep their mounts across pause/resume and restart. On Kubernetes, set `hostMount.enabled: true` in Helm values — see [Helm Install](kubernetes/install.md).
+
+Each allowed prefix and its parent directories must be controlled by the operator: sandboxes must not be able to rename or replace them. The prefix itself may be a symlink (for example `/data -> /mnt/ssd/data`), but Cubelet rejects any hostPath that reaches a symlink below the prefix, so a symlink created inside the prefix cannot redirect a mount. Upgrade CubeMaster before Cubelet: a new Cubelet behind an old CubeMaster only accepts prefixes with no symlinks in their path. A sandbox created before the CubeMaster upgrade keeps the original request it was created with, which has no allowed root recorded; Cubelet anchors its restart check at `/` for it, so its restart fails (`must be reachable from allowed root "/" without symlinks`) if the allowed prefix has a symlinked ancestor (for example `/data -> /mnt/ssd/data`). Recreate such sandboxes after the upgrade.
 
 ## Reading logs
 

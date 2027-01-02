@@ -12,12 +12,16 @@ CubeSandbox control-plane services run as stateless Deployments and roll with st
 
 ::: tip Before you upgrade
 - **Preserve egress settings:** Back up each node's `Cubelet/dynamicconf/conf.yaml`. Same-node upgrades preserve node-local network settings, including `common.dns_learn_server_ip_check_enabled` (missing key staged as `false`). After upgrade the node keeps the previous DNS learning path until an operator sets that key to `true`. See [platform global egress policy](../network-policy.md#platform-global-egress-policy). Keep DNS and `cubeNode.operatorAllowOut` in `-f runtime-values.yaml` on every upgrade; use `[]` to clear operator grants.
+- **Compute-node kernel:** CubeEgress requires Linux kernel **≥ 5.4.259** on compute nodes. See [Egress Proxy · Host kernel](../security-proxy.md#host-kernel).
+- **Upgrade Cubelet and CubeEgress together:** Shared-IP L3 fallback is written by CubeVS into `ingress_sessions` and read by CubeEgress. In the same compute-node upgrade, apply the new chart and bump `images.nodeInit`, `images.cubelet`, and `images.cubeEgress`. The chart mounts only the host directory `/sys/fs/bpf/cube-egress` into CubeEgress, and node-init creates that directory. CubeEgress keeps `CAP_SYS_ADMIN` and root workers so it can look up `ingress_sessions`. The chart sets CubeEgress `seccompProfile: RuntimeDefault`; Docker and containerd RuntimeDefault allow `bpf()` when the container has `CAP_SYS_ADMIN`. Cubelet still pins `ingress_sessions` at `/sys/fs/bpf/ingress_sessions` and publishes a second pin of the same map at `/sys/fs/bpf/cube-egress/ingress_sessions`. After that subdirectory is mounted at `/sys/fs/bpf`, CubeEgress sees `/sys/fs/bpf/ingress_sessions`. After opening that map, the master process and worker 0 allow lookup, `BPF_OBJ_GET`, and map info so a replaced export pin can trigger a reload; other workers may only lookup. CubeEgress waits up to 10 seconds for the host export pin `/sys/fs/bpf/cube-egress/ingress_sessions` (container path `/sys/fs/bpf/ingress_sessions`). If that pin is still missing, named L7 rules keep serving, L3 fallback stays closed, and `/admin/v1/health` reports `fallback_ready: false`. When the pin later appears, worker 0 reloads nginx. After Cubelet recover re-attaches the TAP program, it converges leftover `/56` and `/48` L7 rows to `/58` and bumps `policy_version` only when that rewrite happened, so established L7 sessions restamp. Until that converge finishes, a leftover `/56` or `/48` L7 row can hide a shorter L3 allow during the `/56` fallback lookup.
 - **Upgrading from `v0.9.0` or earlier:** Introduces node-local `global_deny_out` configured in `Cubelet/dynamicconf/conf.yaml` (`common.global_egress_policy`, hot-reloaded by Cubelet; `deny_enabled` defaults to `false`) and the DNS learning server IP check (`common.dns_learn_server_ip_check_enabled`; missing key staged as `false` on upgrade). Node-local `cubeNode.operatorAllowOut` (`common.operator_allow_out`) remains supported for both fresh installs and upgrades (supporting IPv4 CIDRs as well as `<ip>[/32]:<port>:tcp|udp` and `<ip>[/32]:icmp`), layered into sandbox-level `allow_out_v3` while preserving L7 interception. As in `v0.9.0`, effective IPv4 resolvers (default or custom) receive sandbox UDP/TCP 53 grants on demand when domain or L7 domain rules are configured. Before enabling per-node denies (`deny_enabled: true`), ensure `deny_out` does not cover required DNS resolvers or `operatorAllowOut` targets. After the upgrade, set `dns_learn_server_ip_check_enabled: true` on a canary node and verify `dns_learn_ipchk` before rolling the check out. See the [upgrade plan](../network-policy.md#upgrade-from-v0-9-0).
 - **Upgrading from `v0.8.0` or earlier to `v0.9.0`**: Compute workloads moved from legacy DaemonSets to per-node StatefulSets, so existing sandboxes on old nodes cannot be preserved across the upgrade. See [Migrating from legacy DaemonSets (`v0.8.0` to `v0.9.0`)](#migrating-from-legacy-daemonsets) first.
 - If your upgrade includes database schema changes (especially upgrading PostgreSQL from `v0.8.0` or earlier), review [Database and version migration notes](#database-and-version-migration-notes) first.
 - Change only the image `tag` keys you intend to bump in `runtime-values.yaml`. See [Workload boundaries and recreate rules](#workload-boundaries-and-recreate-rules) to check which workload each image targets.
 - This release enables Cubestor by default. A cluster that had it off must set `cubeCubestor.enabled: false` to upgrade without turning it on.
-- This release emits control-plane business logs to `stdout`/`stderr` by default. Set `controlPlane.logs.console.enabled=false` to keep file logging; see [Database and version migration notes](#database-and-version-migration-notes) for upgrade details.
+- This release emits control-plane business logs to `stdout`/`stderr` by default. Set `controlPlane.logs.console.enabled=false` to keep container-local file logging (only `cubeProxy.logs.hostPath` stays on the host); see [Database and version migration notes](#database-and-version-migration-notes) for upgrade details.
+- This release defaults new sandboxes to `restartPolicy: OnFailure` and disables the implicit `envd` liveness probe by default. To keep the previous behavior, set `controlPlane.master.defaultRestartPolicy: Never` in `runtime-values.yaml` and/or `common.default_liveness_probe.enabled: true` in `Cubelet/dynamicconf/conf.yaml`.
+- This release disables host directory mounts by default on fresh installs. Existing clusters keep their current setting automatically when upgrading with this chart (set `hostMount.enabled: false` to turn it off); for offline/GitOps renders (`helm template`, Argo CD, Flux), set `hostMount.enabled` explicitly (`true` to keep host-mount enabled).
 :::
 
 **Crossing the lifecycle coordinator change is not a rolling upgrade.** Fence lifecycle writes and ingress wake requests. Drain work accepted by the old coordinator and suspend any automation that could recreate it. Then delete its Deployment using foreground propagation and wait for all of its ReplicaSets and Pods to disappear. Scaling the Deployment to zero is not enough.
@@ -76,13 +80,19 @@ Update the target image `tag` values in your local `runtime-values.yaml` (the sa
 ```yaml
 images:
   cubelet:
-    tag: v0.9.1
+    tag: v1.0.0-rc2
+  cubeEgress:
+    tag: v1.0.0-rc2
+  nodeInit:
+    tag: v1.0.0-rc2
   # Add control-plane or toolchain tags only if upgrading them together, e.g.:
   # master:
-  #   tag: v0.9.1
+  #   tag: v1.0.0-rc2
   # cubeShim:
-  #   tag: v0.9.1
+  #   tag: v1.0.0-rc2
 ```
+
+This release's shared-IP L3 fallback needs those three tags in the same compute-node upgrade. See the tip at the top of this page.
 
 Keep batch filters out of `runtime-values.yaml`. Put this release's scope in a separate file, for example `rollout-green.yaml`:
 
@@ -218,6 +228,8 @@ The Operator manages the following per-node workloads. For routine releases, **c
 | Component to upgrade | Workload | Values image key | Recreates Big Pod? |
 | --- | --- | --- | --- |
 | `cubelet` (includes embedded network runtime) | **Big Pod** (`cube-node` StatefulSet) | `images.cubelet` | **Yes** |
+| `cube-egress` (L7 proxy) | **Big Pod** (`cube-node` StatefulSet) | `images.cubeEgress` | **Yes** |
+| `cube-egress-net` (host TPROXY rules) | **Big Pod** (`cube-node` StatefulSet) | `images.cubeEgressNet` | **Yes** |
 | `wait-node-prep` init / Bootstrap ready marker | **Big Pod** / **Bootstrap** / **JuiceFS** / **Cubestor** | `images.waitNodePrep` | **Yes** |
 | shim / kernel / guest artifacts / sandbox agent disk | **Installer** (`cube-node-installer`) | `images.cubeShim`, `images.cubeKernel`, `images.cubeGuest`, `images.cubeAgent` | No |
 | node-init / node preflight logic | **Bootstrap** (`cube-node-bootstrap`) | `images.nodeInit` | No |
@@ -225,6 +237,8 @@ The Operator manages the following per-node workloads. For routine releases, **c
 | Node-local JuiceFS mount | **JuiceFS** (`cube-juicefs`) | `images.juicefs` | Only if the Big Pod template also changes; both share one pause/resume cycle |
 | Node-local Cubestor mount & daemon | **Cubestor** (`cube-cubestor`) | `images.cubestord`, `images.juicefs` | Only if the Big Pod template also changes; both share one pause/resume cycle |
 | Node telemetry | **Node Collector** (`node-otelcol`) | `observability.otelCollector.image` | No |
+
+This release's shared-IP L3 fallback needs `images.cubelet` and `images.cubeEgress` bumped together in the same compute-node upgrade, plus `images.nodeInit` so bootstrap creates `/sys/fs/bpf/cube-egress`. See the tip at the top of this page.
 
 ### Other changes that recreate the Big Pod
 
@@ -352,10 +366,15 @@ After the node reboots and the new PVM init confirms the live fingerprint matche
 - **PostgreSQL upgrades from `v0.8.0` or earlier**: A migration that adds a column (`ADD COLUMN`) can cause cached reads on older connections to fail with `SQLSTATE 0A000` ([Issue #2380](https://github.com/TencentCloud/CubeSandbox/issues/2380)). Drain and stop every old instance reading affected tables before starting upgraded components or running out-of-band migrations (note that CubeOps defaults to `RollingUpdate` with `maxSurge: 1`, and multi-replica CubeMaster with `RollingUpdate` can also overlap old and new Pods). Resume traffic after migrations complete and fresh connections are established.
 :::
 
+::: warning Private sandboxes updated before GHSA-hrph-w9wm-p3hg
+- On affected versions, a network update that omitted `allowPublicTraffic` cleared it from the stored create spec while the running sandbox stayed private. This fix makes inbound settings create-only and keeps their create-time values, but **does not backfill** specs that were already cleared.
+- After upgrading, recreate any private sandbox that received such an update before forking or cloning it. Sending `"allowPublicTraffic": false` in a later update no longer repairs the spec — the field is ignored. Until the sandbox is recreated, treat a fork response with no `trafficAccessToken` as a public sandbox.
+:::
+
 ::: info Control-plane console logging (default on)
 - **Rollout and mixed versions**: The first upgrade rolls all five control-plane Deployments. During a mixed-version rollout, keep `controlPlane.logs.console.enabled=false` until all control-plane images are updated.
 - **Local retention**: Container logs follow kubelet CRI rotation and are lost when a Pod is recreated. For durable retention, enable centralized component log collection (see [Observability](../observability.md)).
-- **External CubeProxy log shippers**: In console mode, CubeProxy writes access and error logs to `stdout`/`stderr` instead of `cubeProxy.logs.hostPath`. Update external log agents to collect container logs and clean up old host-path files, or set `controlPlane.logs.console.enabled=false` to keep file collection.
+- **External CubeProxy log shippers**: In console mode, CubeProxy writes access and error logs to `stdout`/`stderr` instead of `cubeProxy.logs.hostPath`. Update external log agents to collect container logs from `/var/log/pods` and clean up old host-path files, or set `controlPlane.logs.console.enabled=false` to keep CubeProxy host-path file collection (other control-plane components write container-local files in that mode; `cubeProxy.logs.hostPath` is retained for backward compatibility).
 - **Access control**: CubeProxy access logs (including request paths and query parameters) are visible through `kubectl logs`; review namespace Pod-log RBAC in shared clusters.
 :::
 

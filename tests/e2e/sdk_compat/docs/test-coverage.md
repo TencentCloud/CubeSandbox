@@ -40,7 +40,7 @@ pytest --run-e2e -m "lifecycle and slow"
 | `cases/lifecycle/test_list_metadata_filter.py` | sandbox list `metadata` filter: values E2B's SDKs percent-encode twice (space, `/`, non-ASCII, `=`, `&`, `%`), multi-key AND, single-encoded values from older callers (as written, `urlencode`, `quote`; an escaped `&` stays in the value), hand-built URL needs the value's `&`/`=` double-encoded, 400 on a value that is not key=value pairs (v1 and v2) | `lifecycle`; SDK cases run on the `e2b` backend only | P1 |
 | `cases/lifecycle/test_list_state_filter.py` | `GET /v2/sandboxes` comma-separated `state`, whole-request 400 on any bad token, default list limited to states E2B can parse, paused/running separation; E2B SDK `SandboxQuery(state=...)` | `lifecycle`; paused cases also `pause_resume`; SDK cases run on the `e2b` backend only | P1 |
 | `cases/lifecycle/test_auto_lifecycle.py` | business traffic keeps the sandbox running, idle auto-pause, manual/authorized wake, reentrant resume, auto-kill, manual pause before timeout | `platform_lifecycle`, node idle observation, CubeProxy, partially Code Interpreter | P1 + `slow`, daily run |
-| `cases/lifecycle/test_restart_policy.py` | policy on info, default Never, rejected values, healthy sandbox stays up, guest crash keeps id and durable file, kill does not restart, maxRestarts gives up, exit 0 only restarts Always, non-zero main-process exit, backoff schedule, stable-period reset, pause during backoff, pause and resume after a cold restart, delete during backoff, liveness failure | `restart_policy` (CubeSandbox only). Runs with `--run-e2e`. Cluster needs envd on port 49983. Pause cases also need `pause_resume` | P1 control plane; P2/P3 + `slow` for crash, exit, backoff and give-up |
+| `cases/lifecycle/test_restart_policy.py` | policy on info, default OnFailure, rejected values, healthy sandbox stays up, guest crash keeps id and durable file, kill does not restart, maxRestarts gives up, exit 0 only restarts Always, non-zero main-process exit, default-policy restart without a probe, backoff schedule, stable-period reset, pause during backoff, pause and resume after a cold restart, delete during backoff, explicit liveness failure, livenessProbe-only default policy, template-inherited probe and caller Never | `restart_policy` (CubeSandbox only). Runs with `--run-e2e`. Liveness cases need a template exposing envd on port 49983. Pause cases also need `pause_resume`. The template-inherited case commits through `cubemastercli` and skips when it or `CUBE_MASTER_ADDR:CUBE_MASTER_PORT` is unavailable | P1 control plane; P2/P3 + `slow` for crash, exit, backoff and give-up |
 
 `platform_lifecycle` exercises node idle timeouts and traffic-triggered wake via CubeProxy.
 E2B is not enabled yet because its lifecycle create parameters must be aligned
@@ -141,7 +141,11 @@ running sandbox (`network_dynamic_update`, CubeSandbox only):
 - **the updated policy surviving pause/resume**, since pause packages the sandbox
   from Cubelet's own store rather than from the network runtime state file;
 - converging under repeated updates, guarding the incremental map diff against
-  leaked or double-freed entries.
+  leaked or double-freed entries;
+- **an egress update leaving a private sandbox private**, including a fork of
+  that sandbox: inbound access is create-only, so sending
+  `allow_public_traffic=True` on the update must not drop the traffic token
+  requirement (`network_public_access` + `fork`).
 
 The established-connection cases use the guest-side holder in
 `framework/network_probe.py`, which keeps poking the peer on purpose: a revoked
@@ -205,6 +209,13 @@ policies after an SDK pause + connect resume:
   listed target;
 - restricted public access still requires a traffic access token after resume
   (CubeProxy HostIP rewrite path).
+
+`cases/network/test_l7_shared_ip.py` covers two identities on one learned
+address (`network_l7_egress`, CubeSandbox only):
+
+- after the named L7 host is resolved, that host still follows its L7 rule;
+- another SNI/Host to the same IP follows the sandbox L3 verdict: allow when
+  internet access is on, CubeEgress `403` when L3 would deny.
 
 `cases/network/test_l7_catch_all.py` covers a `"*"` L7 rule
 (`network_l7_egress` + `network_dns_allow`, CubeSandbox only):
@@ -302,9 +313,22 @@ cross-sandbox sharing. `test_snapshot_clone_rollback.py` additionally verifies:
   the writable raw host mount and preserving the read-only mount.
 
 These cases require both the CubeSandbox-only `host_mount` and
-`rollback_clone` capabilities. They mount the configured allowed-prefix root
-read-write and a provisioned child read-only, then isolate payloads in
-UUID-named directories so parallel runs do not collide.
+`rollback_clone` capabilities, and skip unless CubeMaster enables
+`extra_conf.enable_host_mount` (empty-list and disabled-switch checks still run
+when off). They mount the configured allowed-prefix root read-write and a
+provisioned child read-only, then isolate payloads in UUID-named directories so
+parallel runs do not collide.
+
+`test_boundary.py` also covers symlink escapes. A symlink planted under the
+allowed prefix (or a nested prefix directory replaced by a symlink) must be
+rejected by Cubelet with a "without symlinks" error instead of exposing the
+link target. The overlapping-prefix cases require
+`SDK_E2E_HOST_MOUNT_NESTED_PREFIX` to name a prefix nested below
+`SDK_E2E_HOST_MOUNT_PREFIX`; they skip when it is unset. They also assert that
+Cubelet anchors the error at the broadest matching prefix. In
+`cases/lifecycle/test_cold_start_mounts.py`, `test_restart_rejects_symlinked_host_mount_source`
+replaces the host source with a symlink while the sandbox runs and asserts the
+cold restart fails instead of re-binding the link target.
 
 ## 3. Coverage Boundaries
 

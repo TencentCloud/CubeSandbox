@@ -479,22 +479,34 @@ def _build_network_update_body(network: Dict[str, Any]) -> Dict[str, Any]:
             "network.allow_internet_access must be a bool, got "
             f"{type(allow_internet_access).__name__}"
         )
-    body = _build_network_payload(network, allow_internet_access=allow_internet_access)
+    # ``allow_internet_access`` is not a payload key (see below); it is
+    # emitted at the top level here, so strip it before delegating.
+    payload_network = {
+        k: v for k, v in network.items() if k != "allow_internet_access"
+    }
+    body = _build_network_payload(
+        payload_network, allow_internet_access=allow_internet_access
+    )
     if "allow_internet_access" in network:
         body["allowInternetAccess"] = allow_internet_access
     return body
 
 
-_NETWORK_UPDATE_KEYS = frozenset(
+# Keys accepted inside the ``network`` dict that :func:`_build_network_payload`
+# translates. ``allow_internet_access`` is deliberately absent: on create it
+# is a separate ``Sandbox.create`` argument (matching E2B), and on update
+# :func:`_build_network_update_body` emits it at the top level.
+_NETWORK_PAYLOAD_KEYS = frozenset(
     {
         "allow_out",
         "deny_out",
         "rules",
-        "allow_internet_access",
         "allow_public_traffic",
         "mask_request_host",
     }
 )
+
+_NETWORK_UPDATE_KEYS = _NETWORK_PAYLOAD_KEYS | {"allow_internet_access"}
 
 
 def _build_network_payload(
@@ -506,7 +518,15 @@ def _build_network_payload(
 
     Shared by sandbox creation and :meth:`Sandbox.update_network` so both accept
     exactly the same argument shape and run the same client-side validation.
+    Unknown keys are rejected rather than silently dropped, so a camelCase or
+    misspelled key cannot produce a sandbox without the requested policy.
     """
+    unknown = set(network) - _NETWORK_PAYLOAD_KEYS
+    if unknown:
+        raise ValueError(
+            f"network has unsupported keys: {sorted(unknown)!r}; "
+            f"supported keys are {sorted(_NETWORK_PAYLOAD_KEYS)!r}"
+        )
     _validate_allow_out_domains_require_deny_all(
         network.get("allow_out"),
         network.get("deny_out"),

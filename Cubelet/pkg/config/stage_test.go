@@ -284,3 +284,31 @@ func TestStageFile(t *testing.T) {
 		t.Fatal("staged file changed on validation error")
 	}
 }
+
+func TestStageConfigPreservesDefaultLivenessProbe(t *testing.T) {
+	packaged := readPackagedConfig(t)
+
+	installed := "common:\n  default_liveness_probe:\n    enabled: true\n"
+	data, err := StageBytes(packaged, []byte(installed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decodePackagedConfig(t, data)
+	if got.Common.DefaultLivenessProbe == nil || got.Common.DefaultLivenessProbe.Enabled == nil ||
+		!*got.Common.DefaultLivenessProbe.Enabled {
+		t.Fatalf("default_liveness_probe not preserved: %+v", got.Common.DefaultLivenessProbe)
+	}
+	prev := cfg.Swap(&got)
+	t.Cleanup(func() { cfg.Store(prev) })
+	if !DefaultLivenessProbeEnabled() {
+		t.Fatal("preserved default_liveness_probe did not enable the switch")
+	}
+
+	fresh, err := StageBytes(packaged, []byte("common: {}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodePackagedConfig(t, fresh); got.Common.DefaultLivenessProbe != nil {
+		t.Fatalf("default_liveness_probe injected without installed key: %+v", got.Common.DefaultLivenessProbe)
+	}
+}

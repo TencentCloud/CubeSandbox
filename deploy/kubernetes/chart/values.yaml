@@ -19,66 +19,66 @@ global:
 images:
   cubeNodeOperator:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-node-operator
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
   # PVM host workload init: installs/configures the PVM kernel and may reboot the host.
   pvmHostBootstrap:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-pvm-host-bootstrap
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   # Node bootstrap init: validates KVM/XFS, prepares host directories, checks CubeMaster reachability.
   nodeInit:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-node-init
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   # Big Pod wait-node-prep initContainer + bootstrap write-ready/hold.
   waitNodePrep:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-wait-node-prep
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   # Big Pod per-component runtime images.
   cubelet:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubelet
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   # Node-local ops-agent: applies CubeOps-desired config to dynamicconf.
   opsAgent:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-ops-agent
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   cubeShim:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-shim
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   cubeKernel:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-kernel
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   cubeGuest:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-guest
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   cubeAgent:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-agent
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   master:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-master
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   api:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-api
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   # Standalone template build service. Built from
@@ -86,39 +86,39 @@ images:
   # because it is the process that pulls images and makes the ext4.
   templateCenter:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-templatecenter
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   ops:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-ops
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   cubemastercli:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubemastercli
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   proxy:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   cubeEgress:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   cubeEgressNet:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress-net
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   # Cubestor data-plane daemon (cubestord) and CLI (cubestorcli) image used by
   # the per-node Cubestor StatefulSet.
   cubestord:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   # JuiceFS client image used by the format Job and per-node mount StatefulSet.
@@ -130,12 +130,12 @@ images:
   # JuiceFS volume controller (derived from images.juicefs + gRPC bridge).
   volumeJuicefsController:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-volume-juicefs-controller
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   webui:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-webui
-    tag: v0.9.1
+    tag: v1.0.0-rc2
     pullPolicy: IfNotPresent
 
   # Used by the post-install Job that merges *.cubeProxy.domain into cluster CoreDNS.
@@ -248,7 +248,12 @@ controlPlane:
   enabled: true
   namespaceScoped: true
   # Emit control-plane business logs to stdout/stderr for `kubectl logs` and
-  # CRI log collection; set to false to restore local file logging.
+  # `/var/log/pods` CRI collection (recommended for both bundled and external
+  # collectors; compute-node components log to hostPaths.dataLog files plus
+  # their container logs in /var/log/pods, e.g. cubestord stderr).
+  # Setting enabled=false disables stdout output and writes container-local
+  # rolling files (emptyDir for Master/TemplateCenter, container filesystem for
+  # API/Ops — NOT host /data/log; only CubeProxy retains legacy cubeProxy.logs.hostPath).
   logs:
     console:
       enabled: true
@@ -271,6 +276,9 @@ controlPlane:
     # CubeMaster -> Cubelet AppSnapshot RPC timeout. Increase for large
     # templates or slow networks/disks.
     appSnapshotTimeoutSeconds: 300
+    # Default restart policy for new sandboxes when not explicitly specified.
+    # Allowed: OnFailure, Never, Always.
+    defaultRestartPolicy: OnFailure
     # Empty picks automatically: inherits controlPlane.deploymentStrategy
     # (RollingUpdate) when not mounting a ReadWriteOnce PVC, and falls back to
     # Recreate when mounting an RWO PVC so a surge Pod never hangs on
@@ -1181,6 +1189,10 @@ cubeProxy:
       initialDelaySeconds: 30
       periodSeconds: 20
       failureThreshold: 6
+  # Retained for backward compatibility with pre-console external log shippers
+  # when controlPlane.logs.console.enabled=false (other control-plane components
+  # write container-local files in that mode). With replicas > 1 on the same
+  # node, Pods share this directory; keep console.enabled=true instead.
   logs:
     hostPath: /data/log/cube-proxy
   resources: {}
@@ -1250,7 +1262,9 @@ cubeEgress:
       enabled: true
       path: /admin/v1/health
       port: 9091
-      initialDelaySeconds: 30
+      # CubeEgress waits up to 10s for the ingress_sessions pin. A missing
+      # pin does not block nginx; keep a short first-check delay for boot.
+      initialDelaySeconds: 90
       periodSeconds: 20
       failureThreshold: 6
   # Sidecar resource defaults. Guarantees each cube-egress instance gets a
@@ -1396,8 +1410,9 @@ cubeCubestor:
     # 4420 (nvme), 10809 (nbd), or 10810 (ublk). Override if it collides with
     # another host service.
     port: ""
-    # I/O queues per device for nvme (defaults to 4 when empty) and ublk
-    # (defaults to daemon default 8 when empty); ignored for nbd.
+    # Default per-volume I/O queues/connections for nvme, nbd, and ublk
+    # (1..=128; defaults to 4 when empty; runtime upper bound is
+    # min(online CPUs, worker threads)).
     ioQueues: ""
     # Kernel module parameters for NBD mode (applied on first modprobe nbd).
     nbdsMax: 1000
@@ -1405,18 +1420,19 @@ cubeCubestor:
     # Kernel module parameter for ublk mode (applied on first modprobe ublk_drv).
     ublksMax: 10240
   daemon:
-    threads: 16
+    # Leave commented out to let cubestord auto-derive worker threads from online CPUs (4x, clamped to 16..=256).
+    # threads: 16
     logLevel: info
     verifyCrc: false
     verifyPolicy: abort
     # Optional backend tuning written to cubestor.conf [backend].
-    # reclaimLowMB / reclaimHighMB are bare MiB integers (default 10 GiB / 100 GiB).
+    # Leave reclaimLowMB / reclaimHighMB commented out to use cubestord's
+    # built-in capacity-based defaults (low = 10% of local filesystem capacity,
+    # min 1 GiB, capped at 25% below 4 GiB; high = 2 * low). Bare MiB integers.
     reclaim: ""
-    reclaimLowMB: 10240
-    reclaimHighMB: 102400
+    # reclaimLowMB: 10240
+    # reclaimHighMB: 102400
     reclaimInterval: 60
-    sharedFallbackLow: ""
-    sharedFallbackHigh: ""
     sharedCache: ""
     sharedCacheMaxIo: ""
     # Optional [cli] sync throttling (e.g. syncBandwidth: "200M").
@@ -1642,6 +1658,18 @@ hostPaths:
   # remain on a filesystem that is not torn down with the Pod overlay.
   runVc: /data/cubelet/run/vc
 
+# Register externally deployed volume drivers on CubeMaster and Cubelet.
+# Packaged drivers are registered first (s3 remains the default driver).
+# Each role selects its transport by setting either socketPath (rpc) or
+# binaryPath (binary); master and node may use different transports.
+volumePlugins:
+  extra: []
+  # - name: myfs
+  #   master:
+  #     socketPath: myfs-controller.myfs.svc:9200
+  #   node:
+  #     binaryPath: /data/cube-shared/plugins/myfs-node
+
 # COS volume plugin credentials (volume-cos.conf). Plugin binaries ship in
 # cube-master / cubelet images; this Secret mounts the conf next to them.
 # Leave enabled=false to install a cluster without COS volume support.
@@ -1733,6 +1761,11 @@ helmTest:
     repository: busybox
     tag: "1.36"
     pullPolicy: IfNotPresent
+
+# Host directory mounts (disabled by default on fresh installs).
+# Set enabled: true/false explicitly (required for offline/GitOps renders),
+# or leave unset on `helm upgrade` to keep the cluster's current setting.
+hostMount: {}
 
 # Observability suite (opt-in: disabled by default).
 # Enable via --set observability.enabled=true (metrics on by default; logs opt-in).

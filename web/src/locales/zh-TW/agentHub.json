@@ -74,10 +74,12 @@
         "doneAction": "已配置 · 修改"
       },
       "template": {
-        "title": "準備龍蝦助手範本",
-        "desc": "在應用市場安裝輕量版或 all-in-one 龍蝦助手映像，作為建立助手的系統範本。",
+        "title": "準備助手範本",
+        "desc": "在應用市場安裝 OpenClaw 映像並啟用到數位助手，建立助手時選擇該已註冊範本。",
         "action": "去應用市場",
-        "doneAction": "已就緒 · 檢視"
+        "doneAction": "已就緒 · 檢視",
+        "errorDesc": "無法載入助手範本，請重試以確認是否已有可用範本。",
+        "retryAction": "重試"
       }
     }
   },
@@ -118,6 +120,9 @@
     "dialogs": {
       "renameTitle": "重新命名助手範本",
       "deleteTitle": "下架助手範本"
+    },
+    "errors": {
+      "loadFailed": "無法載入助手範本。"
     },
     "fields": {
       "sourceAgent": "來源助手",
@@ -308,8 +313,7 @@
         "comingSoon": "建設中"
       }
     },
-    "templateHint": "可選擇已釋出的數位助手範本；不選擇時使用系統預設範本",
-    "templateLoading": "範本載入中...",
+    "templateHint": "建立助手前，請選擇一個已註冊或已釋出的助手範本。",
     "templateSelected": "將使用助手範本：{{templateId}}",
     "templateFields": {
       "model": "模型",
@@ -318,15 +322,19 @@
       "sourceAgent": "來源助手",
       "createdAt": "釋出時間"
     },
-    "templateOptions": {
-      "default": "系統預設範本"
+    "templateStatus": {
+      "loading": "範本載入中...",
+      "error": "範本載入失敗，請重試。",
+      "empty": "暫無可用的助手範本，請先從範本市場註冊，或從現有助手釋出範本。",
+      "unselected": "請選擇助手範本",
+      "unavailable": "所選範本已不可用，請重新選擇。"
     },
-    "persistenceHint": "完整快照型支援整個 Sandbox 製作快照；檔案共享型會把 OpenClaw 檔案持久化到 host，快照/分身只複製共享檔案狀態。",
+    "persistenceHint": "完整快照型製作整個 Sandbox 快照，不依賴 host-mount。檔案共享型會把 OpenClaw 檔案持久化到 host，需要先開啟 CubeMaster extra_conf.enable_host_mount。",
     "persistenceInheritedHint": "已選擇數位助手範本，狀態管理模式將直接繼承範本釋出時的設定。",
     "persistenceOptions": {
       "sharedFiles": {
         "title": "檔案共享型",
-        "description": "OpenClaw 檔案掛載到 host，適合長期儲存會話、配置和憑證託管狀態。"
+        "description": "將 OpenClaw 檔案掛載到 host。需要先開啟 CubeMaster host-mount，否則建立和分身會失敗。"
       },
       "fullSnapshot": {
         "title": "完整快照型",
@@ -349,7 +357,9 @@
     "actions": {
       "cancel": "取消",
       "submit": "建立",
-      "submitting": "孵化中…"
+      "submitting": "孵化中…",
+      "retryTemplates": "重新載入",
+      "openTemplateStore": "開啟範本市場"
     },
     "errors": {
       "nameRequired": "請填寫助手名稱",

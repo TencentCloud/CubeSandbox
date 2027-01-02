@@ -29,11 +29,12 @@ use crate::backend::overlay::format::{
     chunk_alloc_bitmap_begin, chunk_data_begin, chunk_delta_bitmap_begin, chunk_meta_begin,
     cubestor_block, cubestor_is_block, cubestor_is_cached, header_load, header_span_supported,
     load_cache_preferences, load_u32, load_u64, local_header_update, local_header_written,
-    new_volume_uuid, patch_u32, set_global_flag, set_name, unix_time, validate_local_header_layout,
-    volume_image_len, CubestorInfo, CUBESTOR_ABSENT, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE,
-    CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES, CUBESTOR_LOCAL_OFF_HEADER_SIZE,
-    CUBESTOR_LOCAL_OFF_INCOMPAT, CUBESTOR_LOCAL_OFF_VERSION, CUBESTOR_L_F_DELTA,
-    CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_MIN_VERSION,
+    new_volume_uuid, overlay_pair_mismatch, patch_u32, set_global_flag, set_name, unix_time,
+    validate_local_header_layout, volume_image_len, CubestorInfo, CUBESTOR_ABSENT,
+    CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES,
+    CUBESTOR_LOCAL_OFF_FLAGS, CUBESTOR_LOCAL_OFF_HEADER_SIZE, CUBESTOR_LOCAL_OFF_INCOMPAT,
+    CUBESTOR_LOCAL_OFF_VERSION, CUBESTOR_L_F_DELTA, CUBESTOR_L_F_READONLY,
+    CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_L_F_WRITE_ERROR_SEEN, CUBESTOR_MIN_VERSION,
     CUBESTOR_OFF_CHUNK_BLOCKS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO,
 };
 use crate::core::{Error, Result};
@@ -128,8 +129,7 @@ impl CheckResult {
 }
 
 struct SharedView {
-    virtual_size: u64,
-    block_size: u32,
+    info: CubestorInfo,
     full: bool,
     map: Vec<u32>,
     alloc: Vec<u8>,
@@ -252,20 +252,14 @@ fn check_overlay(local: &Path, shared: &Path, fix: bool) -> Result<CheckResult> 
         }
     };
     if let Some(local_info) = load_global_path(local) {
-        if local_info.virtual_size != view.virtual_size || local_info.block_size != view.block_size
-        {
+        if let Some(field) = overlay_pair_mismatch(&local_info, &view.info) {
             result.issues.push(issue(
                 &local.display().to_string(),
-                format!(
-                    "local virtual_size {} block_size {} does not match shared virtual_size {} block_size {}",
-                    local_info.virtual_size,
-                    local_info.block_size,
-                    view.virtual_size,
-                    view.block_size
-                ),
+                format!("local and shared metadata field {field} differs"),
                 true,
                 false,
             ));
+            return Ok(result);
         }
     }
     let local_result = check_image(local, Role::Local, fix, Some(&view))?;
@@ -313,9 +307,8 @@ fn load_shared_view(path: &Path) -> std::result::Result<SharedView, String> {
         );
     }
     Ok(SharedView {
-        virtual_size: info.virtual_size,
-        block_size: info.block_size,
         full: (info.global_flags & CUBESTOR_G_F_FULL) != 0,
+        info,
         map,
         alloc,
     })
@@ -382,9 +375,6 @@ fn check_image(
     };
     if let Err(detail) = note_length(&mut image, &mut result) {
         result.issues.push(issue(&image.label, detail, true, false));
-        return Ok(result);
-    }
-    if image.info.local_header_begin == 0 {
         return Ok(result);
     }
     repair_local_header(&mut image, &mut result)?;
@@ -823,7 +813,7 @@ fn repair_local_header(image: &mut ImageFix, result: &mut CheckResult) -> Result
                 false,
                 true,
             ));
-            if let Err(detail) = synthesize_local_header(image) {
+            if let Err(detail) = synthesize_local_header(image, &raw) {
                 result.issues.push(issue(&image.label, detail, true, false));
                 return Ok(());
             }
@@ -845,7 +835,7 @@ fn repair_local_header(image: &mut ImageFix, result: &mut CheckResult) -> Result
             false,
             true,
         ));
-        if let Err(detail) = synthesize_local_header(image) {
+        if let Err(detail) = synthesize_local_header(image, &raw) {
             result.issues.push(issue(&image.label, detail, true, false));
             return Ok(());
         }
@@ -854,8 +844,14 @@ fn repair_local_header(image: &mut ImageFix, result: &mut CheckResult) -> Result
     Ok(())
 }
 
-fn synthesize_local_header(image: &mut ImageFix) -> std::result::Result<(), String> {
-    image.info.local_flags = 0;
+fn synthesize_local_header(
+    image: &mut ImageFix,
+    raw: &[u8; CUBESTOR_HEADER_SIZE],
+) -> std::result::Result<(), String> {
+    // A rebuild writes a new page, bypassing local_header_update. Even if the
+    // framing is damaged, preserve the record of a previous write failure.
+    image.info.local_flags =
+        load_u64(&raw[CUBESTOR_LOCAL_OFF_FLAGS..]) & CUBESTOR_L_F_WRITE_ERROR_SEEN;
     if matches!(image.role, Role::File | Role::Standalone) {
         image.info.global_flags |= CUBESTOR_G_F_FULL;
         image.info.sync_state = CUBESTOR_SYNC_SYNCED;
@@ -1555,6 +1551,40 @@ mod tests {
     }
 
     #[test]
+    fn check_fix_keeps_write_error_when_rebuilding_local_header() {
+        use crate::backend::overlay::format::CUBESTOR_LOCAL_OFF_ALLOC_LOADED;
+
+        let dir = scratch("write-error");
+        local::create(&dir, "vol", 16384, 0, CUBESTOR_BLOCK_SIZE).unwrap();
+        let path = dir.join("vol");
+        let fd = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
+        let mut info = read_header(fd.as_raw_fd()).unwrap();
+        info.local_flags = CUBESTOR_L_F_WRITE_ERROR_SEEN;
+        for (offset, value) in [
+            (CUBESTOR_LOCAL_OFF_ALLOC_LOADED, u32::MAX),
+            (CUBESTOR_LOCAL_OFF_VERSION, 0),
+        ] {
+            let mut raw = [0; CUBESTOR_HEADER_SIZE];
+            info.store_local(&mut raw);
+            patch_u32(&mut raw, offset, value);
+            pwrite_full(fd.as_raw_fd(), &raw, info.local_header_begin).unwrap();
+            let fixed = check(
+                Target::Image {
+                    path: &path,
+                    role: Role::File,
+                },
+                true,
+            )
+            .unwrap();
+            assert_eq!(fixed.status_code(), 0, "{}", fixed.render());
+            assert!(fixed.render().contains("-> rebuild"));
+            let repaired = read_header(fd.as_raw_fd()).unwrap();
+            assert_ne!(repaired.local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN, 0);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unknown_local_incompat_feature_is_fatal_and_not_rebuilt() {
         let dir = scratch("unknown-incompat");
         local::create(&dir, "vol", 16384, 0, CUBESTOR_BLOCK_SIZE).unwrap();
@@ -2191,6 +2221,63 @@ mod tests {
             repaired_bad.local_flags & CUBESTOR_L_F_RECLAIMABLE,
             0,
             "check --fix must clear inconsistent RECLAIMABLE without READONLY"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_overlay_rejects_mismatched_metadata_without_touching_local() {
+        use crate::backend::overlay::format::{header_store, local_header_store};
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-check-overlay-mismatch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let shared_path = dir.join("shared.img");
+        let local_path = dir.join("local.img");
+
+        // Shared has DATA_VERIFY, local does not (both 4 MiB / 4 KiB => same chunk_meta_bytes).
+        let mut sh = CubestorInfo::with_journal_verify(4 << 20, "vol", "", 4096, 0, true).unwrap();
+        sh.global_flags |= CUBESTOR_G_F_FULL;
+        let loc = CubestorInfo::with_journal_verify(4 << 20, "vol", "", 4096, 0, false).unwrap();
+        let write_img = |path: &Path, info: &CubestorInfo, with_local: bool| {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            f.set_len(image_end(info)).unwrap();
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            header_store(&mut raw, info);
+            pwrite_full(f.as_raw_fd(), &raw, 0).unwrap();
+            if with_local {
+                let mut lraw = [0u8; CUBESTOR_HEADER_SIZE];
+                local_header_store(&mut lraw, info);
+                pwrite_full(f.as_raw_fd(), &lraw, info.local_header_begin).unwrap();
+            }
+        };
+        write_img(&shared_path, &sh, false);
+        write_img(&local_path, &loc, true);
+
+        let res = check(
+            Target::Overlay {
+                local: &local_path,
+                shared: &shared_path,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.status_code(), 2, "{}", res.render());
+        assert!(
+            res.render().contains("data_verify"),
+            "expected data_verify mismatch, got:\n{}",
+            res.render()
         );
         let _ = fs::remove_dir_all(&dir);
     }

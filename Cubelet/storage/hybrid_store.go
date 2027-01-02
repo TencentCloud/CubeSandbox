@@ -47,11 +47,8 @@ const (
 	cubestorErrVolumeBusy          = "VOLUME_BUSY"
 	cubestorErrVolumeMapped        = "VOLUME_MAPPED"
 	cubestorErrVolumeAlreadySynced = "VOLUME_ALREADY_SYNCED"
-	cubestorErrVolumeCorrupt       = "VOLUME_CORRUPT"
 	cubestorErrDeviceNotAttached   = "DEVICE_NOT_ATTACHED"
 	cubestorErrBusy                = "BUSY"
-	cubestorErrUnsupported         = "UNSUPPORTED"
-	cubestorErrIOError             = "IO_ERROR"
 )
 
 var (
@@ -70,9 +67,6 @@ var (
 	// image right now because an export still holds its overlay lock. It is not
 	// a failure: the publisher retries while remote_status stays in progress.
 	errCubestorPublishBusy = errors.New("cubestor object is busy")
-	// errCubestorInfoIncomplete marks `info` output whose header fields are not
-	// yet populated (missing or zero virtual_size) during concurrent import.
-	errCubestorInfoIncomplete = errors.New("incomplete cubestor info")
 )
 
 // cubestorCLIError represents the structured JSON error object written to
@@ -181,6 +175,7 @@ type HybridStore struct {
 	run         cubestorCommandRunner
 
 	memory *memoryDevices
+	image  *memoryDevices
 
 	devMu         sync.Mutex
 	devEpoch      uint64
@@ -567,13 +562,7 @@ func (s *HybridStore) ImportVolume(ctx context.Context, srcPath, name, volumeTyp
 	}
 	unlock := s.nameLocks.lock(name)
 	defer unlock()
-	importArgs := []string{"import", "--file", srcPath, "--name", name, "--type", volumeType}
-	if s.verifyCRC {
-		importArgs = append(importArgs, "--verify")
-	}
-	if s.configPath == "" {
-		importArgs = append(importArgs, "--dir", s.sharedDir, "--local-dir", s.localDir)
-	}
+	importArgs := s.buildImportArgs(srcPath, name, volumeType)
 	if _, err := s.command(ctx, importArgs...); err != nil {
 		if isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists) {
 			return fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, name, cowKindVolume)
@@ -775,7 +764,7 @@ func (s *HybridStore) CreateDefaultMediumVolume(ctx context.Context, sandboxID, 
 	if err != nil {
 		return nil, err
 	}
-	if err := initDefaultMediumDevice(volume.FilePath); err != nil {
+	if err := initDefaultMediumDevice(ctx, volume.FilePath); err != nil {
 		cleanupErr := s.DeleteByKind(context.Background(), name, cowKindVolume)
 		return nil, fmt.Errorf("initialize cubestor default medium %s: %w", name, errors.Join(err, cleanupErr))
 	}
@@ -856,7 +845,7 @@ func (s *HybridStore) CreateTemplateBuildRootfs(ctx context.Context, templateID 
 	if err != nil {
 		return nil, err
 	}
-	if err := initDefaultMediumDevice(volume.FilePath); err != nil {
+	if err := initDefaultMediumDevice(ctx, volume.FilePath); err != nil {
 		cleanupErr := s.DeleteByKind(context.Background(), name, cowKindVolume)
 		return nil, fmt.Errorf("initialize cubestor template rootfs %s: %w", name, errors.Join(err, cleanupErr))
 	}
@@ -1424,11 +1413,7 @@ func (s *HybridStore) publishVolumeLocked(ctx context.Context, name string) erro
 // isSharedVolumeFull reports whether name already exists as a complete (FULL)
 // image in the shared layer.
 func (s *HybridStore) isSharedVolumeFull(ctx context.Context, name string) (bool, error) {
-	dir := s.sharedDir
-	if s.configPath != "" {
-		dir = ""
-	}
-	info, err := s.infoOverlay(ctx, dir, name)
+	info, err := s.infoOverlay(ctx, s.sharedImageInfoDir(), name)
 	if err != nil {
 		if errors.Is(err, ErrCowObjectMissing) {
 			return false, nil
@@ -1472,16 +1457,22 @@ func (s *HybridStore) prepareLocked(ctx context.Context, name string, immutableS
 }
 
 func (s *HybridStore) deactivateLocked(ctx context.Context, name string) error {
-	if s.memory != nil {
-		s.memory.mu.Lock()
-		d := s.memory.entries[name]
-		inUse := len(s.memory.pending[name]) > 0 || (d != nil && len(d.refs) > 0)
-		s.memory.mu.Unlock()
+	for _, pool := range []*memoryDevices{s.memory, s.image} {
+		if pool == nil {
+			continue
+		}
+		pool.mu.Lock()
+		d := pool.entries[name]
+		inUse := len(pool.pending[name]) > 0 || (d != nil && len(d.refs) > 0)
+		pool.mu.Unlock()
 		if inUse {
+			if pool == s.image {
+				return fmt.Errorf("%w: cubestor image %s still in use", ErrCubestorBusy, name)
+			}
 			return fmt.Errorf("cubestor memory %s still in use", name)
 		}
 		if d != nil {
-			return s.detachMemory(ctx, name, d)
+			return s.detachManagedDevice(ctx, pool, name, d)
 		}
 	}
 	// Let Cubestor locate and flush the export even when its binding is stale.
@@ -1688,7 +1679,7 @@ func parseCubestorInfo(out []byte) (cubestorInfo, error) {
 				return info, fmt.Errorf("invalid virtual_size %q: %w", fields[1], err)
 			}
 			if size == 0 {
-				return info, fmt.Errorf("%w: zero virtual_size", errCubestorInfoIncomplete)
+				return info, errors.New("incomplete cubestor info: zero virtual_size")
 			}
 			info.virtualSize = size
 			hasSize = true
@@ -1705,7 +1696,7 @@ func parseCubestorInfo(out []byte) (cubestorInfo, error) {
 		}
 	}
 	if !hasSize {
-		return info, fmt.Errorf("%w: virtual_size missing from cubestorcli info output", errCubestorInfoIncomplete)
+		return info, errors.New("incomplete cubestor info: virtual_size missing from cubestorcli info output")
 	}
 	return info, nil
 }
@@ -1731,19 +1722,25 @@ func (s *HybridStore) GetMetrics(ctx context.Context) (map[string]uint64, error)
 		"snapshot_count": 0,
 		"local_objects":  0,
 	}
-	if s.memory != nil {
-		s.memory.mu.Lock()
-		for _, d := range s.memory.entries {
-			metrics["memory_devices"]++
-			metrics["memory_refs"] += uint64(len(d.refs))
+	for _, pool := range []*memoryDevices{s.memory, s.image} {
+		if pool == nil {
+			continue
+		}
+		prefix := pool.kindLabel()
+		devices, refs := prefix+"_devices", prefix+"_refs"
+		idle, pins := prefix+"_devices_idle", prefix+"_pins"
+		pool.mu.Lock()
+		for _, d := range pool.entries {
+			metrics[devices]++
+			metrics[refs] += uint64(len(d.refs))
 			if !d.idle.IsZero() {
-				metrics["memory_devices_idle"]++
+				metrics[idle]++
 			}
 			if d.pin != nil {
-				metrics["memory_pins"]++
+				metrics[pins]++
 			}
 		}
-		s.memory.mu.Unlock()
+		pool.mu.Unlock()
 	}
 	// Scan only the node-local XFS overlay directory; sharedDir holds objects
 	// across the entire cluster on JuiceFS, where O(N) FUSE stats stall metrics.
@@ -1779,6 +1776,9 @@ func (s *HybridStore) Close(_ context.Context) error {
 	}
 	if s.memory != nil {
 		s.memory.stop()
+	}
+	if s.image != nil {
+		s.image.stop()
 	}
 	s.devMu.Lock()
 	clear(s.ownedDevice)

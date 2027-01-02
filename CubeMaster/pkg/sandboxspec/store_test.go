@@ -7,6 +7,7 @@ package sandboxspec
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -134,4 +135,40 @@ func TestGetAnnotationsReadsOnlyPersistedAnnotations(t *testing.T) {
 	again, err := GetAnnotations(context.Background(), "sb-qos")
 	require.NoError(t, err)
 	assert.Equal(t, "keep", again["unrelated"])
+}
+
+// TestDeleteTargetsPrimaryKey ensures soft-deleting a spec row updates by
+// primary key rather than WHERE sandbox_id = ? AND deleted_at IS NULL, which
+// otherwise triggers MySQL index_merge deadlocks with idx_sandbox_spec_deleted_at.
+func TestDeleteTargetsPrimaryKey(t *testing.T) {
+	setupSpecStore(t)
+	ctx := context.Background()
+	require.NoError(t, Put(ctx, "sb-del", &sandboxtypes.CreateCubeSandboxReq{InstanceType: "cubebox"}, PutOptions{HostID: "node-a"}))
+
+	testDB := getDB()
+	var deleteSQLs []string
+	const cbName = "test:capture_spec_soft_delete"
+	require.NoError(t, testDB.Callback().Delete().After("gorm:delete").Register(cbName, func(tx *gorm.DB) {
+		deleteSQLs = append(deleteSQLs, tx.Statement.SQL.String())
+	}))
+	t.Cleanup(func() {
+		_ = testDB.Callback().Delete().Remove(cbName)
+	})
+
+	require.NoError(t, Delete(ctx, "sb-del"))
+	// Deleting again or deleting a missing sandbox is an idempotent no-op.
+	require.NoError(t, Delete(ctx, "sb-del"))
+	require.NoError(t, Delete(ctx, "sb-missing"))
+
+	require.Len(t, deleteSQLs, 1, "expected exactly one soft-delete UPDATE")
+	lower := strings.ToLower(deleteSQLs[0])
+	whereIdx := strings.Index(lower, " where ")
+	require.Greater(t, whereIdx, 0, "expected WHERE clause in %q", deleteSQLs[0])
+	where := lower[whereIdx:]
+	require.Contains(t, where, "id = ?", "soft-delete UPDATE must filter by primary key: %s", deleteSQLs[0])
+	require.NotContains(t, where, "sandbox_id", "soft-delete UPDATE must not combine sandbox_id with deleted_at IS NULL: %s", deleteSQLs[0])
+
+	place, err := GetPlacement(ctx, "sb-del")
+	require.NoError(t, err)
+	require.False(t, place.Found)
 }

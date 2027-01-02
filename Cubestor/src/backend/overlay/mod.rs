@@ -15,40 +15,65 @@
 
 //! Overlay backend: local files stacked on shared baselines.
 
+pub(crate) mod emergency;
 pub mod format;
 pub mod reclaim;
 pub mod shared;
 mod store;
+mod write_error;
 mod writebehind;
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub use format::*;
 pub use store::{
     CubestorState, ExportSession, VerifyPolicy, DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES,
     DEFAULT_SHARED_META_CACHE_BYTES,
 };
+pub use write_error::{persist_write_error, LocalFlagsLock};
 pub use writebehind::WriteBehindConfig;
 
 /// Maximum read request size copied from shared into local by default.
 /// Zero (the default) disables the size limit so reads of any size are eligible.
 pub const DEFAULT_SHARED_CACHE_MAX_IO_BYTES: u64 = 0;
 
-use crate::core::{Backend, Error, Result};
+use crate::core::{Backend, Error, Result, WriteCheck};
 use crate::io_util::open_path;
 use crate::observe;
-use crate::plugins::shared_grpc::connect_shared_grpc;
+use crate::plugins::shared_grpc::connect_shared_grpc_with_options;
 use crate::plugins::shared_plugin::load_shared_plugin;
 use crate::ratelimit::{RwLimit, StorageRateLimit};
 
-use shared::{DirectoryShared, SharedStore};
+use shared::{
+    DirectoryShared, MountFingerprint, RecoveringSharedStore, SharedRetryPolicy, SharedStore,
+    ShutdownSignal,
+};
+
+/// Configuration for opening an [`OverlayBackend`].
+#[derive(Clone, Debug, Default)]
+pub struct OverlayOptions {
+    pub follow_enabled: bool,
+    /// Copy eligible shared data pages into the local layer on read.
+    pub cache_shared: bool,
+    /// Maximum read request size eligible for shared-to-local cache fill.
+    /// Zero (`DEFAULT_SHARED_CACHE_MAX_IO_BYTES`) allows reads of any size.
+    pub cache_shared_max_io_bytes: u64,
+    pub shared_io_timeout: Option<Duration>,
+}
 
 pub struct OverlayBackend {
     state: Arc<CubestorState>,
+    emergency: Mutex<Option<emergency::Monitor>>,
     reclaim_thread: Mutex<Option<reclaim::ReclaimThread>>,
+    shutdown: Arc<ShutdownSignal>,
+    shared_mount: Option<MountFingerprint>,
+    /// Unwrapped external store used by reclaim so a down plugin/gRPC backend
+    /// fails fast and pauses reclaim rather than holding `.reclaim.lock` in
+    /// daemon retry loops.
+    reclaim_store: Option<Arc<dyn SharedStore>>,
 }
 
 impl OverlayBackend {
@@ -77,226 +102,68 @@ impl OverlayBackend {
     }
 
     pub fn open(local_dir: &Path, shared_dir: &Path, follow_enabled: bool) -> Result<Self> {
-        Self::open_with_fallback(local_dir, shared_dir, follow_enabled, 0, 0, false)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_with_limits(
-        local_dir: &Path,
-        shared_dir: &Path,
-        follow_enabled: bool,
-        low_bytes: u64,
-        high_bytes: u64,
-        cache_shared: bool,
-        volume: RwLimit,
-        local: RwLimit,
-        shared: RwLimit,
-    ) -> Result<Self> {
-        let backend = Self::open_with_limits_and_cache_limit(
+        Self::open_with_options(
             local_dir,
             shared_dir,
-            follow_enabled,
-            low_bytes,
-            high_bytes,
-            cache_shared,
-            DEFAULT_SHARED_CACHE_MAX_IO_BYTES,
-            volume,
-            local,
-            shared,
-        )?;
-        Ok(backend)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_with_limits_and_cache_limit(
-        local_dir: &Path,
-        shared_dir: &Path,
-        follow_enabled: bool,
-        low_bytes: u64,
-        high_bytes: u64,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-        volume: RwLimit,
-        local: RwLimit,
-        shared: RwLimit,
-    ) -> Result<Self> {
-        let mut backend = Self::open_with_fallback_and_cache_limit(
-            local_dir,
-            shared_dir,
-            follow_enabled,
-            low_bytes,
-            high_bytes,
-            cache_shared,
-            cache_shared_max_io_bytes,
-        )?;
-        let state = Arc::get_mut(&mut backend.state).ok_or_else(|| {
-            Error::einval("rate limit must be installed before an export is opened")
-        })?;
-        state.install_limits(volume, StorageRateLimit { local, shared });
-        Ok(backend)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_with_reclaim(
-        local_dir: &Path,
-        shared_dir: &Path,
-        follow_enabled: bool,
-        low_bytes: u64,
-        high_bytes: u64,
-        cache_shared: bool,
-        volume: RwLimit,
-        local: RwLimit,
-        shared: RwLimit,
-        reclaim: reclaim::ReclaimSettings,
-    ) -> Result<Self> {
-        Self::open_with_reclaim_and_cache_limit(
-            local_dir,
-            shared_dir,
-            follow_enabled,
-            low_bytes,
-            high_bytes,
-            cache_shared,
-            DEFAULT_SHARED_CACHE_MAX_IO_BYTES,
-            volume,
-            local,
-            shared,
-            reclaim,
+            OverlayOptions {
+                follow_enabled,
+                ..Default::default()
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_with_reclaim_and_cache_limit(
+    pub fn open_with_options(
         local_dir: &Path,
         shared_dir: &Path,
-        follow_enabled: bool,
-        low_bytes: u64,
-        high_bytes: u64,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-        volume: RwLimit,
-        local: RwLimit,
-        shared: RwLimit,
-        reclaim: reclaim::ReclaimSettings,
+        options: OverlayOptions,
     ) -> Result<Self> {
-        let backend = Self::open_with_limits_and_cache_limit(
-            local_dir,
-            shared_dir,
-            follow_enabled,
-            low_bytes,
-            high_bytes,
-            cache_shared,
-            cache_shared_max_io_bytes,
-            volume,
-            local,
-            shared,
-        )?;
-        if reclaim.level == 0 {
-            observe::info(format_args!("reclaim disabled"));
-            return Ok(backend);
-        }
-        backend.enable_reclaim(reclaim)
-    }
-
-    /// `cache_shared` copies eligible shared data pages into local.
-    pub fn open_with_fallback(
-        local_dir: &Path,
-        shared_dir: &Path,
-        follow_enabled: bool,
-        low_bytes: u64,
-        high_bytes: u64,
-        cache_shared: bool,
-    ) -> Result<Self> {
-        Self::open_with_fallback_and_cache_limit(
-            local_dir,
-            shared_dir,
-            follow_enabled,
-            low_bytes,
-            high_bytes,
-            cache_shared,
-            DEFAULT_SHARED_CACHE_MAX_IO_BYTES,
-        )
-    }
-
-    /// A zero `cache_shared_max_io_bytes` makes every read eligible for
-    /// shared-to-local cache fill.
-    pub fn open_with_fallback_and_cache_limit(
-        local_dir: &Path,
-        shared_dir: &Path,
-        follow_enabled: bool,
-        low_bytes: u64,
-        high_bytes: u64,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-    ) -> Result<Self> {
-        if high_bytes != 0 && (low_bytes == 0 || high_bytes <= low_bytes) {
+        let local_abs = fs::canonicalize(local_dir).map_err(|e| Error::from_io("local-dir", e))?;
+        if !local_abs.is_dir() {
             return Err(Error::einval(
-                "shared-fallback-high must be greater than shared-fallback-low",
+                "local-dir and shared-dir must be directories",
             ));
         }
-        let local_abs = fs::canonicalize(local_dir).map_err(|e| Error::from_io("local-dir", e))?;
-        let shared_abs =
-            fs::canonicalize(shared_dir).map_err(|e| Error::from_io("shared-dir", e))?;
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let policy = SharedRetryPolicy::daemon(options.shared_io_timeout, Arc::clone(&shutdown));
+        let dir_store = DirectoryShared::open_with_policy(shared_dir, policy)?;
+        let shared_abs = dir_store.canonical_path().to_path_buf();
         if local_abs == shared_abs {
             return Err(Error::einval(
                 "local-dir and shared-dir must be different directories",
             ));
         }
-        if !local_abs.is_dir() || !shared_abs.is_dir() {
-            return Err(Error::einval(
-                "local-dir and shared-dir must be directories",
-            ));
-        }
-        let (low_bytes, high_bytes) =
-            fallback_limits(&local_abs, &shared_abs, low_bytes, high_bytes)?;
-        let shared_store = Arc::new(DirectoryShared::open(&shared_abs)?);
+        let shared_mount = Some(dir_store.mount_fingerprint().clone());
+        let shared_store = Arc::new(dir_store);
         finish_open(
             local_abs,
             shared_abs.to_string_lossy().into_owned(),
             false,
             shared_store,
-            follow_enabled,
-            low_bytes,
-            high_bytes,
-            cache_shared,
-            cache_shared_max_io_bytes,
+            &options,
+            shutdown,
+            shared_mount,
+            None,
         )
     }
 
     /// Open overlay storage whose shared layer is a C ABI plugin.
     /// `shared-dir` and this plugin are alternatives. Reclaim still deletes
     /// only local files; a plugin supplies the shared header check.
-    #[allow(clippy::too_many_arguments)]
     pub fn open_plugin(
         local_dir: &Path,
         plugin: &Path,
         plugin_config: &str,
-        follow_enabled: bool,
-        low_bytes: u64,
-        high_bytes: u64,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
+        options: OverlayOptions,
     ) -> Result<Self> {
-        if high_bytes != 0 && (low_bytes == 0 || high_bytes <= low_bytes) {
-            return Err(Error::einval(
-                "shared-fallback-high must be greater than shared-fallback-low",
-            ));
-        }
         let local_abs = fs::canonicalize(local_dir).map_err(|e| Error::from_io("local-dir", e))?;
         if !local_abs.is_dir() {
             return Err(Error::einval("local-dir must be a directory"));
         }
-        let store = load_shared_plugin(plugin, plugin_config)?;
-        if low_bytes != 0 && !store.capabilities().shared_fallback {
-            return Err(Error::einval(
-                "shared plugin does not support shared-fallback; set shared-fallback-low to 0 and omit shared-fallback-high, or set both to 0",
-            ));
-        }
-        let config_path = Path::new(plugin_config);
-        let (low_bytes, high_bytes) = if low_bytes != 0 && config_path.is_dir() {
-            fallback_limits(&local_abs, config_path, low_bytes, high_bytes)?
-        } else {
-            (low_bytes, high_bytes)
-        };
+        let raw_store = load_shared_plugin(plugin, plugin_config)?;
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let policy = SharedRetryPolicy::daemon(options.shared_io_timeout, Arc::clone(&shutdown));
+        let store: Arc<dyn SharedStore> =
+            Arc::new(RecoveringSharedStore::new(Arc::clone(&raw_store), policy));
         let label = plugin.display().to_string();
         observe::info(format_args!(
             "overlay shared plugin {label} config {plugin_config}"
@@ -306,52 +173,36 @@ impl OverlayBackend {
             String::new(),
             true,
             store,
-            follow_enabled,
-            low_bytes,
-            high_bytes,
-            cache_shared,
-            cache_shared_max_io_bytes,
+            &options,
+            shutdown,
+            None,
+            Some(raw_store),
         )
     }
 
     /// Open overlay storage whose shared layer is the filesystem gRPC forwarder.
     /// The endpoint is `HOST:PORT` or a URL. Reclaim still deletes only local files.
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_grpc(
-        local_dir: &Path,
-        endpoint: &str,
-        follow_enabled: bool,
-        low_bytes: u64,
-        high_bytes: u64,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-    ) -> Result<Self> {
-        if high_bytes != 0 && (low_bytes == 0 || high_bytes <= low_bytes) {
-            return Err(Error::einval(
-                "shared-fallback-high must be greater than shared-fallback-low",
-            ));
-        }
+    pub fn open_grpc(local_dir: &Path, endpoint: &str, options: OverlayOptions) -> Result<Self> {
         let local_abs = fs::canonicalize(local_dir).map_err(|e| Error::from_io("local-dir", e))?;
         if !local_abs.is_dir() {
             return Err(Error::einval("local-dir must be a directory"));
         }
-        let store = connect_shared_grpc(endpoint)?;
-        if low_bytes != 0 && !store.capabilities().shared_fallback {
-            return Err(Error::einval(
-                "shared grpc server does not support shared-fallback; set shared-fallback-low to 0 and omit shared-fallback-high, or set both to 0",
-            ));
-        }
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let raw_store =
+            connect_shared_grpc_with_options(endpoint, options.shared_io_timeout, Some(&shutdown))?;
+        let policy = SharedRetryPolicy::daemon(options.shared_io_timeout, Arc::clone(&shutdown));
+        let store: Arc<dyn SharedStore> =
+            Arc::new(RecoveringSharedStore::new(Arc::clone(&raw_store), policy));
         observe::info(format_args!("overlay shared grpc {endpoint}"));
         finish_open(
             local_abs,
             endpoint.to_string(),
             true,
             store,
-            follow_enabled,
-            low_bytes,
-            high_bytes,
-            cache_shared,
-            cache_shared_max_io_bytes,
+            &options,
+            shutdown,
+            None,
+            Some(raw_store),
         )
     }
 
@@ -369,36 +220,51 @@ impl OverlayBackend {
         Ok(self)
     }
 
+    pub(crate) fn enable_emergency(
+        mut self,
+        threshold: Option<u64>,
+        reclaim: Option<&reclaim::ReclaimSettings>,
+    ) -> Result<Self> {
+        self.emergency = Mutex::new(emergency::Monitor::start(
+            Arc::clone(&self.state),
+            threshold,
+            reclaim,
+        )?);
+        Ok(self)
+    }
+
     /// Start the local reclaim thread. Shared data is only inspected.
     pub fn enable_reclaim(self, settings: reclaim::ReclaimSettings) -> Result<Self> {
+        let local_path = PathBuf::from(&self.state.local_dir);
+        // CLI sync and manual reclaim still use the lock at level 0.
+        reclaim::prepare_reclaim_lock(&local_path);
         if settings.level == 0 {
             observe::info(format_args!("reclaim disabled"));
             return Ok(self);
         }
-        let local_path = Path::new(&self.state.local_dir).to_path_buf();
         let total = reclaim::filesystem_total_bytes(&local_path)
             .map_err(|e| Error::from_io("statvfs local-dir", e))?;
-        let effective = settings
-            .resolve(
-                total,
-                self.state.fallback_low_bytes,
-                self.state.fallback_high_bytes,
-            )
-            .map_err(Error::einval)?;
+        let effective = settings.resolve(total).map_err(Error::einval)?;
         let shared = if self.state.uses_shared_plugin() {
-            reclaim::ReclaimTarget::Store(self.state.shared_store_arc())
+            let store = self
+                .reclaim_store
+                .as_ref()
+                .map(Arc::clone)
+                .unwrap_or_else(|| self.state.shared_store_arc());
+            reclaim::ReclaimTarget::Store(store)
         } else {
-            reclaim::ReclaimTarget::Directory(PathBuf::from(&self.state.shared_dir))
+            reclaim::ReclaimTarget::Directory {
+                path: PathBuf::from(&self.state.shared_dir),
+                expected_mount: self.shared_mount.clone(),
+            }
         };
-        let state = Arc::clone(&self.state);
-        let thread = reclaim::ReclaimThread::start(
-            effective,
-            local_path,
-            shared,
-            Arc::new(move || {
-                state.refresh_local_available_sample();
-            }),
-        );
+        let thread = reclaim::ReclaimThread::start(effective, local_path, shared);
+        if let Some(paused) = &thread.cache_fill_paused {
+            self.state
+                .cache_fill_paused
+                .set(Arc::clone(paused))
+                .map_err(|_| Error::einval("level-2 reclaim already enabled"))?;
+        }
         *self
             .reclaim_thread
             .lock()
@@ -413,11 +279,10 @@ fn finish_open(
     shared_label: String,
     plugin: bool,
     shared_store: Arc<dyn SharedStore>,
-    follow_enabled: bool,
-    low_bytes: u64,
-    high_bytes: u64,
-    cache_shared: bool,
-    cache_shared_max_io_bytes: u64,
+    options: &OverlayOptions,
+    shutdown: Arc<ShutdownSignal>,
+    shared_mount: Option<MountFingerprint>,
+    reclaim_store: Option<Arc<dyn SharedStore>>,
 ) -> Result<OverlayBackend> {
     let local_dirfd = open_path(
         &local_abs,
@@ -431,37 +296,30 @@ fn finish_open(
         plugin,
         local_dirfd,
         shared_store,
-        follow_enabled,
-        low_bytes,
-        high_bytes,
-        cache_shared,
-        cache_shared_max_io_bytes,
+        options.follow_enabled,
+        options.cache_shared,
+        options.cache_shared_max_io_bytes,
     )?);
     observe::info(format_args!(
-        "overlay backend local {} shared {} follow {follow_enabled} shared-fallback-low {low_bytes} shared-fallback-high {high_bytes} shared-cache {} shared-cache-max-io {cache_shared_max_io_bytes}",
+        "overlay backend local {} shared {} follow {} shared-cache {} shared-cache-max-io {}",
         local_abs.display(),
-        if shared_label.is_empty() { "plugin" } else { shared_label.as_str() },
-        if cache_shared { "all" } else { "off" },
+        if shared_label.is_empty() {
+            "plugin"
+        } else {
+            shared_label.as_str()
+        },
+        options.follow_enabled,
+        if options.cache_shared { "all" } else { "off" },
+        options.cache_shared_max_io_bytes,
     ));
     Ok(OverlayBackend {
         state,
+        emergency: Mutex::new(None),
         reclaim_thread: Mutex::new(None),
+        shutdown,
+        shared_mount,
+        reclaim_store,
     })
-}
-
-fn fallback_limits(local: &Path, shared: &Path, low: u64, high: u64) -> Result<(u64, u64)> {
-    if low == 0 {
-        return Ok((0, 0));
-    }
-    let local_meta = fs::metadata(local).map_err(|e| Error::from_io("stat local-dir", e))?;
-    let shared_meta = fs::metadata(shared).map_err(|e| Error::from_io("stat shared-dir", e))?;
-    if local_meta.dev() == shared_meta.dev() {
-        observe::warn(format_args!(
-            "shared fallback disabled: local-dir and shared-dir are on the same filesystem"
-        ));
-        return Ok((0, 0));
-    }
-    Ok((low, high))
 }
 
 impl Backend for OverlayBackend {
@@ -486,7 +344,23 @@ impl Backend for OverlayBackend {
         self.state.set_local_flags(export_name, flags)
     }
 
+    fn check_write(&self, name: &str) -> Result<WriteCheck> {
+        self.state.check_write(name)
+    }
+
+    fn append_space_stats(&self, out: &mut String) {
+        self.state.append_space_stats(out);
+    }
+
+    fn begin_shutdown(&self) {
+        self.shutdown.trigger();
+    }
+
     fn shutdown(&self) {
+        self.shutdown.trigger();
+        if let Some(monitor) = crate::io_util::lock_unpoison(&self.emergency).take() {
+            monitor.stop();
+        }
         if let Some(mut thread) = self
             .reclaim_thread
             .lock()
@@ -497,16 +371,341 @@ impl Backend for OverlayBackend {
         }
         self.state.flush_all_and_drain();
     }
+}
 
-    fn maintenance_interval_ms(&self) -> Option<u64> {
-        if self.state.fallback_low_bytes == 0 {
-            None
-        } else {
-            Some(5_000)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::overlay::format::{
+        local_header_store, volume_image_len, CubestorInfo, CUBESTOR_HEADER_SIZE,
+    };
+    use crate::backend::overlay::shared::{SharedCapabilities, SharedVolume};
+    use crate::core::IoFlags;
+    use crate::frontend::nbd::protocol::{
+        NBD_CMD_DISC, NBD_CMD_READ, NBD_CMD_WRITE, NBD_FLAG_C_FIXED_NEWSTYLE, NBD_FLAG_C_NO_ZEROES,
+        NBD_MAGIC, NBD_OPT_GO, NBD_REP_ACK, NBD_REP_INFO, NBD_REQUEST_MAGIC,
+        NBD_SIMPLE_REPLY_MAGIC,
+    };
+    use crate::frontend::nbd::{NbdConfig, NbdServer};
+    use crate::io_util::{pwrite_full, read_header};
+    use std::io::{self, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct ToggleVol {
+        inner: Box<dyn SharedVolume>,
+        down: Arc<AtomicBool>,
+    }
+
+    impl SharedVolume for ToggleVol {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            if self.down.load(Ordering::Acquire) {
+                return Err(io::Error::from_raw_os_error(libc::ENOTCONN));
+            }
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            self.inner.write_at(offset, buf)
+        }
+        fn get_size(&self) -> io::Result<u64> {
+            self.inner.get_size()
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.inner.sync_data()
         }
     }
 
-    fn maintain(&self) {
-        self.state.refresh_local_available();
+    struct ToggleStore {
+        inner: DirectoryShared,
+        down: Arc<AtomicBool>,
+    }
+
+    impl SharedStore for ToggleStore {
+        fn capabilities(&self) -> SharedCapabilities {
+            self.inner.capabilities()
+        }
+        fn open_volume(&self, name: &str, writable: bool) -> Result<Box<dyn SharedVolume>> {
+            if self.down.load(Ordering::Acquire) {
+                return Err(Error::new(libc::ENOTCONN, "shared outage"));
+            }
+            Ok(Box::new(ToggleVol {
+                inner: self.inner.open_volume(name, writable)?,
+                down: Arc::clone(&self.down),
+            }))
+        }
+        fn list_volumes(&self) -> Result<Vec<String>> {
+            self.inner.list_volumes()
+        }
+    }
+
+    fn nbd_connect(addr: std::net::SocketAddr, export: &str) -> TcpStream {
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut init = [0u8; 18];
+        sock.read_exact(&mut init).unwrap();
+        assert_eq!(
+            u64::from_be_bytes(init[0..8].try_into().unwrap()),
+            NBD_MAGIC
+        );
+        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+        sock.write_all(&cflags.to_be_bytes()).unwrap();
+
+        let nb = export.as_bytes();
+        let mut body = Vec::with_capacity(6 + nb.len());
+        body.extend_from_slice(&(nb.len() as u32).to_be_bytes());
+        body.extend_from_slice(nb);
+        body.extend_from_slice(&0u16.to_be_bytes());
+        let mut opt = Vec::with_capacity(16 + body.len());
+        opt.extend_from_slice(&0x4948_4156_454F_5054u64.to_be_bytes());
+        opt.extend_from_slice(&NBD_OPT_GO.to_be_bytes());
+        opt.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        opt.extend_from_slice(&body);
+        sock.write_all(&opt).unwrap();
+
+        loop {
+            let mut hdr = [0u8; 20];
+            sock.read_exact(&mut hdr).unwrap();
+            let rep = u32::from_be_bytes(hdr[12..16].try_into().unwrap());
+            let len = u32::from_be_bytes(hdr[16..20].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; len];
+            if len > 0 {
+                sock.read_exact(&mut payload).unwrap();
+            }
+            if rep == NBD_REP_ACK {
+                break;
+            }
+            assert_eq!(rep, NBD_REP_INFO, "unexpected NBD option reply {rep:#x}");
+        }
+        sock
+    }
+
+    fn nbd_pread(sock: &mut TcpStream, handle: u64, offset: u64, len: u32) -> Vec<u8> {
+        let mut req = [0u8; 28];
+        req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        req[6..8].copy_from_slice(&NBD_CMD_READ.to_be_bytes());
+        req[8..16].copy_from_slice(&handle.to_be_bytes());
+        req[16..24].copy_from_slice(&offset.to_be_bytes());
+        req[24..28].copy_from_slice(&len.to_be_bytes());
+        sock.write_all(&req).unwrap();
+
+        let mut rep = [0u8; 16];
+        sock.read_exact(&mut rep).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(rep[0..4].try_into().unwrap()),
+            NBD_SIMPLE_REPLY_MAGIC
+        );
+        assert_eq!(u32::from_be_bytes(rep[4..8].try_into().unwrap()), 0);
+        let mut data = vec![0u8; len as usize];
+        sock.read_exact(&mut data).unwrap();
+        data
+    }
+
+    fn nbd_pwrite(sock: &mut TcpStream, handle: u64, offset: u64, data: &[u8]) {
+        let mut req = [0u8; 28];
+        req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        req[6..8].copy_from_slice(&NBD_CMD_WRITE.to_be_bytes());
+        req[8..16].copy_from_slice(&handle.to_be_bytes());
+        req[16..24].copy_from_slice(&offset.to_be_bytes());
+        req[24..28].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        sock.write_all(&req).unwrap();
+        sock.write_all(data).unwrap();
+
+        let mut rep = [0u8; 16];
+        sock.read_exact(&mut rep).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(rep[0..4].try_into().unwrap()),
+            NBD_SIMPLE_REPLY_MAGIC
+        );
+        assert_eq!(u32::from_be_bytes(rep[4..8].try_into().unwrap()), 0);
+    }
+
+    fn nbd_disc(sock: &mut TcpStream) {
+        let mut req = [0u8; 28];
+        req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        req[6..8].copy_from_slice(&NBD_CMD_DISC.to_be_bytes());
+        let _ = sock.write_all(&req);
+    }
+
+    fn write_empty_local_image(
+        dir: &Path,
+        name: &str,
+        virtual_size: u64,
+        uuid: Option<[u8; 16]>,
+        full: bool,
+    ) {
+        let mut info = CubestorInfo::new_empty(virtual_size, name, "").unwrap();
+        if let Some(u) = uuid {
+            info.uuid = u;
+        }
+        if full {
+            info.global_flags |= crate::backend::overlay::format::CUBESTOR_G_F_FULL;
+        }
+        info.local_header_present = true;
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store(&mut raw);
+        let mut lraw = [0u8; CUBESTOR_HEADER_SIZE];
+        local_header_store(&mut lraw, &info);
+        let min_len = volume_image_len(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            info.chunk_count,
+        );
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(dir.join(name))
+            .unwrap();
+        f.set_len(min_len).unwrap();
+        pwrite_full(f.as_raw_fd(), &raw, 0).unwrap();
+        pwrite_full(f.as_raw_fd(), &lraw, info.local_header_begin).unwrap();
+    }
+
+    #[test]
+    fn nbd_dual_volume_local_hits_stay_responsive_during_shared_outage() {
+        let root = std::env::temp_dir().join(format!(
+            "cubestor-nbd-isolation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let local = root.join("local");
+        let shared = root.join("shared");
+        let seed_local = root.join("seed");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&seed_local).unwrap();
+
+        let virtual_size = 64 * 1024;
+        // Volume A: overlay volume whose pages are written/read locally (100% local hits).
+        write_empty_local_image(&seed_local, "vol-a", virtual_size, None, true);
+        std::fs::copy(seed_local.join("vol-a"), shared.join("vol-a")).unwrap();
+        let shdr_a = read_header(
+            std::fs::File::open(shared.join("vol-a"))
+                .unwrap()
+                .as_raw_fd(),
+        )
+        .unwrap();
+        write_empty_local_image(&local, "vol-a", virtual_size, Some(shdr_a.uuid), false);
+
+        // Volume B: shared image seeded with 0xCC on page 0 + clean local overlay.
+        let shared_payload = vec![0xCCu8; 4096];
+        write_empty_local_image(&seed_local, "vol-b", virtual_size, None, true);
+        {
+            let seed = crate::backend::local::LocalBackend::open(&seed_local, false).unwrap();
+            let s = seed.open("vol-b", false).unwrap();
+            s.pwrite(&shared_payload, 0, IoFlags::default()).unwrap();
+            s.flush().unwrap();
+            drop(s);
+            seed.shutdown();
+        }
+        std::fs::copy(seed_local.join("vol-b"), shared.join("vol-b")).unwrap();
+        let shdr = read_header(
+            std::fs::File::open(shared.join("vol-b"))
+                .unwrap()
+                .as_raw_fd(),
+        )
+        .unwrap();
+        write_empty_local_image(&local, "vol-b", virtual_size, Some(shdr.uuid), false);
+
+        let down = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let raw_store = Arc::new(ToggleStore {
+            inner: DirectoryShared::open(&shared).unwrap(),
+            down: Arc::clone(&down),
+        });
+        let recovering: Arc<dyn SharedStore> = Arc::new(RecoveringSharedStore::new(
+            raw_store,
+            SharedRetryPolicy::daemon(None, Arc::clone(&shutdown)),
+        ));
+        let backend = Arc::new(
+            finish_open(
+                local.clone(),
+                String::new(),
+                true,
+                recovering,
+                &OverlayOptions::default(),
+                shutdown,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        // Only 2 NBD workers while 4 concurrent clients stall on Volume B's
+        // shared outage -> proves workers are NOT blocked during recovery.
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: addr,
+                threads: Some(2),
+                conn_batch: 4,
+                readonly: false,
+                max_io_size: None,
+            },
+            backend,
+        )
+        .unwrap();
+
+        // Connect Volume A (already warm locally) and 4 Volume B clients while
+        // healthy, then inject the shared outage before issuing Volume B cold reads.
+        let mut a_sock = nbd_connect(addr, "vol-a");
+        nbd_pwrite(&mut a_sock, 99, 0, &vec![0xAAu8; 4096]);
+        let mut b_socks = Vec::new();
+        for _ in 0..4 {
+            b_socks.push(nbd_connect(addr, "vol-b"));
+        }
+        down.store(true, Ordering::Release);
+
+        let mut b_handles = Vec::new();
+        for (idx, mut sock) in b_socks.into_iter().enumerate() {
+            b_handles.push(thread::spawn(move || {
+                let got = nbd_pread(&mut sock, idx as u64 + 1, 0, 4096);
+                nbd_disc(&mut sock);
+                got
+            }));
+        }
+
+        // Give all 4 Volume B cold reads time to enter the outage and park.
+        thread::sleep(Duration::from_millis(60));
+
+        // Meanwhile Volume A (100% local hits) must stay completely responsive!
+        let a_started = Instant::now();
+        for i in 0..20u64 {
+            let pat = vec![(i as u8).wrapping_add(1); 4096];
+            nbd_pwrite(&mut a_sock, 100 + i, 0, &pat);
+            let got = nbd_pread(&mut a_sock, 200 + i, 0, 4096);
+            assert_eq!(got, pat);
+        }
+        nbd_disc(&mut a_sock);
+        assert!(
+            a_started.elapsed() < Duration::from_secs(1),
+            "Volume A local I/O was stalled during Volume B shared outage: {:?}",
+            a_started.elapsed()
+        );
+
+        // Heal shared storage: all 4 parked Volume B cold reads must recover
+        // transparently and return the exact shared payload.
+        down.store(false, Ordering::Release);
+        for h in b_handles {
+            let got = h.join().expect("Volume B reader panicked");
+            assert_eq!(got, shared_payload);
+        }
+
+        srv.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

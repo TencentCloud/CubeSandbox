@@ -8,7 +8,10 @@ use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod cancel;
 pub mod protocol;
+
+pub use cancel::SharedFlag;
 
 #[derive(Error, Debug)]
 pub enum MigratableError {
@@ -190,6 +193,14 @@ pub struct SnapshotConfig {
     /// `..Default::default()` literal.
     #[serde(default = "default_include_memory")]
     pub include_memory: bool,
+    /// When true, the VMM forks a child to dump guest memory and
+    /// resumes vCPUs immediately, drastically reducing downtime.
+    /// Refused by `vm.pause2snapshot`, which deletes the VM right
+    /// after the snapshot.
+    /// Requires anonymous `MAP_PRIVATE` guest memory (no shared, no
+    /// hugepage).
+    #[serde(default)]
+    pub fork: bool,
 }
 
 fn default_include_memory() -> bool {
@@ -203,6 +214,7 @@ impl Default for SnapshotConfig {
             snapshot_type: SnapshotType::default(),
             memory_vol_url: None,
             include_memory: true,
+            fork: false,
         }
     }
 }

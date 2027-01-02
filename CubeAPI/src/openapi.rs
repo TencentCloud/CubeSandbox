@@ -318,4 +318,33 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn list_sandboxes_v2_documents_e2b_filter_and_order_params() {
+        let generated = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
+        let checked_in: serde_json::Value =
+            serde_norway::from_str(include_str!("../../openapi.yml"))
+                .expect("parse checked-in spec");
+
+        for (label, doc) in [("generated", &generated), ("checked-in", &checked_in)] {
+            let params = doc["paths"]["/v2/sandboxes"]["get"]["parameters"]
+                .as_array()
+                .expect("v2 sandboxes list should document query parameters");
+            let names: Vec<&str> = params.iter().filter_map(|p| p["name"].as_str()).collect();
+            for expected in [
+                "metadata",
+                "state",
+                "order",
+                "startedAfter",
+                "template",
+                "nextToken",
+                "limit",
+            ] {
+                assert!(
+                    names.contains(&expected),
+                    "{label} GET /v2/sandboxes missing `{expected}` in {names:?}"
+                );
+            }
+        }
+    }
 }

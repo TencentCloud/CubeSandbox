@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	volumeplugin "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/plugin"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart"
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
@@ -120,10 +121,12 @@ type CommonConf struct {
 	// SandboxCacheTTL bounds routing-cache freshness. Default 1m; negative disables.
 	SandboxCacheTTL time.Duration `yaml:"sandbox_cache_ttl"`
 
-	// TemplateCacheTTL is how long template metadata stays in the local cache
-	// before expiring. Default 6 hours, matching the historical behavior.
-	// Shorter values reduce the stale-read window in multi-replica deployments
-	// at the cost of more frequent DB queries.
+	// TemplateCacheTTL is how long template/snapshot metadata stays in the
+	// local caches (request, locality, kind, commit-compat, list, info)
+	// before expiring. Default 1 minute. Deletion invalidations propagate via
+	// the route-event stream; other writes converge by TTL. CubeMaster also
+	// refreshes list/info at least every 30 seconds. Values below 1s are
+	// clamped to 1s; negative values fall back to the default.
 	TemplateCacheTTL time.Duration `yaml:"template_cache_ttl"`
 	// TemplateCenterAddrValue is CubeTemplateCenter's HTTP base URL from conf.yaml.
 	// Named with a Value suffix to avoid colliding with the TemplateCenterAddr()
@@ -190,10 +193,15 @@ type ExtraConf struct {
 	FsQosMap   map[string]string `yaml:"fs_qos_map"`
 	NetQosList string            `yaml:"net_qos_list"`
 
+	// EnableHostMount controls host directory mounts (defaults to false when unset or null).
+	EnableHostMount bool `yaml:"enable_host_mount"`
+
 	// AllowedHostMountPrefixes restricts which host directories can be
 	// bind-mounted into sandboxes. Each entry must be an absolute path
 	// (trailing "/" is optional and will be appended automatically).
 	// A hostPath is allowed if it is under at least one prefix.
+	// Each prefix and its ancestors must be operator controlled; Cubelet
+	// rejects symlinks below the prefix but trusts the prefix path itself.
 	// Default (when empty): ["/data/shared/"].
 	AllowedHostMountPrefixes []string `yaml:"allowed_host_mount_prefixes"`
 }
@@ -664,7 +672,10 @@ type CubeletConf struct {
 	ExposedPortList       []string             `yaml:"exposed_port_list"`
 	EnableExposedPort     bool                 `yaml:"enable_exposed_port"`
 	// MaxRestartsCap clamps restart_backoff.max_restarts. 0 means no cap.
-	MaxRestartsCap        int32         `yaml:"max_restarts_cap"`
+	MaxRestartsCap int32 `yaml:"max_restarts_cap"`
+	// DefaultRestartPolicy is materialized for creates that omit restartPolicy.
+	// Empty means OnFailure.
+	DefaultRestartPolicy  string        `yaml:"default_restart_policy"`
 	DisableRedisProxyPort bool          `yaml:"disable_redis_proxy_port"`
 	MaxDelayInSecond      int64         `yaml:"max_delay_in_second"`
 	BackoffRetryDelay     time.Duration `yaml:"backoff_retry_delay"`
@@ -1032,8 +1043,17 @@ func preComHandleConf(config *Config) error {
 	if config.Common.MaxNICQueue == 0 {
 		config.Common.MaxNICQueue = 4
 	}
-	if config.Common.TemplateCacheTTL == 0 {
-		config.Common.TemplateCacheTTL = 360 * time.Minute
+	switch {
+	case config.Common.TemplateCacheTTL == 0:
+		config.Common.TemplateCacheTTL = 1 * time.Minute
+	case config.Common.TemplateCacheTTL < 0:
+		CubeLog.Warnf("common.template_cache_ttl=%v must be positive; falling back to 1m",
+			config.Common.TemplateCacheTTL)
+		config.Common.TemplateCacheTTL = 1 * time.Minute
+	case config.Common.TemplateCacheTTL < time.Second:
+		CubeLog.Warnf("common.template_cache_ttl=%v is below 1s and would put template metadata on the DB hot path; clamping to 1s",
+			config.Common.TemplateCacheTTL)
+		config.Common.TemplateCacheTTL = time.Second
 	}
 	return nil
 }
@@ -1050,6 +1070,15 @@ func preHandleAuthConf(config *Config) error {
 func preHandleCubeletConf(config *Config) error {
 	if config.CubeletConf == nil {
 		config.CubeletConf = &CubeletConf{}
+	}
+	if raw := strings.TrimSpace(config.CubeletConf.DefaultRestartPolicy); raw != "" {
+		p, ok := sandboxrestart.Normalize(raw)
+		if !ok {
+			return fmt.Errorf("cubelet_conf.default_restart_policy: invalid restart policy %q", raw)
+		}
+		config.CubeletConf.DefaultRestartPolicy = sandboxrestart.Display(p)
+	} else {
+		config.CubeletConf.DefaultRestartPolicy = sandboxrestart.DisplayOnFailure
 	}
 	if config.CubeletConf.CreateImageTimeoutInSec == 0 {
 		config.CubeletConf.CreateImageTimeoutInSec = 300
@@ -1527,6 +1556,13 @@ func (c *Config) TemplateCenterAddr() string {
 		return strings.TrimRight(strings.TrimSpace(c.Common.TemplateCenterAddrValue), "/")
 	}
 	return ""
+}
+
+// HostMountEnabled reports whether host-mount requests are allowed.
+// Unset or null keys default to false.
+func HostMountEnabled() bool {
+	c := cfg
+	return c != nil && c.ExtraConf != nil && c.ExtraConf.EnableHostMount
 }
 
 var defaultAllowedHostMountPrefixes = []string{"/data/shared/"}

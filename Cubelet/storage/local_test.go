@@ -259,7 +259,7 @@ func testEvacuationDefaultMediumReclaim(t *testing.T, backend string) {
 	var store cow.Store = &XfsCow{engine: engine}
 	source.jfsCowManager, target.jfsCowManager = store, store
 	var formatted []string
-	stubInitDefaultMediumDevice(t, func(path string) error {
+	stubInitDefaultMediumDevice(t, func(_ context.Context, path string) error {
 		formatted = append(formatted, path)
 		return nil
 	})

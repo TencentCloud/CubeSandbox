@@ -56,6 +56,7 @@ _prepare_sdk_import_path()
 from adapters import create_adapter_with_capacity_retry  # noqa: E402
 from framework.capabilities import (  # noqa: E402
     CODE_INTERPRETER,
+    HOST_MOUNT,
     capabilities_for_backend,
     require_capabilities,
 )
@@ -64,6 +65,7 @@ from framework.config import SdkE2EConfig, volume_plugin_enabled_from_env  # noq
 from framework.parallel import (  # noqa: E402
     apply_worker_count,
     current_worker_count,
+    exclusive_global_state_skip_reason,
     wants_parallel,
 )
 from framework.preflight import run_preflight  # noqa: E402
@@ -175,6 +177,7 @@ def pytest_configure(config: pytest.Config):
         "requires_cubeproxy: test requires CubeProxy routing to the sandbox",
         "platform_lifecycle: opt-in node idle timeout and traffic wake scenarios",
         "auth: CUBE_API_KEY simple-key authentication control-plane tests",
+        "exclusive_global_state: test mutates node-global state or requires an unloaded node and must run in the serial lane",
     ):
         config.addinivalue_line("markers", marker)
     _verify_xdist_activated(config)
@@ -381,6 +384,18 @@ def gate_internet_tests(request: pytest.FixtureRequest) -> None:
         )
 
 
+@pytest.fixture(autouse=True)
+def gate_exclusive_global_state(request: pytest.FixtureRequest) -> None:
+    reason = exclusive_global_state_skip_reason(
+        run_e2e=bool(request.config.getoption("--run-e2e")),
+        has_exclusive_marker=(
+            request.node.get_closest_marker("exclusive_global_state") is not None
+        ),
+    )
+    if reason is not None:
+        pytest.skip(reason)
+
+
 @pytest.fixture(scope="session")
 def _volume_plugin_probe(sdk_e2e_config: SdkE2EConfig):
     from framework.volume import probe_volume_plugin
@@ -391,6 +406,34 @@ def _volume_plugin_probe(sdk_e2e_config: SdkE2EConfig):
         # pytest does not cache fixtures that raise. Cache the failure as data so a
         # broken backend is probed only once per session/worker.
         return None, exc
+
+
+@pytest.fixture(autouse=True)
+def host_mount_gate(
+    request: pytest.FixtureRequest,
+    sdk_e2e_config: SdkE2EConfig,
+) -> None:
+    if (
+        not request.config.getoption("--run-e2e")
+        or request.node.get_closest_marker("host_mount") is None
+    ):
+        return
+
+    sdk_backend = request.getfixturevalue("sdk_backend")
+    require_capabilities(sdk_backend, HOST_MOUNT)
+    from framework.host_mount import (
+        HOST_MOUNT_KEY,
+        host_mount_annotation_is_noop,
+        skip_if_host_mount_backend_unavailable,
+        skip_if_host_mount_unavailable,
+    )
+
+    metadata = _create_options_for_node(request.node).get("metadata") or {}
+    if isinstance(metadata, dict) and HOST_MOUNT_KEY in metadata:
+        if host_mount_annotation_is_noop(metadata.get(HOST_MOUNT_KEY)):
+            skip_if_host_mount_backend_unavailable(sdk_backend, sdk_e2e_config)
+            return
+    skip_if_host_mount_unavailable(sdk_backend, sdk_e2e_config)
 
 
 @pytest.fixture(autouse=True)
@@ -465,6 +508,25 @@ def sdk_sandbox(
         sdk_backend,
         *[marker.args[0] for marker in request.node.iter_markers("requires_capability")],
     )
+
+    if HOST_MOUNT in {
+        marker.args[0] for marker in request.node.iter_markers("requires_capability")
+    }:
+        from framework.host_mount import (
+            HOST_MOUNT_KEY,
+            host_mount_annotation_is_noop,
+            skip_if_host_mount_backend_unavailable,
+            skip_if_host_mount_unavailable,
+        )
+
+        metadata = _create_options_for_node(request.node).get("metadata") or {}
+        if isinstance(metadata, dict) and HOST_MOUNT_KEY in metadata:
+            if host_mount_annotation_is_noop(metadata.get(HOST_MOUNT_KEY)):
+                skip_if_host_mount_backend_unavailable(sdk_backend, sdk_e2e_config)
+            else:
+                skip_if_host_mount_unavailable(sdk_backend, sdk_e2e_config)
+        else:
+            skip_if_host_mount_unavailable(sdk_backend, sdk_e2e_config)
 
     if request.node.get_closest_marker("requires_code_interpreter"):
         if CODE_INTERPRETER not in capabilities_for_backend(sdk_backend):

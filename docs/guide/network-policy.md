@@ -22,7 +22,7 @@ flowchart LR
     A[Sandbox process] --> B[TAP device]
     B --> C[CubeVS from_cube]
     C -->|direct L3/L4 egress| D[SNAT + host NIC]
-    C -->|L7_REQUIRED TCP 80/443| E[cube-dev]
+    C -->|L7_REQUIRED TCP rule ports| E[cube-dev]
     E --> F[Host TPROXY]
     F --> G[CubeEgress]
     G --> H[External service]
@@ -56,12 +56,12 @@ CubeVS evaluates the base IP policy in this order:
 
 1. **Platform global denylist (`global_deny_out`)**: evaluated before any sandbox rule:
    - When this node enables global deny enforcement (`common.global_egress_policy.deny_enabled: true`), a `global_deny_out` match rejects the packet immediately — overriding `operator_allow_out`, sandbox `allow_out`, and CubeEgress L7 rules. Only non-matching traffic reaches the sandbox policy.
-2. **Sandbox `allow_out_v3`**: the lookup key is the destination IP, port and protocol, and the longest match wins. If it matches, the packet is allowed. If the matched entry carries the `L7_REQUIRED` flag, the TCP connection is redirected to CubeEgress.
+2. **Sandbox `allow_out_v3`**: the lookup key is the destination IP, port and protocol, and the longest match wins (node-local `operator_allow_out` is merged automatically, and effective sandbox IPv4 DNS TCP/UDP 53 is merged when the policy contains domain `allow_out` entries or L7 domain rules including `*`). If it matches, the packet is allowed. If the matched entry carries the `L7_REQUIRED` flag, the TCP connection is redirected to CubeEgress.
 3. **Sandbox `deny_out`**: if it matches, the packet is rejected. TCP is reset when possible; non-TCP is dropped.
 4. **Default allow if neither matches**: unless `allow_internet_access=false` installed `0.0.0.0/0` in `deny_out`.
 
-::: warning Node-local `operator_allow_out` and DNS grants apply even to offline sandboxes
-Even with `allow_internet_access=false`, Cubelet layers node-local `common.operator_allow_out` entries and effective IPv4 DNS TCP/UDP 53 grants into every sandbox's `allow_out_v3` (while preserving CubeEgress L7 precedence and `global_deny_out` precedence). Review the [platform policy](#platform-global-egress-policy) before relying on strict isolation.
+::: warning Node-local `operator_allow_out` applies even to offline sandboxes; DNS port 53 is opened only for domain rules
+Even with `allow_internet_access=false`, Cubelet layers node-local `common.operator_allow_out` entries into every sandbox's `allow_out_v3` (while preserving CubeEgress L7 precedence and `global_deny_out` precedence). Effective sandbox IPv4 DNS grants (`<resolver>:53:udp` and `<resolver>:53:tcp`) are added **only** when the policy contains domain `allow_out` entries or L7 domain rules (including `*`); pure offline or IP-only sandboxes do not open port 53 automatically. Review the [platform policy](#platform-global-egress-policy) before relying on strict isolation.
 :::
 
 ## Entry limits
@@ -71,7 +71,7 @@ Before changing a sandbox's eBPF maps, CubeVS counts the final unique map keys p
 | Final map counter | Limit |
 | --- | --- |
 | `global_deny_out` / `operator_allow_out`: node-local lists | `512` entries each |
-| `network.allow_out_v3`: allow rows from `allow_out`, effective sandbox IPv4 DNS and `rules[].match.host/sni`: one per IP/CIDR, one per L7 (host, port), one per port-scoped entry | `8192` entries |
+| `network.allow_out_v3`: allow rows from `allow_out`, effective sandbox IPv4 DNS (when domain rules are configured) and `rules[].match.host/sni`: one per IP/CIDR, one per L7 (host, port), one per port-scoped entry | `8192` entries |
 | `network.deny_out`: unique sandbox deny keys, including deny-all when set | `8192` entries |
 | `network.dns_allow`: unique domain keys from `allow_out` (port-scoped domain entries included) plus `rules[].match.host/sni` | `1024` entries |
 
@@ -114,7 +114,7 @@ When `allow_out` contains a DNS name, the request must also establish a deny-all
 
 This is required because domain `allow_out` entries are learned into temporary IP allow entries after DNS A responses. Without a deny-all fallback, unmatched destinations would still be allowed by the default-allow policy, making the domain allow list misleading.
 
-When a sandbox policy includes domain `allow_out` entries or L7 domain rules (`match.sni` / domain `match.host`), Cubelet automatically adds `<resolver>:53:udp` and `<resolver>:53:tcp` for each effective IPv4 DNS resolver on that sandbox (platform default `common.default_dns_servers` or explicitly configured custom resolvers) to the sandbox allow list, and retains them across subsequent domain-policy replacements. Offline or IP-only sandboxes without domain rules do not open port 53 automatically. These entries do not open other ports or override an enabled global deny: when a node enables `common.global_egress_policy.deny_enabled: true`, make sure `common.global_egress_policy.deny_out` does not cover required DNS resolvers. For older sandboxes, see [upgrade compatibility](#upgrade-compatibility).
+When a sandbox policy includes domain `allow_out` entries or L7 domain rules (`match.sni` / domain `match.host`, including catch-all `*`), Cubelet automatically adds `<resolver>:53:udp` and `<resolver>:53:tcp` for each effective IPv4 DNS resolver on that sandbox (platform default `common.default_dns_servers` or explicitly configured custom resolvers) to the sandbox allow list, and retains them across subsequent policy replacements that still contain domain rules. Offline or IP-only sandboxes without domain rules do not open port 53 automatically. These entries do not open other ports or override an enabled global deny: when a node enables `common.global_egress_policy.deny_enabled: true`, make sure `common.global_egress_policy.deny_out` does not cover required DNS resolvers. For older sandboxes, see [upgrade compatibility](#upgrade-compatibility).
 
 ::: warning `/etc/hosts` names are not domain `allow_out` entries
 Template `--host` entries and CubeAPI `hosts` are written to `/etc/hosts`. The sandbox resolves those names locally, so they never produce the DNS A query CubeVS uses to learn an address. Listing the hostname in `allow_out`, in a port-scoped domain entry, or as an L7 `host` / `sni` does not allow traffic to it.
@@ -180,7 +180,7 @@ In strict mode with `allow_internet_access=false`, `0.0.0.0/0` is already instal
 - `name`: human-readable rule name, used for audit and template merging.
 - `match.scheme`: `http` or `https`.
 - `match.sni`: TLS SNI. Supports exact domains, leading `*.` wildcard domains, and standalone `*`.
-- `match.host`: HTTP Host. Supports domains, `host:port`, IPv4, IPv4 CIDR, leading `*.` wildcard domains, and standalone `*`.
+- `match.host`: HTTP Host. Supports domains, `host:port`, a single IPv4 address (including `/32`; wider subnet CIDRs are rejected), leading `*.` wildcard domains, and standalone `*`.
 - `match.method`: list of HTTP methods; methods are ORed.
 - `match.path`: exact by default; one trailing `*` means prefix match, such as `/v1/*`.
 - `action.allow`: `true` allows, `false` rejects.
@@ -265,8 +265,8 @@ L7 target extraction works as follows:
 | --- | --- |
 | `match.sni` | Accepts only valid domains or leading `*.` wildcard domains; lowercases and removes a trailing dot; IPs are not accepted. |
 | `match.host` as `host:port` | Strips the port and keeps the host. |
-| `match.host` as IPv4 | Keeps it as an IP `/32` target. |
-| `match.host` as IPv4 CIDR | Keeps the CIDR. |
+| `match.host` as single IPv4 (including `/32`) | Keeps it as a single-host `/32` IP target. |
+| `match.host` as wider subnet CIDR (such as `/24`, `/8`) | Rejected: subnet CIDRs are not supported for L7 rules; use a single host IP or a domain name. |
 | `match.host` as domain or `*.` wildcard domain | Normalizes it into a lowercase domain target. |
 | Invalid host/SNI | Not programmed as a CubeVS target. |
 
@@ -277,7 +277,7 @@ rules = [
     Rule(match=Match(sni="API.Example.COM."), action=Action(allow=True)),
     Rule(match=Match(host="gateway.example.com:8443"), action=Action(allow=True)),
     Rule(match=Match(host="1.2.3.4:443"), action=Action(allow=True)),
-    Rule(match=Match(host="10.1.2.3/8"), action=Action(allow=True)),
+    Rule(match=Match(host="198.51.100.10/32"), action=Action(allow=True)),
 ]
 ```
 
@@ -287,8 +287,10 @@ extracts targets similar to:
 api.example.com
 gateway.example.com
 1.2.3.4
-10.0.0.0/8
+198.51.100.10/32
 ```
+
+Wider subnet CIDRs (such as `10.0.0.0/24` or `10.1.2.3/8`) are rejected by CubeVS at policy creation or update time.
 
 The difference from plain `allow_out` is that these targets carry the `L7_REQUIRED` flag.
 
@@ -302,17 +304,17 @@ Cubelet embedded network runtime finally programs different sources into differe
 | `allow_out` port-scoped IP (`ip:port:proto`, `ip:icmp`) | `allow_out_v3[ifindex]` as an exact `(ip, port, proto)/56` row | No | Allow only that port and protocol, as plain NAT. |
 | `allow_out` port-scoped domain | `dns_allow[ifindex]` tracking entry; learned IPs as `(ip, port, proto)/56` rows | No | Track matching DNS A queries and allow only that port and protocol on the learned IPs. Needs the same deny-all fallback as any domain. |
 | `allow_out` domain | `dns_allow[ifindex]` | No | Track matching DNS A queries and learn response A records into `allow_out_v3`. Requires `allow_internet_access=false` or explicit `deny_out=["0.0.0.0/0"]` so non-learned IPs are not default-allowed. |
-| `rules[].match.host/sni` IPv4/CIDR | `allow_out_v3[ifindex]` as `(ip, port, TCP)/56` rows | Yes | Allow TCP to the rule's ports (80/443 by default) and route it to CubeEgress. |
+| `rules[].match.host` single IPv4 (including `/32`) | `allow_out_v3[ifindex]` as `(ip, port, TCP)/58` rows | Yes | Allow TCP to the rule's ports (80/443 by default) and route it to CubeEgress. |
 | `rules[].match.host/sni` domain | `dns_allow[ifindex]` | Yes | Track matching DNS A queries and learn IPs with the L7 flag without changing unrelated DNS names. |
 | `deny_out` | `deny_out[ifindex]` | N/A | Reject matching destination IP/CIDR unless allow matched first. |
-| Effective sandbox IPv4 DNS (platform default or custom) | `allow_out_v3[ifindex]` | No | Allow TCP and UDP port 53, independently of domain rules. |
+| Effective sandbox IPv4 DNS (platform default or custom, only when domain rules are configured) | `allow_out_v3[ifindex]` as `(ip, 53, udp/tcp)/56` rows | No | Automatically allow TCP and UDP port 53 only when the policy includes domain `allow_out` entries or L7 domain rules (including `*`); pure offline or IP-only sandboxes do not receive these rows. |
 | `allow_internet_access=false` | `deny_out[ifindex]` | N/A | Install `0.0.0.0/0` deny-all. |
 
-If the same IP/CIDR appears in both plain `allow_out` and an L7 rule target, CubeVS preserves the `L7_REQUIRED` flag. Static `allow_out` entries do not expire; DNS-learned entries have `expires_at_ns` and expire according to DNS TTL.
+If the same single host IP (`/32`) appears in both plain `allow_out` and an L7 rule target, CubeVS keeps both the `L7_REQUIRED` `/58` rows for the rule's ports and the plain `/32` any-port allow row. Static `allow_out` entries do not expire; DNS-learned entries have `expires_at_ns` and expire according to DNS TTL.
 
 ## Updating the policy of a running sandbox
 
-`PUT /sandboxes/{sandboxID}/network` replaces the egress policy of a sandbox that is already running. The body is the same `network` object accepted at create time, and it is a **replacement, not a patch**: a field you leave out is cleared.
+`PUT /sandboxes/{sandboxID}/network` replaces the egress policy of a sandbox that is already running. The body is the same `network` object accepted at create time, and it is a **replacement, not a patch** for egress fields: an egress field you leave out is cleared (the inbound-only exception is described below).
 
 ```bash
 curl -X PUT "$CUBE_API/sandboxes/$SANDBOX_ID/network" \
@@ -321,12 +323,14 @@ curl -X PUT "$CUBE_API/sandboxes/$SANDBOX_ID/network" \
 ```
 
 ::: warning Leaving out `allowInternetAccess` restores internet access
-Omitting this flag removes the sandbox's implicit `0.0.0.0/0` deny-all. Unless another deny matches, even an update meant only to change `allowOut` can restore public and private access. This update does not change global policy. Recorded sandbox IPv4 DNS grants (platform default or custom) are automatically retained across policy replacements.
+Omitting this flag removes the sandbox's implicit `0.0.0.0/0` deny-all. Unless another deny matches, even an update meant only to change `allowOut` can restore public and private access. This update does not change global policy. When the updated policy still contains domain or L7 domain rules, the sandbox's recorded IPv4 DNS resolvers (platform default or custom) retain their UDP/TCP 53 grants across policy replacements; dropping all domain rules also removes the implicit DNS grants.
 
 There is no shorter way around this: `denyOut` is cleared on omission too, so switching to an explicit `"denyOut": ["0.0.0.0/0"]` still has to be sent every time. Keeping a sandbox isolated means sending the complete desired policy on every update, `"allowInternetAccess": false` included.
 :::
 
 The policy fields sit at the top level here, not under `network` as they do when creating a sandbox. That matches E2B's update endpoint, so a client written against either SDK reaches the same wire format; E2B's own create nests them the same way ours does, so the asymmetry is upstream's rather than ours. `allowPublicTraffic` and `maskRequestHost` are CubeSandbox extensions that E2B's update schema does not carry.
+
+Inbound access is the exception to the replacement rule: `allowPublicTraffic` and `maskRequestHost` are **create-only**, and an update does not rewrite the running sandbox's CubeProxy route. The update body still accepts them for compatibility with existing CubeSandbox clients, but ignores their values — sending them explicitly changes nothing, and leaving them out does not clear them. `maskRequestHost` is still validated on update, so an invalid value returns 400. The create-time values stay in the canonical spec, so forks and clones inherit the same inbound access as the running sandbox — a private sandbox does not silently produce a public fork. Resume keeps the live CubeProxy route. Note that a body containing **only** these ignored extensions is an empty egress policy, so it clears the egress rules just like `{}`.
 
 `rules` accepts either shape: CubeEgress's list of rules, or E2B's `{host: [{transform: {headers: {...}}}]}` mapping. The list stays canonical, because E2B's mapping cannot express a deny verdict, an audit level, or any match beyond the host — sending our rules in that shape would silently drop them. An E2B mapping is converted to equivalent allow-and-inject rules named `e2b-transform-<host>`.
 
@@ -346,7 +350,8 @@ Re-evaluation is driven by traffic, not pushed: an idle established connection i
 Two consequences worth planning for:
 
 - **Removing a domain revokes the addresses that name taught.** Those IPs leave the allow map when the update is applied, unless another live name still holds the same address. The removal blocks traffic only together with a deny-all or another deny; under default-allow, deleting the learned row does not reject the IP.
-- **Rows recovered after a lost snapshot are the exception.** They were copied from the live map and have no QName, so a later domain revocation does not drop them. They stay until their expiry. Recovery caps that expiry at 24 hours, because a row written by the previous in-kernel learner can carry a much longer TTL.
+- **Rows recovered after a lost snapshot are the exception.** They were copied from the live map and have no QName, so a later domain revocation does not drop them. They stay until their expiry. Recovery caps that expiry at 24 hours, because a row written by the previous in-kernel learner can carry a much longer TTL. A leftover learned `/56` or `/48` L7 row is rewritten to `/58` with the same IP, port and TTL on every load and converge, including when the snapshot is still present, so L3 fallback can still see a shorter allow row. Until that rewrite finishes, the `/56` fallback lookup can hit the leftover L7 row and miss a shorter L3 allow. Port-scoped `/56` rows are left unchanged.
+- **L3 fallback on an intercepted L7 connection is sticky.** CubeVS stamps the fallback verdict when the session is created and restamps it only when the sandbox `policy_version` changes. DNS learning and DNS TTL expiry do not bump that version, so an established connection keeps the fallback verdict it received at intercept time. Until that version changes, the connection can keep using an L3 allow that DNS TTL expiry would otherwise drop. After Cubelet recover re-attaches the TAP program, it converges leftover `/56` and `/48` L7 rows to `/58` and bumps `policy_version` only when that rewrite happened, so established L7 sessions restamp.
 - **The update is not transactional across planes.** CubeEgress is updated before CubeVS, and the durable state is written last, so a failure leaves the sandbox on a state no more permissive than the old and new policies combined. Replaying the same request converges. An ordinary Cubelet restart keeps the live dataplane maps intact and does not replay the persisted state file, so retry the update request to converge after a partial failure.
 
 ## How `from_cube` decides and forwards
@@ -401,7 +406,7 @@ Normal external traffic is checked against the platform global denylist (`global
 
 Packets not matched by `global_deny_out` enter sandbox evaluation:
 
-1. Look up `(destination IP, destination port, protocol)` in `allow_out_v3[ifindex]` with LPM. The longest match wins: an exact `(ip, port, proto)/56` row (an L7 port or a port-scoped entry), then a legacy `(ip, port)/48` L7 row written by an older release, then an `ip/32` or subnet row.
+1. Look up `(destination IP, destination port, protocol)` in `allow_out_v3[ifindex]` with LPM. The longest match wins: an exact `(ip, port, TCP)/58` L7 row, then an exact `(ip, port, proto)/56` port-scoped row or a previous-release `/56` L7 row, then a legacy `(ip, port)/48` L7 row written by an older release, then an `ip/32` or subnet row. `/57` is reserved and is not written.
    - If matched and not expired: allow.
    - If the value contains `NET_POLICY_FLAG_L7_REQUIRED`, the TCP connection is routed to the proxy.
    - A port-scoped row allows only its port and protocol; every other port and protocol to the host continues to the checks below.
@@ -429,7 +434,9 @@ CubeVS does not use the normal SNAT path when a TCP packet satisfies all of thes
 - The matched value carries `L7_REQUIRED`.
 - The destination port is one of the rule's TCP ports (`80` / `443` by default).
 
-Instead, CubeVS redirects the original packet to `cube-dev` ingress. Host TPROXY rules then match `iif cube-dev + dport 80/443` and hand the connection to CubeEgress. CubeEgress evaluates the full `rules` grammar: `scheme`, `sni`, `host`, `method`, `path`, `action`, `audit`, and `inject`.
+Instead, CubeVS stamps the L7 `skb->mark` and redirects the original packet to `cube-dev` ingress. Host TPROXY rules then match `-i cube-dev`, TCP, and that mark, and hand the connection to CubeEgress. CubeEgress evaluates the full `rules` grammar: `scheme`, `sni`, `host`, `method`, `path`, `action`, `audit`, and `inject`. CubeEgress requires the compute-node Linux kernel to be **5.4.259 or later**, so the L7 `skb->mark` survives `bpf_redirect(BPF_F_INGRESS)` and TPROXY can match it. See [Egress Proxy · Host kernel](./security-proxy.md#host-kernel).
+
+L7 rows are stored at `/58`, so they do not hide a shorter L3 allow for the same destination. `/57` is reserved and is not written. When CubeVS intercepts an L7 flow it records on the ingress session whether L3 policy would have allowed that destination. If CubeEgress finds no matching L7 rule and the request identity (SNI, Host, or destination IP) is not itself an L7 target, it looks up that ingress session and honours the L3 verdict: allow when L3 would SNAT, otherwise `403`. Fallback only applies that L3 allow or deny. It does not run L7 `inject`, `method`, `path`, or per-rule audit. On a shared IP, L7 rules constrain only the identities they name. A request whose SNI, Host, and destination IP are not L7 targets follows the sandbox L3 verdict. The guest can set SNI and Host, so those L7 actions are not an egress boundary for unnamed identities. That keeps two domains that share an IP independent: allowing `a.vip.com` in `rules` does not block `b.vip.com` when `allow_out` already covers the shared address. A request is an L7 target when its SNI, Host, or destination IP matches any rule `host` or `sni`, including deny rules. CubeEgress ignores one trailing DNS dot on the request Host and SNI, so `a.vip.com.` is the same L7 identity as `a.vip.com`. A rule that omits both `host` and `sni` does not make any request an L7 target; if that traffic still reaches CubeEgress because another name learned the shared IP, an unmatched request follows L3. Connecting to a literal IP such as `https://10.99.1.1` is not an L7 target unless a rule names that IP, so those requests also follow L3. An IP literal in a rule closes fallback for that destination IP. A `*` rule closes fallback for every request, including IP literals. Those requests stay on the L7 path and are not granted by L3 fallback. The fallback bit is cached on the TCP connection: DNS learning or TTL expiry does not change an already established connection until CubeVS restamps the session.
 
 ### 6. Normal NAT/session path
 
@@ -497,7 +504,7 @@ DNS responses from the external network enter the host-NIC `from_world` program:
    - No matching tracked query: forward it to the sandbox.
    - Tracked, but nothing to cache (NXDOMAIN, NODATA, any other non-success rcode, or TC=1): forward it. The guest must see the negative result, and the truncation bit, so its resolver can fall back to TCP.
    - Tracked and learnable: do not forward it. Hand the frame to Cubelet.
-6. Cubelet parses the reply and inserts the learned IPs into `allow_out_v3[ifindex]` as the rows the matched rules expand to, with `expires_at_ns` taken from the DNS TTL: an `ip/32` row for a plain domain, an `(ip, port, TCP)/56` row carrying `L7_REQUIRED` for each L7 port, and an `(ip, port, proto)/56` row for each port-scoped entry. It then injects the frame onto the sandbox TAP. The sandbox does not see the reply before that inject.
+6. Cubelet parses the reply and inserts the learned IPs into `allow_out_v3[ifindex]` as the rows the matched rules expand to, with `expires_at_ns` taken from the DNS TTL: an `ip/32` row for a plain domain, an `(ip, port, TCP)/58` row carrying `L7_REQUIRED` for each L7 port, and an `(ip, port, proto)/56` row for each port-scoped entry. It then injects the frame onto the sandbox TAP. The sandbox does not see the reply before that inject.
 7. The pending query is deleted when the reply is classified.
 
 If an IP is already a static `allow_out` entry, DNS learning does not turn it into an expiring temporary entry. The static entry remains non-expiring and flags are merged.
@@ -532,7 +539,7 @@ Traffic matched by an enabled `global_deny_out` is rejected before reaching Cube
 | TCP to a custom port set by `rules[].match.port`, with an L7 row for that `(ip, port)` | Yes | Same as above, on the rule's port and scheme. |
 | Any traffic matching a port-scoped `allow_out` entry such as `ip:993:tcp` | No | Plain L3/L4 passthrough with NAT. |
 | TCP `80/443`, but destination IP came only from plain `allow_out` without L7 flag | No | It is L3/L4 allowed and NATed directly. |
-| TCP ports other than `80/443`, even if the IP came from an L7 target | No | CubeEgress is an HTTP/HTTPS transparent proxy and only intercepts 80/443. |
+| TCP ports not covered by any L7 rule (outside default `80/443` and not declared via `rules[].match.port`), even if the IP came from an L7 target | No | CubeEgress only intercepts default `80/443` and TCP ports explicitly declared by `rules[].match.port`; other ports fall back to L3/L4 `allow_out` / `deny_out` policy. |
 | UDP/53 DNS queries | No | Handled by CubeVS DNS learning. |
 | UDP, ICMP, other TCP ports | No | Handled by CubeVS NAT/session tracking. |
 | UDP/ICMP to an IP allowed only by an L7 rule | No | L7 rules authorize TCP only. Such traffic is judged by plain `allow_out`/`deny_out`, so it is rejected under `allow_internet_access=False` unless plain `allow_out` also covers the IP. |
@@ -544,7 +551,7 @@ CubeEgress is a TCP transparent proxy, so an L7 rule (`rules[].match.host/sni`, 
 
 - Under `allow_internet_access=False`, UDP and ICMP to a host that is allowed only by L7 rules are now rejected. HTTP/3 clients fall back to TCP and go through CubeEgress as usual.
 - To keep UDP or ICMP to such a host, also list it in plain `allow_out`. The host then keeps L7 interception on the rule's TCP ports, and every other port and protocol is plain SNAT.
-- After an upgrade, Cubelet rewrites each running sandbox's existing L7 entries into the TCP-only form the first time it reconciles that sandbox's policy, usually shortly after Cubelet restarts. UDP and ICMP sessions that the rewritten entries no longer allow are retired at that point.
+- After an upgrade, Cubelet rewrites each running sandbox's existing L7 entries into the TCP-only `/58` form the first time it reconciles that sandbox's policy, usually shortly after Cubelet restarts. Leftover learned `/56` or `/48` L7 rows in `AdoptedDynamic` are rewritten to `/58` on every load and converge, including when the snapshot is still present. UDP and ICMP sessions that the rewritten entries no longer allow are retired at that point.
 - Until Cubelet has re-attached the upgraded network filter to a sandbox that was already running, that sandbox's L7 traffic (HTTP/HTTPS through CubeEgress) can be briefly interrupted. It recovers once re-attachment completes. New sandboxes are not affected.
 :::
 
@@ -564,7 +571,7 @@ This rule inserts `api.example.com` into `dns_allow` with `L7_REQUIRED`. The acc
 
 1. The sandbox queries A records for `api.example.com`.
 2. With UDP/53 to the resolver allowed, CubeVS records a pending query.
-3. The DNS response returns; CubeVS learns an A record, for example `203.0.113.10/32`, with `L7_REQUIRED`.
+3. The DNS response returns; CubeVS learns an A record, for example `203.0.113.10`, as an `(ip, port, TCP)/58` row with `L7_REQUIRED`.
 4. The sandbox connects to `203.0.113.10:443`.
 5. `from_cube` matches the L7-marked `allow_out_v3` entry and redirects the packet to `cube-dev`.
 6. TPROXY hands the connection to CubeEgress.
@@ -572,7 +579,7 @@ This rule inserts `api.example.com` into `dns_allow` with `L7_REQUIRED`. The acc
 
 ## Common configuration examples
 
-These examples assume no global rule decides the application traffic. Cubelet grants access to effective IPv4 resolvers on UDP/53 for learning and TCP/53 for fallback. Check for an enabled global deny if resolution fails.
+These examples assume no global rule decides the application traffic. When a policy includes domain `allow_out` entries or L7 domain rules (including `*`), Cubelet automatically grants access to effective IPv4 resolvers on UDP/53 for learning and TCP/53 for fallback; pure offline or IP-only sandboxes do not open port 53 automatically. Check for an enabled global deny if domain resolution fails.
 
 ### Example 1: Deny egress by default in one sandbox
 
@@ -592,7 +599,7 @@ with Sandbox.create(
 Effect:
 
 - CubeVS installs `0.0.0.0/0` deny-all.
-- Node-local `operator_allow_out` entries and effective sandbox IPv4 DNS resolvers (UDP/TCP 53) are still merged into `allow_out_v3` unless blocked by an enabled `global_deny_out`. Check both before treating the sandbox as offline.
+- Node-local `operator_allow_out` entries are still merged into `allow_out_v3` unless blocked by an enabled `global_deny_out`; because this example has no domain rules, Cubelet does **not** automatically open sandbox IPv4 DNS (UDP/TCP 53). Check node-local `operator_allow_out` before treating the sandbox as completely offline.
 - TCP usually receives a fast RST; UDP/ICMP is usually dropped.
 
 ### Example 2: Allow only fixed IP/CIDR targets
@@ -709,7 +716,7 @@ with Sandbox.create(
 Effect:
 
 - `api.deepseek.com` is extracted from `sni` / `host` as an L7 allow target.
-- DNS-learned A-record IPs carry `L7_REQUIRED`.
+- DNS-learned A-record IPs are written as `(ip, port, TCP)/58` rows with `L7_REQUIRED`.
 - TCP/443 enters CubeEgress.
 - CubeEgress evaluates `scheme`, `sni`, `host`, `method`, and `path` completely.
 
@@ -793,7 +800,8 @@ Unless specified, assume no global match or other grants. Domain examples assume
 | --- | --- | --- |
 | Node `operator_allow_out=["10.20.0.5:443:tcp"]`, sandbox `deny_out=["0.0.0.0/0"]` and an L7 rule for `10.20.0.5:443` | TCP `10.20.0.5:443` | Routed through CubeEgress (L7 retains precedence over `operator_allow_out` in `allow_out_v3`). |
 | Node `deny_enabled=true`, global `deny_out=["10.0.0.0/8"]`, node `operator_allow_out=["10.20.0.5:443:tcp"]` or sandbox `allow_out=["10.20.0.5"]` | `10.20.0.5` | Rejected (`global_deny_out` always takes precedence over `allow_out_v3`). |
-| `allow_internet_access=False`, platform default or custom IPv4 DNS, no domain rules | Resolver UDP/TCP 53 | Both are allowed by the sandbox with no other ports opened; when global deny enforcement is enabled on the node, `global_deny_out` must not cover the resolver IP. |
+| `allow_internet_access=False`, platform default or custom IPv4 DNS, no domain rules | Resolver UDP/TCP 53 | **Not** automatically allowed (rejected by `0.0.0.0/0` unless explicitly granted in `allow_out` or `operator_allow_out`). |
+| `allow_internet_access=False`, with domain `allow_out` or L7 domain rules (including `*`) | Effective sandbox IPv4 resolver UDP/TCP 53 | `<resolver>:53:udp` and `<resolver>:53:tcp` are automatically allowed with no other ports opened; when global deny enforcement is enabled on the node, `global_deny_out` must not cover the resolver IP. |
 | `allow_internet_access=True`, no `allow_out`/`deny_out`/`rules` | Normal public IP | Allowed by default, NATed directly. |
 | `allow_internet_access=False`, no allow targets | Any public IP | Rejected by `0.0.0.0/0`. TCP RST, non-TCP drop. |
 | `allow_internet_access=False` + `allow_out=["1.1.1.1"]` | `1.1.1.1` | Allowed, NATed directly. |
@@ -837,7 +845,7 @@ Useful fields:
 | `dns_allow_v2[].enabled` / `learning_enabled` / `flags` | Compatibility view derived from `ifindex_to_mvmmeta`, not entries stored in `dns_allow`. |
 | `dns_query_track` | DNS queries currently waiting for responses; usually short-lived. |
 | `allow_out_v3[].entries[].expires_at_ns` / `expires_in` | `0` or empty means static allow; non-zero means DNS-learned temporary entry. |
-| `allow_out_v3[].entries[].cidr` | The row key: `ip/56:port:proto` for an exact row (an L7 port or a port-scoped entry), `ip/48:port` for a legacy L7 row, otherwise the IP/CIDR. |
+| `allow_out_v3[].entries[].cidr` | The row key: `ip/58:port:tcp` for an L7 port, `ip/56:port:proto` for a port-scoped entry or a previous-release L7 row, `ip/48:port` for a legacy L7 row, otherwise the IP/CIDR. |
 | `allow_out_v3[].entries[].l7_required` | Whether TCP flows matching this row enter CubeEgress. |
 | `deny_out` | Current sandbox deny CIDRs, including deny-all if configured. |
 
@@ -959,6 +967,8 @@ This release introduces a **node-local global egress denylist (`global_deny_out`
 ### Upgrade compatibility
 
 - **Node-local `operator_allow_out` and L7 rules:** One-click `--mode=upgrade` backs up the old `Cubelet/dynamicconf/conf.yaml` and automatically preserves `common.global_egress_policy`, `common.default_dns_servers`, `common.operator_allow_out`, and `common.dns_learn_server_ip_check_enabled` (`--mode=install` resets `conf.yaml` to packaged defaults). With Helm, keep `cubeNode.operatorAllowOut` in your upgrade values. More specific L7 rules still go through CubeEgress. You can narrow broad CIDRs to `<ip>:<port>:tcp|udp` or `<ip>:icmp`.
+- **Compute-node kernel:** CubeEgress requires Linux kernel **≥ 5.4.259** on compute nodes. See [Egress Proxy · Host kernel](./security-proxy.md#host-kernel).
+- **Cubelet and CubeEgress together:** This release stores the L3 fallback verdict on `ingress_sessions` and CubeEgress reads only that map. CubeVS writes that map; CubeEgress only looks it up. Cubelet still pins `ingress_sessions` at `/sys/fs/bpf/ingress_sessions` and publishes a second pin of the same map at `/sys/fs/bpf/cube-egress/ingress_sessions`. CubeEgress mounts only that subdirectory; inside the container the pin is `/sys/fs/bpf/ingress_sessions`. On Kubernetes, apply the new chart and bump `images.nodeInit`, `images.cubelet`, and `images.cubeEgress` in the same compute-node upgrade so the subdirectory mount and node-init directory exist. Upgrade Cubelet and CubeEgress on the same node in the same change. A node that runs only one of the two new versions will not apply shared-IP L3 fallback. CubeEgress waits up to 10 seconds for the host export pin `/sys/fs/bpf/cube-egress/ingress_sessions` to appear. If the pin is still missing after that, named L7 rules keep serving, L3 fallback stays closed, and `/admin/v1/health` reports `fallback_ready: false`. When the pin later appears, worker 0 reloads nginx. After Cubelet recover re-attaches the TAP program, it converges leftover `/56` and `/48` L7 rows to `/58` and bumps `policy_version` only when that rewrite happened, so established L7 sessions restamp. Until that converge finishes, a leftover `/56` or `/48` L7 row can hide a shorter L3 allow during the `/56` fallback lookup. One-click `--mode=upgrade` replaces the CubeEgress start script with the rest of the node package. Operators do not install that file by hand.
 - **DNS in existing sandboxes:** An ordinary restart leaves the installed policy intact. Subsequent live policy replacements retain UDP/TCP 53 grants when domain rules are present, using the sandbox's recorded `dnsAllowOutCIDRs` (or falling back to the node's default DNS servers for legacy sandboxes created before `dnsAllowOutCIDRs` was persisted).
 - **Long-lived HostPort connections:** On `v0.9.0` and earlier, later traffic could rebuild a port-mapping session after idle expiry. The client must now open a new TCP connection, even with `global_deny_out` empty. For long idle periods, set the TCP keepalive idle time and probe interval below three hours and make sure the client can reconnect.
 
@@ -988,7 +998,7 @@ Start with **one or a small canary batch** of compute nodes before advancing rem
 3. **Batch verification gate**:
    - Node health: `cubeopscli node list --json` reports `ReportedReady=true` and `Healthy=true` for every node in the batch.
    - Local maps: `sudo cubevsmapdump --map global_deny_out` reflects `common.global_egress_policy`, and `sudo cubevsmapdump --map dns_learn_ipchk` reflects `common.dns_learn_server_ip_check_enabled`, in `Cubelet/dynamicconf/conf.yaml`.
-   - Functional smoke test: create an offline sandbox on the upgraded batch to confirm DNS resolution, reachability of `operator_allow_out` targets, CubeEgress L7 proxying / credential injection, and recovered sandbox connectivity.
+   - Functional smoke test: create a restricted (`allow_internet_access=False`) sandbox with domain rules on the upgraded batch to confirm DNS resolution, reachability of `operator_allow_out` targets, CubeEgress L7 proxying / credential injection, and recovered sandbox connectivity.
 
 #### Phase 2: Enable global deny protection node by node (canary rollout and rollback)
 

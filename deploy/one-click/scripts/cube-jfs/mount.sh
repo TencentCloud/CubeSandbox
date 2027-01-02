@@ -68,14 +68,29 @@ wait_for_juicefs_mount() {
 
 # shellcheck source=../common/cubelet_config.sh
 source "${PREFIX}/scripts/common/cubelet_config.sh"
+patch_cubelet_jfs() {
+  local enabled_flag="$1"
+  local baseline_dir="${PREFIX}/.config-baseline"
+  local baseline_cfg="${baseline_dir}/Cubelet/config/config.toml"
+  local target
+  for target in "${CUBELET_CONFIG}" "${baseline_cfg}"; do
+    if [[ "${target}" == "${baseline_cfg}" ]]; then
+      [[ ! -L "${baseline_dir}" && ! -L "${baseline_cfg}" && -f "${baseline_cfg}" ]] || continue
+    fi
+    write_cubelet_jfs_config "${target}" "${mount_path}" "${root}" "${cache_dir}" "${enabled_flag}"
+    if [[ "${target}" == "${baseline_cfg}" ]]; then
+      chmod 600 "${baseline_cfg}"
+    fi
+  done
+}
 if [[ "${action}" == "unmount" ]]; then
-  write_cubelet_jfs_config "${CUBELET_CONFIG}" "${mount_path}" "${root}" "${cache_dir}" 0
+  patch_cubelet_jfs 0
   systemctl restart cube-sandbox-cubelet.service
   systemctl disable --now cube-sandbox-jfs.service
   log "local JuiceFS client is disabled"
   exit 0
 fi
-write_cubelet_jfs_config "${CUBELET_CONFIG}" "${mount_path}" "${root}" "${cache_dir}" 1
+patch_cubelet_jfs 1
 systemctl daemon-reload
 systemctl enable cube-sandbox-jfs.service
 systemctl restart cube-sandbox-jfs.service

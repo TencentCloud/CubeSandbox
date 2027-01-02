@@ -190,6 +190,7 @@ local function build_record(event)
             decision     = (d.allow == true) and "allow"
                         or (d.allow == false) and "deny"
                         or "unknown",
+            reason       = d.reason,
             duration_us  = math.floor(req_time * 1000000),
         },
         credentials = credentials_block(d),
@@ -314,6 +315,7 @@ function _M.write_security_event(reason, decision)
         policy = {
             matched_rule = d.rule_id,
             decision     = (d.allow == true) and "allow" or "deny",
+            reason       = d.reason,
         },
         security = {
             reason         = security_reason(d, reason),

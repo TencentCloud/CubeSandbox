@@ -39,7 +39,7 @@ pytest --run-e2e -m "lifecycle and slow"
 | `cases/lifecycle/test_list_metadata_filter.py` | 沙箱列表 `metadata` 过滤：E2B SDK 双重百分号编码的取值（空格、`/`、非 ASCII、`=`、`&`、`%`）、多 key 取 AND、旧调用方的单层编码（原样、`urlencode`、`quote`；被转义的 `&` 保留在值内）、手工拼 URL 时值内的 `&`/`=` 需双重编码、值不是 key=value 键值对时返回 400（v1 与 v2） | `lifecycle`；SDK 用例仅 `e2b` 后端执行 | P1 |
 | `cases/lifecycle/test_list_state_filter.py` | `GET /v2/sandboxes` 的 `state` 逗号多值、任一非法值整体 400、默认列表只含 E2B 可解析状态、paused/running 隔离；E2B SDK `SandboxQuery(state=...)` | `lifecycle`；paused 用例另需 `pause_resume`；SDK 用例仅 `e2b` 后端执行 | P1 |
 | `cases/lifecycle/test_auto_lifecycle.py` | 持续业务入站不暂停、空闲自动暂停、手动恢复与已授权流量唤醒、重入、auto-kill、主动 pause 与 timeout 的交互 | `platform_lifecycle`、节点空闲观测、CubeProxy；部分需 Code Interpreter | P1 + `slow`，每日运行 |
-| `cases/lifecycle/test_restart_policy.py` | info 中的策略、默认 Never、非法取值拒绝、健康沙箱不重启、guest 崩溃后同 ID 且落盘文件仍在、删除不重启、达到 maxRestarts 放弃、退出码 0 只有 Always 重启、主进程非 0 退出、退避间隔、稳定期清零、退避中暂停、冷启动后暂停再恢复、退避中删除、存活探测失败 | `restart_policy`（仅 CubeSandbox）。随 `--run-e2e` 执行。模板暴露 envd 49983。暂停类另需 `pause_resume` | P1 控制面；崩溃、退出、退避与放弃为 P2/P3 + `slow` |
+| `cases/lifecycle/test_restart_policy.py` | info 中的策略、默认 OnFailure、非法取值拒绝、健康沙箱不重启、guest 崩溃后同 ID 且落盘文件仍在、删除不重启、达到 maxRestarts 放弃、退出码 0 只有 Always 重启、主进程非 0 退出、默认策略无探针自动重启、退避间隔、稳定期清零、退避中暂停、冷启动后暂停再恢复、退避中删除、显式存活探测失败、仅传 livenessProbe 走默认策略、模板继承探针与调用方 Never | `restart_policy`（仅 CubeSandbox）。随 `--run-e2e` 执行。存活探测类需模板暴露 envd 49983。暂停类另需 `pause_resume`。模板继承用例通过 `cubemastercli` 提交模板，CLI 或 `CUBE_MASTER_ADDR:CUBE_MASTER_PORT` 不可用时跳过 | P1 控制面；崩溃、退出、退避与放弃为 P2/P3 + `slow` |
 
 `platform_lifecycle` 验证节点空闲超时与经 CubeProxy 的流量唤醒。E2B 暂未启用是因为其 SDK
 生命周期参数与 CubeAPI 字段尚未对齐，并非 E2B 后端的设计性限制。PR #988
@@ -125,7 +125,17 @@ pytest --run-e2e -m "lifecycle and slow"
 - **收紧型 update 之后的 clone 不会更宽松** —— 这是 spec 落后时会静默放大权限的方向；
 - **更新后的策略能扛过 pause/resume**，因为 pause 打包读的是 Cubelet 自己的 store，
   不是 network runtime 的 state file；
-- 反复更新可收敛，守住增量 map diff 不漏删、不重复删。
+- 反复更新可收敛，守住增量 map diff 不漏删、不重复删；
+- **出站策略更新后私有沙箱仍保持私有**，其 fork 也一样：入站访问在创建时锁定，
+  更新时即使带上 `allow_public_traffic=True` 也不能取消 traffic token 校验
+  （`network_public_access` + `fork`）。
+
+`cases/network/test_l7_shared_ip.py` 覆盖同一学习地址上的两个身份
+（`network_l7_egress`，仅 CubeSandbox）：
+
+- 具名 L7 主机解析之后，该主机仍走自己的 L7 规则；
+- 指向同一 IP 的另一个 SNI/Host 跟随沙箱 L3 判定：打开互联网访问时放行，
+  L3 本会拒绝时由 CubeEgress 返回 `403`。
 
 `cases/network/test_l7_catch_all.py` 覆盖 `"*"` L7 规则
 （`network_l7_egress` + `network_dns_allow`，仅 CubeSandbox）：

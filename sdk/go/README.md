@@ -59,6 +59,13 @@ func main() {
 }
 ```
 
+`Execution.Results` and the `RunCodeOptions.OnResult` callback expose the same
+`Result` values. `Result.JSONData` reads an object from `json` with `json_data` as
+a fallback. `Result.Data` and `Result.Chart` keep the separate top-level `data`
+and `chart` values as `json.RawMessage`. An omitted field is `nil`, while an
+explicit JSON `null` contains the bytes `null`. Use `json.Unmarshal` to decode
+a known payload into your own Go type.
+
 `Client.Close` releases local idle HTTP connections held by the SDK client. It does not pause or destroy remote sandboxes.
 Use `Sandbox.Kill` to destroy a sandbox, or `Sandbox.Pause` when you want to keep the sandbox for a later `Client.Connect`.
 When `WithHTTPClient` is used with a shared `*http.Client`, `Client.Close` also closes that shared client's idle connections.
@@ -191,7 +198,14 @@ defer watcher.Close()
 for ev := range watcher.Events {
 	fmt.Println(ev.Name, ev.Type) // e.g. "hello.txt" "EVENT_TYPE_CREATE"
 }
+if err := <-watcher.Errors; err != nil {
+	fmt.Println("watch failed:", err)
+}
 ```
+
+If the stream ends mid-frame, `Watcher.Errors` reports `io.ErrUnexpectedEOF`
+once. Earlier events remain available. EOF between frames, a normal trailer,
+`Watcher.Close()`, and explicit context cancellation end the watch quietly.
 
 | Method | Description |
 |---|---|

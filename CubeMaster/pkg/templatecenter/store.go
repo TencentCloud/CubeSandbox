@@ -89,6 +89,7 @@ var (
 	// repository translates gorm.ErrRecordNotFound into this.
 	ErrTemplateImageJobNotFound  = errors.New("template image job not found")
 	ErrTemplateIDRequired        = errors.New("template id is required")
+	ErrInvalidCommitOverride     = errors.New("invalid commit create_request override")
 	ErrTemplateHasNoReadyReplica = sandbox.ErrTemplateHasNoReadyReplica
 	ErrNoTemplateNodes           = errors.New("no healthy nodes available for template creation")
 	ErrDuplicateTemplate         = errors.New("template already exists")
@@ -459,6 +460,7 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			evictSnapshotStorageState(nodeID, nodeIP)
 			InvalidateCachesForDeletedNode(nodeID)
 		}
+		_ = localcache.RegisterTemplateCacheInvalidated(invalidateTemplateCaches)
 		if warmErr := warmReadyTemplateLocality(ctx); warmErr != nil {
 			log.G(ctx).Warnf("warm ready template locality fail:%v", warmErr)
 		}
@@ -1128,6 +1130,11 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		replica.OriginHostFactsJSON, replica.OriginMachineType = freezeReplicaOrigin(target.HostFacts, machineType(target))
 	}
 	ensureRuntimeTemplateRequest(nodeReq)
+	if strings.EqualFold(strings.TrimSpace(nodeReq.Annotations[constants.CubeAnnotationsAppSnapshotCreate]), "true") {
+		// Building a template/snapshot runs a short-lived sandbox; it must not
+		// enter restart management or start probes.
+		sandbox.ForceRestartNever(nodeReq)
+	}
 	cubeletReq, err := sandbox.ConstructCubeletReq(rpcCtx, nodeReq)
 	if err != nil {
 		rpcSpan.End(err)
@@ -1251,7 +1258,8 @@ func refreshTemplateReplicaSummary(ctx context.Context, templateID, jobID string
 	if err != nil {
 		return "", err
 	}
-	localcache.InvalidateImageState(templateID)
+	// Replica-only changes leave the published metadata unchanged, so clear locally here.
+	invalidateTemplateCaches(templateID)
 	setTemplateLocalityCache(templateID, current)
 	registerReadyTemplateReplicas(templateID, current)
 	return claimWarning, nil
@@ -1606,35 +1614,47 @@ func ResolveTemplateIdentifier(ctx context.Context, identifier string) (string, 
 	return def.TemplateID, nil
 }
 
-func claimTemplateAliasTx(tx *gorm.DB, templateID, alias string) error {
-	if err := tx.Table(constants.TemplateDefinitionTableName).
-		Where("alias_key = ? AND template_id <> ?", alias, templateID).
-		Update("display_name", "").Error; err != nil {
-		return fmt.Errorf("release stale alias %q fail: %w", alias, err)
+func claimTemplateAliasTx(tx *gorm.DB, templateID, alias string) (string, error) {
+	displacedTemplateID := ""
+	holder, err := getTemplateByAliasAnyStatusTx(tx.Clauses(clause.Locking{Strength: "UPDATE"}), alias)
+	if err != nil && !errors.Is(err, ErrTemplateNotFound) {
+		return "", err
+	}
+	if holder != nil && holder.TemplateID != templateID {
+		released := tx.Table(constants.TemplateDefinitionTableName).
+			Where("template_id = ? AND alias_key = ?", holder.TemplateID, alias).
+			Update("display_name", "")
+		if released.Error != nil {
+			return "", fmt.Errorf("release alias %q from template %s fail: %w", alias, holder.TemplateID, released.Error)
+		}
+		if released.RowsAffected != 1 {
+			return "", fmt.Errorf("release alias %q from template %s affected %d rows", alias, holder.TemplateID, released.RowsAffected)
+		}
+		displacedTemplateID = holder.TemplateID
 	}
 	if err := tx.Table(constants.TemplateDefinitionTableName).
 		Where("template_id = ? AND status = ?", templateID, StatusReady).
 		Update("display_name", alias).Error; err != nil {
-		return fmt.Errorf("claim alias %q for template %s fail: %w", alias, templateID, err)
+		return "", fmt.Errorf("claim alias %q for template %s fail: %w", alias, templateID, err)
 	}
 	var claimed int64
 	if err := tx.Table(constants.TemplateDefinitionTableName).
 		Where("template_id = ? AND alias_key = ? AND status = ?", templateID, alias, StatusReady).
 		Count(&claimed).Error; err != nil {
-		return fmt.Errorf("confirm alias claim for template %s fail: %w", templateID, err)
+		return "", fmt.Errorf("confirm alias claim for template %s fail: %w", templateID, err)
 	}
 	if claimed > 0 {
-		return nil
+		return displacedTemplateID, nil
 	}
 	var exists int64
 	if err := tx.Table(constants.TemplateDefinitionTableName).
 		Where("template_id = ?", templateID).Count(&exists).Error; err != nil {
-		return fmt.Errorf("confirm existence for template %s fail: %w", templateID, err)
+		return "", fmt.Errorf("confirm existence for template %s fail: %w", templateID, err)
 	}
 	if exists > 0 {
-		return ErrTemplateNotReady
+		return "", ErrTemplateNotReady
 	}
-	return ErrTemplateNotFound
+	return "", ErrTemplateNotFound
 }
 
 func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, status, lastError string) (displayName, claimWarning string, err error) {
@@ -1647,6 +1667,7 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 	claimed := false
 	displacedTemplateID := ""
 	displacedHolderDeleting := false
+	targetChanged := false
 	claimWarning = ""
 	var claimErr error
 	run := func() error {
@@ -1657,6 +1678,7 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 			claimed = false
 			displacedTemplateID = ""
 			displacedHolderDeleting = false
+			targetChanged = false
 			claimWarning = ""
 			claimErr = nil
 			return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -1693,13 +1715,29 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 					displacedHolderDeleting = claimResult.DisplacedHolderDeleting
 					claimWarning = claimResult.Warning
 				}
-				return tx.Table(constants.TemplateDefinitionTableName).
+				if err := tx.Table(constants.TemplateDefinitionTableName).
 					Where("template_id = ?", templateID).
 					Updates(map[string]any{
 						"status":     status,
 						"last_error": lastError,
 						"updated_at": time.Now(),
-					}).Error
+					}).Error; err != nil {
+					return err
+				}
+				var current struct {
+					DisplayName string
+					Status      string
+					LastError   string
+				}
+				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+					Table(constants.TemplateDefinitionTableName).
+					Select("display_name", "status", "last_error").
+					Where("template_id = ?", templateID).Take(&current).Error; err != nil {
+					return err
+				}
+				targetChanged = target.DisplayName != current.DisplayName ||
+					target.Status != current.Status || target.LastError != current.LastError
+				return nil
 			})
 		})
 	}
@@ -1708,7 +1746,11 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 		err = run()
 	}
 	if err == nil {
-		invalidateTemplateAliasMutationCaches(templateID, displacedTemplateID)
+		if targetChanged {
+			invalidateTemplateAliasMutationCaches(templateID, displacedTemplateID)
+		} else if displacedTemplateID != "" {
+			invalidateTemplateAliasMutationCaches(displacedTemplateID, "")
+		}
 		if claimed {
 			if displacedTemplateID != "" {
 				// The DELETING branch never compares job order, so calling the
@@ -1734,18 +1776,23 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 	if claimErr == nil {
 		return "", "", err
 	}
-	if statusErr := publishTemplateStatusWithoutAlias(ctx, templateID, expectedStatus, status, lastError); statusErr != nil {
+	statusChanged, statusErr := publishTemplateStatusWithoutAlias(ctx, templateID, expectedStatus, status, lastError)
+	if statusErr != nil {
 		return "", "", statusErr
 	}
-	invalidateTemplateAliasMutationCaches(templateID, "")
+	if statusChanged {
+		invalidateTemplateAliasMutationCaches(templateID, "")
+	}
 	if isDuplicateAliasError(claimErr) {
 		return "", "", nil
 	}
 	return "", fmt.Sprintf("template is ready but alias %q could not be claimed: %v", alias, claimErr), nil
 }
 
-func publishTemplateStatusWithoutAlias(ctx context.Context, templateID, expectedStatus, status, lastError string) error {
-	return retryTransientLockError(ctx, func() error {
+func publishTemplateStatusWithoutAlias(ctx context.Context, templateID, expectedStatus, status, lastError string) (bool, error) {
+	changed := false
+	err := retryTransientLockError(ctx, func() error {
+		changed = false
 		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			target, err := lockTemplateDefinitionTx(tx, templateID)
 			if err != nil {
@@ -1776,9 +1823,11 @@ func publishTemplateStatusWithoutAlias(ctx context.Context, templateID, expected
 			if published == 0 {
 				return ErrTemplateNotFound
 			}
+			changed = target.Status != status || target.LastError != lastError
 			return nil
 		})
 	})
+	return changed && err == nil, err
 }
 
 type orderedAliasClaimResult struct {
@@ -1892,13 +1941,7 @@ func getTemplateByAliasTx(tx *gorm.DB, alias string) (*models.TemplateDefinition
 	return getTemplateByAliasFilteredTx(tx, alias, true)
 }
 
-// getTemplateByAliasAnyStatusTx resolves the alias holder without filtering
-// DELETING rows. Alias writes release the previous holder by alias_key alone
-// (claimTemplateAliasTx matches every row whose alias_key matches, with no
-// status predicate), so callers that must invalidate the displaced holder need
-// this unfiltered view: getTemplateByAliasTx would report "not found" for a
-// DELETING holder and silently skip invalidating a row that the write did
-// mutate.
+// getTemplateByAliasAnyStatusTx includes DELETING holders in alias transfers.
 func getTemplateByAliasAnyStatusTx(tx *gorm.DB, alias string) (*models.TemplateDefinition, error) {
 	return getTemplateByAliasFilteredTx(tx, alias, false)
 }
@@ -2068,8 +2111,10 @@ func setTemplateAliasLocked(ctx context.Context, templateID, alias string) error
 	if !isReady() {
 		return ErrTemplateStoreNotInitialized
 	}
+	aliasChanged := false
 	oldHolderToInvalidate := ""
 	err := retryTransientLockError(ctx, func() error {
+		aliasChanged = false
 		oldHolderToInvalidate = ""
 		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			def, err := lockTemplateDefinitionTx(tx, templateID)
@@ -2094,18 +2139,17 @@ func setTemplateAliasLocked(ctx context.Context, templateID, alias string) error
 					}).Error; err != nil {
 					return err
 				}
-				return syncCreateRedoImageJobAliasTx(tx, templateID, "")
+				if err := syncCreateRedoImageJobAliasTx(tx, templateID, ""); err != nil {
+					return err
+				}
+				aliasChanged = true
+				return nil
 			}
 			if def.Status != StatusReady {
 				return ErrTemplateNotReady
 			}
-			oldHolder := ""
-			if cur, err := getTemplateByAliasAnyStatusTx(tx, alias); err == nil && cur != nil && cur.TemplateID != templateID {
-				oldHolder = cur.TemplateID
-			} else if err != nil && !errors.Is(err, ErrTemplateNotFound) {
-				return err
-			}
-			if err := claimTemplateAliasTx(tx, templateID, alias); err != nil {
+			oldHolder, err := claimTemplateAliasTx(tx, templateID, alias)
+			if err != nil {
 				return err
 			}
 			if err := syncCreateRedoImageJobAliasTx(tx, templateID, alias); err != nil {
@@ -2117,13 +2161,18 @@ func setTemplateAliasLocked(ctx context.Context, templateID, alias string) error
 				}
 				oldHolderToInvalidate = oldHolder
 			}
+			aliasChanged = def.DisplayName != alias
 			return nil
 		})
 	})
 	if err != nil {
 		return err
 	}
-	invalidateTemplateAliasMutationCaches(templateID, oldHolderToInvalidate)
+	if aliasChanged {
+		invalidateTemplateAliasMutationCaches(templateID, oldHolderToInvalidate)
+	} else if oldHolderToInvalidate != "" {
+		invalidateTemplateAliasMutationCaches(oldHolderToInvalidate, "")
+	}
 	return nil
 }
 
@@ -2173,7 +2222,7 @@ func aliasFromRequestJSON(payload string) string {
 // SNAPSHOT_* / LEGACY jobs are never touched — their payloads are compared
 // byte-wise for idempotency. Failures abort the caller's transaction.
 func syncCreateRedoImageJobAliasTx(tx *gorm.DB, templateID, alias string) error {
-	jobs, err := listCreateRedoImageJobsByTemplateIDTx(tx, templateID)
+	jobs, err := listCreateRedoImageJobsByTemplateIDTx(tx.Clauses(clause.Locking{Strength: "UPDATE"}), templateID)
 	if err != nil {
 		return fmt.Errorf("list CREATE/REDO image jobs for template %s: %w", templateID, err)
 	}
@@ -2243,6 +2292,7 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 				if err = setTemplateRequestCache(templateID, req); err != nil {
 					log.G(ctx).Warnf("set snapshot request cache fail, snapshot=%s err=%v", templateID, err)
 				}
+				setTemplateKindCache(templateID, TemplateKindSnapshot)
 				return nil
 			} else if snapErr != nil && !errors.Is(snapErr, ErrSnapshotNotFound) {
 				return snapErr
@@ -2278,6 +2328,7 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 			if err = setTemplateRequestCache(templateID, req); err != nil {
 				log.G(ctx).Warnf("set template request cache fail, template=%s err=%v", templateID, err)
 			}
+			setTemplateKindCache(templateID, strings.TrimSpace(def.Kind))
 			return nil
 		})
 		if err != nil {

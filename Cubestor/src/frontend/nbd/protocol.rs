@@ -26,8 +26,10 @@ use crate::core::{Backend, Extent, IoFlags, Session, SessionInfo};
 use crate::observe;
 
 pub const NBD_MAX_STRING: usize = 4096;
+pub const MAX_OPTION_LEN: usize = 16 * 1024;
 pub const MAX_REQUEST_SIZE: usize = 64 * 1024 * 1024;
 const MAX_NR_OPTIONS: usize = 32;
+const MAX_OPTIONS_PER_LISTED_EXPORT: usize = 4;
 pub const BASE_ALLOCATION_ID: u32 = 1;
 
 pub const NBD_MAGIC: u64 = 0x4e42_444d_4147_4943;
@@ -367,7 +369,9 @@ pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
     let mut structured_replies = false;
     let mut meta_context_base_allocation = false;
     let mut meta_export_name: Option<String> = None;
+    let mut already_listed = false;
     let mut remaining_options = MAX_NR_OPTIONS;
+    let mut data_buf: Vec<u8> = Vec::new();
 
     while remaining_options > 0 {
         remaining_options -= 1;
@@ -389,17 +393,22 @@ pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
         let option = u32::from_be_bytes([opt_hdr[8], opt_hdr[9], opt_hdr[10], opt_hdr[11]]);
         let optlen =
             u32::from_be_bytes([opt_hdr[12], opt_hdr[13], opt_hdr[14], opt_hdr[15]]) as usize;
-        if optlen > MAX_REQUEST_SIZE {
+        if optlen > MAX_OPTION_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("option payload too large ({optlen})"),
             ));
         }
 
-        let mut data = vec![0u8; optlen];
-        if optlen > 0 && !read_msg_or_eof(stream, &mut data)? {
-            return Ok(None);
+        if optlen == 0 {
+            data_buf.clear();
+        } else {
+            data_buf.resize(optlen, 0);
+            if !read_msg_or_eof(stream, &mut data_buf)? {
+                return Ok(None);
+            }
         }
+        let data = data_buf.as_slice();
 
         if (cflags & NBD_FLAG_C_FIXED_NEWSTYLE) == 0 && option != NBD_OPT_EXPORT_NAME {
             send_option_err(
@@ -452,10 +461,20 @@ pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
                     send_option_err(stream, option, NBD_REP_ERR_INVALID, "unexpected payload")?;
                     continue;
                 }
+                if already_listed {
+                    send_option_err(
+                        stream,
+                        option,
+                        NBD_REP_ERR_INVALID,
+                        "exports already listed",
+                    )?;
+                    continue;
+                }
                 match backend.list_exports() {
                     Ok(exports) => {
-                        remaining_options =
-                            remaining_options.saturating_add(MAX_NR_OPTIONS * exports.len());
+                        already_listed = true;
+                        let extra = exports.len().saturating_mul(MAX_OPTIONS_PER_LISTED_EXPORT);
+                        remaining_options = remaining_options.saturating_add(extra);
                         for name in exports {
                             let nbytes = name.as_bytes();
                             let mut body = Vec::with_capacity(4 + nbytes.len());
@@ -1112,6 +1131,7 @@ pub fn finish_request<W: Write>(
 ) -> FinishStatus {
     let started = observe::metrics_enabled().then(Instant::now);
     let mut errno = req.pre_error;
+    let mut cache = None;
 
     if errno == 0 {
         if shutting_down {
@@ -1119,11 +1139,10 @@ pub fn finish_request<W: Write>(
         } else {
             let flags = io_flags_from_nbd(req.flags);
             let res = match req.cmd {
-                NBD_CMD_READ => {
-                    state
-                        .session
-                        .pread(&mut scratch[..req.count as usize], req.offset, flags)
-                }
+                NBD_CMD_READ => state
+                    .session
+                    .pread_for_reply(&mut scratch[..req.count as usize], req.offset, flags)
+                    .map(|fill| cache = fill),
                 NBD_CMD_WRITE => {
                     state
                         .session
@@ -1193,6 +1212,13 @@ pub fn finish_request<W: Write>(
             send_structured_block_status(state, writer, req, extents_buf)
         }
     };
+    if !dead {
+        if let Some(fill) = cache {
+            state
+                .session
+                .finish_read_cache(fill, &scratch[..req.count as usize]);
+        }
+    }
     FinishStatus::Done(dead)
 }
 
@@ -1219,5 +1245,451 @@ mod tests {
         assert_eq!(nbd_open_reply_error(libc::ENOTSUP), NBD_REP_ERR_UNSUP);
         assert_eq!(nbd_open_reply_error(libc::EIO), NBD_REP_ERR_PLATFORM);
         assert_eq!(nbd_open_reply_error(libc::EBUSY), NBD_REP_ERR_PLATFORM);
+    }
+
+    struct MemStream {
+        input: io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl MemStream {
+        fn new(input: Vec<u8>) -> Self {
+            Self {
+                input: io::Cursor::new(input),
+                output: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct MockSession {
+        stats: Arc<crate::stats::VolumeStats>,
+        size: u64,
+    }
+
+    impl Session for MockSession {
+        fn info(&self) -> SessionInfo {
+            SessionInfo {
+                virtual_size: self.size,
+                min_block: 512,
+                preferred_block: 4096,
+                max_block: 1024 * 1024,
+                writable: true,
+                can_flush: true,
+                can_fua: true,
+                can_zero: true,
+                can_fast_zero: false,
+                can_extents: true,
+                can_multi_conn: true,
+            }
+        }
+
+        fn volume_stats(&self) -> &crate::stats::VolumeStats {
+            &self.stats
+        }
+
+        fn pread(&self, _buf: &mut [u8], _offset: u64, _flags: IoFlags) -> crate::core::Result<()> {
+            Ok(())
+        }
+
+        fn pwrite(&self, _buf: &[u8], _offset: u64, _flags: IoFlags) -> crate::core::Result<()> {
+            Ok(())
+        }
+
+        fn flush(&self) -> crate::core::Result<()> {
+            Ok(())
+        }
+
+        fn flush_cache(&self) -> crate::core::Result<()> {
+            Ok(())
+        }
+
+        fn write_zeroes(
+            &self,
+            _offset: u64,
+            _len: u32,
+            _flags: IoFlags,
+        ) -> crate::core::Result<()> {
+            Ok(())
+        }
+
+        fn extents(
+            &self,
+            _offset: u64,
+            _len: u32,
+            _flags: IoFlags,
+            _out: &mut Vec<Extent>,
+        ) -> crate::core::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct MockBackend {
+        exports: Vec<String>,
+        list_calls: std::sync::atomic::AtomicUsize,
+        fail_first_list_calls: usize,
+        open_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockBackend {
+        fn new(exports: Vec<String>) -> Self {
+            Self {
+                exports,
+                list_calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_first_list_calls: 0,
+                open_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn with_transient_list_failures(
+            exports: Vec<String>,
+            fail_first_list_calls: usize,
+        ) -> Self {
+            Self {
+                exports,
+                list_calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_first_list_calls,
+                open_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Backend for MockBackend {
+        fn name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn list_exports(&self) -> crate::core::Result<Vec<String>> {
+            let call = self.list_calls.fetch_add(1, Ordering::Relaxed);
+            if call < self.fail_first_list_calls {
+                return Err(crate::core::Error::new(
+                    libc::EIO,
+                    "transient list_exports error",
+                ));
+            }
+            Ok(self.exports.clone())
+        }
+
+        fn open(
+            &self,
+            export_name: &str,
+            _force_readonly: bool,
+        ) -> crate::core::Result<Arc<dyn Session>> {
+            self.open_calls.fetch_add(1, Ordering::Relaxed);
+            if self.exports.iter().any(|e| e == export_name) {
+                Ok(Arc::new(MockSession {
+                    stats: crate::stats::volume_stats(export_name),
+                    size: 1024 * 1024,
+                }))
+            } else {
+                Err(crate::core::Error::new(
+                    libc::ENOENT,
+                    format!("export {export_name} not found"),
+                ))
+            }
+        }
+
+        fn shutdown(&self) {}
+    }
+
+    fn push_option(buf: &mut Vec<u8>, option: u32, payload: &[u8]) {
+        buf.extend_from_slice(&NBD_NEW_VERSION.to_be_bytes());
+        buf.extend_from_slice(&option.to_be_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        buf.extend_from_slice(payload);
+    }
+
+    fn push_option_raw_len(buf: &mut Vec<u8>, option: u32, optlen: u32) {
+        buf.extend_from_slice(&NBD_NEW_VERSION.to_be_bytes());
+        buf.extend_from_slice(&option.to_be_bytes());
+        buf.extend_from_slice(&optlen.to_be_bytes());
+    }
+
+    fn encode_info_or_go_payload(name: &str, infos: &[u16]) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        p.extend_from_slice(name.as_bytes());
+        p.extend_from_slice(&(infos.len() as u16).to_be_bytes());
+        for info in infos {
+            p.extend_from_slice(&info.to_be_bytes());
+        }
+        p
+    }
+
+    fn encode_meta_context_payload(name: &str, queries: &[&str]) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        p.extend_from_slice(name.as_bytes());
+        p.extend_from_slice(&(queries.len() as u32).to_be_bytes());
+        for q in queries {
+            p.extend_from_slice(&(q.len() as u32).to_be_bytes());
+            p.extend_from_slice(q.as_bytes());
+        }
+        p
+    }
+
+    fn parse_option_replies(raw: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
+        assert!(raw.len() >= 18);
+        assert_eq!(u64::from_be_bytes(raw[0..8].try_into().unwrap()), NBD_MAGIC);
+        let mut pos = 18;
+        let mut out = Vec::new();
+        while pos < raw.len() {
+            assert!(pos + 20 <= raw.len());
+            assert_eq!(
+                u64::from_be_bytes(raw[pos..pos + 8].try_into().unwrap()),
+                NBD_REP_MAGIC
+            );
+            let opt = u32::from_be_bytes(raw[pos + 8..pos + 12].try_into().unwrap());
+            let rep = u32::from_be_bytes(raw[pos + 12..pos + 16].try_into().unwrap());
+            let len = u32::from_be_bytes(raw[pos + 16..pos + 20].try_into().unwrap()) as usize;
+            pos += 20;
+            assert!(pos + len <= raw.len());
+            out.push((opt, rep, raw[pos..pos + len].to_vec()));
+            pos += len;
+        }
+        out
+    }
+
+    #[test]
+    fn oversized_optlen_rejected_before_reading_payload() {
+        let backend = MockBackend::new(vec!["disk".to_string()]);
+        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+
+        for bad_len in [MAX_OPTION_LEN as u32 + 1, MAX_REQUEST_SIZE as u32] {
+            let mut input = Vec::new();
+            input.extend_from_slice(&cflags.to_be_bytes());
+            // Only the 16-byte option header with no payload bytes: must fail with
+            // InvalidData immediately instead of allocating or hitting UnexpectedEof.
+            push_option_raw_len(&mut input, NBD_OPT_GO, bad_len);
+
+            let mut stream = MemStream::new(input);
+            let err = match negotiate_newstyle_with_max_io(&mut stream, &backend, false, None) {
+                Ok(_) => panic!("expected oversized optlen {bad_len} to fail"),
+                Err(e) => e,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("option payload too large"));
+        }
+    }
+
+    #[test]
+    fn duplicate_opt_list_rejected_and_option_quota_bounded() {
+        let backend = MockBackend::new(vec!["disk1".to_string(), "disk2".to_string()]);
+        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+        let max_total = MAX_NR_OPTIONS + 2 * MAX_OPTIONS_PER_LISTED_EXPORT;
+
+        let mut input = Vec::new();
+        input.extend_from_slice(&cflags.to_be_bytes());
+        // First NBD_OPT_LIST succeeds and grants a bounded one-time allowance.
+        push_option(&mut input, NBD_OPT_LIST, &[]);
+        // Duplicate NBD_OPT_LIST must be rejected without rescanning backend or adding quota.
+        push_option(&mut input, NBD_OPT_LIST, &[]);
+        // Fill remaining quota up to max_total.
+        let info_payload = encode_info_or_go_payload("disk1", &[]);
+        for _ in 2..max_total {
+            push_option(&mut input, NBD_OPT_INFO, &info_payload);
+        }
+
+        let mut stream = MemStream::new(input);
+        let err = match negotiate_newstyle_with_max_io(&mut stream, &backend, false, None) {
+            Ok(_) => panic!("expected option quota exhaustion"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err
+            .to_string()
+            .contains("exceeded maximum negotiation options"));
+        assert_eq!(backend.list_calls.load(Ordering::Relaxed), 1);
+
+        let replies = parse_option_replies(&stream.output);
+        // First NBD_OPT_LIST: 2 NBD_REP_SERVER + 1 NBD_REP_ACK.
+        assert_eq!(replies[0].0, NBD_OPT_LIST);
+        assert_eq!(replies[0].1, NBD_REP_SERVER);
+        assert_eq!(replies[1].0, NBD_OPT_LIST);
+        assert_eq!(replies[1].1, NBD_REP_SERVER);
+        assert_eq!(replies[2].0, NBD_OPT_LIST);
+        assert_eq!(replies[2].1, NBD_REP_ACK);
+        // Second NBD_OPT_LIST: NBD_REP_ERR_INVALID.
+        assert_eq!(replies[3].0, NBD_OPT_LIST);
+        assert_eq!(replies[3].1, NBD_REP_ERR_INVALID);
+    }
+
+    #[test]
+    fn opt_list_transient_error_allows_retry_until_success() {
+        let backend = MockBackend::with_transient_list_failures(vec!["disk".to_string()], 1);
+        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+
+        let mut input = Vec::new();
+        input.extend_from_slice(&cflags.to_be_bytes());
+        // First NBD_OPT_LIST hits a transient backend error.
+        push_option(&mut input, NBD_OPT_LIST, &[]);
+        // Retry on the same connection succeeds and marks already_listed = true.
+        push_option(&mut input, NBD_OPT_LIST, &[]);
+        // Third NBD_OPT_LIST is rejected without calling backend.list_exports() again.
+        push_option(&mut input, NBD_OPT_LIST, &[]);
+        push_option(&mut input, NBD_OPT_ABORT, &[]);
+
+        let mut stream = MemStream::new(input);
+        let res = negotiate_newstyle_with_max_io(&mut stream, &backend, false, None).unwrap();
+        assert!(res.is_none());
+        assert_eq!(backend.list_calls.load(Ordering::Relaxed), 2);
+
+        let replies = parse_option_replies(&stream.output);
+        assert_eq!(replies[0].0, NBD_OPT_LIST);
+        assert_eq!(replies[0].1, NBD_REP_ERR_PLATFORM);
+        assert_eq!(replies[1].0, NBD_OPT_LIST);
+        assert_eq!(replies[1].1, NBD_REP_SERVER);
+        assert_eq!(replies[2].0, NBD_OPT_LIST);
+        assert_eq!(replies[2].1, NBD_REP_ACK);
+        assert_eq!(replies[3].0, NBD_OPT_LIST);
+        assert_eq!(replies[3].1, NBD_REP_ERR_INVALID);
+        assert_eq!(replies[4].0, NBD_OPT_ABORT);
+        assert_eq!(replies[4].1, NBD_REP_ACK);
+    }
+
+    #[test]
+    fn opt_list_supports_nbdinfo_large_export_inspection() {
+        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+
+        // 300 exports: nbdinfo --list sends NBD_OPT_LIST + 2 options per export + ABORT (602
+        // options total, exceeding the old 544 cap).
+        let exports_300: Vec<String> = (0..300).map(|i| format!("vol-{i}")).collect();
+        let backend_300 = MockBackend::new(exports_300.clone());
+        let mut input = Vec::new();
+        input.extend_from_slice(&cflags.to_be_bytes());
+        push_option(&mut input, NBD_OPT_LIST, &[]);
+        for name in &exports_300 {
+            push_option(
+                &mut input,
+                NBD_OPT_INFO,
+                &encode_info_or_go_payload(name, &[]),
+            );
+            push_option(
+                &mut input,
+                NBD_OPT_LIST_META_CONTEXT,
+                &encode_meta_context_payload(name, &["base:"]),
+            );
+        }
+        push_option(&mut input, NBD_OPT_ABORT, &[]);
+
+        let mut stream = MemStream::new(input);
+        let res = negotiate_newstyle_with_max_io(&mut stream, &backend_300, false, None).unwrap();
+        assert!(res.is_none());
+        assert_eq!(backend_300.list_calls.load(Ordering::Relaxed), 1);
+
+        // Exceeding MAX_NR_OPTIONS + 300 * MAX_OPTIONS_PER_LISTED_EXPORT still fails.
+        let mut cap_input = Vec::new();
+        cap_input.extend_from_slice(&cflags.to_be_bytes());
+        push_option(&mut cap_input, NBD_OPT_LIST, &[]);
+        let info_payload = encode_info_or_go_payload("vol-0", &[]);
+        let extra = exports_300
+            .len()
+            .saturating_mul(MAX_OPTIONS_PER_LISTED_EXPORT);
+        for _ in 1..(MAX_NR_OPTIONS + extra) {
+            push_option(&mut cap_input, NBD_OPT_INFO, &info_payload);
+        }
+
+        let mut cap_stream = MemStream::new(cap_input);
+        let err = match negotiate_newstyle_with_max_io(&mut cap_stream, &backend_300, false, None) {
+            Ok(_) => panic!("expected option quota exhaustion"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err
+            .to_string()
+            .contains("exceeded maximum negotiation options"));
+    }
+
+    #[test]
+    fn small_invalid_and_unsupported_options_preserve_framing() {
+        let backend = MockBackend::new(vec!["disk".to_string()]);
+        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+
+        let mut input = Vec::new();
+        input.extend_from_slice(&cflags.to_be_bytes());
+        // NBD_OPT_LIST with small non-zero payload must drain payload, reply INVALID,
+        // and not consume the one-time list allowance.
+        push_option(&mut input, NBD_OPT_LIST, &[1, 2, 3, 4]);
+        // Unknown option with bounded payload must drain payload and reply UNSUP.
+        push_option(&mut input, 9999, &[0xaa; 16]);
+        // Valid NBD_OPT_LIST still succeeds afterwards.
+        push_option(&mut input, NBD_OPT_LIST, &[]);
+        push_option(&mut input, NBD_OPT_ABORT, &[]);
+
+        let mut stream = MemStream::new(input);
+        let res = negotiate_newstyle_with_max_io(&mut stream, &backend, false, None).unwrap();
+        assert!(res.is_none());
+        assert_eq!(backend.list_calls.load(Ordering::Relaxed), 1);
+
+        let replies = parse_option_replies(&stream.output);
+        assert_eq!(replies[0].0, NBD_OPT_LIST);
+        assert_eq!(replies[0].1, NBD_REP_ERR_INVALID);
+        assert_eq!(replies[1].0, 9999);
+        assert_eq!(replies[1].1, NBD_REP_ERR_UNSUP);
+        assert_eq!(replies[2].0, NBD_OPT_LIST);
+        assert_eq!(replies[2].1, NBD_REP_SERVER);
+        assert_eq!(replies[3].0, NBD_OPT_LIST);
+        assert_eq!(replies[3].1, NBD_REP_ACK);
+        assert_eq!(replies[4].0, NBD_OPT_ABORT);
+        assert_eq!(replies[4].1, NBD_REP_ACK);
+    }
+
+    #[test]
+    fn normal_newstyle_handshake_flow_succeeds() {
+        let backend = MockBackend::new(vec!["disk".to_string()]);
+        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+
+        let mut input = Vec::new();
+        input.extend_from_slice(&cflags.to_be_bytes());
+        push_option(&mut input, NBD_OPT_LIST, &[]);
+        push_option(&mut input, NBD_OPT_STRUCTURED_REPLY, &[]);
+        push_option(
+            &mut input,
+            NBD_OPT_LIST_META_CONTEXT,
+            &encode_meta_context_payload("disk", &["base:"]),
+        );
+        push_option(
+            &mut input,
+            NBD_OPT_SET_META_CONTEXT,
+            &encode_meta_context_payload("disk", &["base:allocation"]),
+        );
+        push_option(
+            &mut input,
+            NBD_OPT_INFO,
+            &encode_info_or_go_payload("disk", &[NBD_INFO_NAME, NBD_INFO_BLOCK_SIZE]),
+        );
+        push_option(
+            &mut input,
+            NBD_OPT_GO,
+            &encode_info_or_go_payload("disk", &[NBD_INFO_BLOCK_SIZE]),
+        );
+
+        let mut stream = MemStream::new(input);
+        let neg = negotiate_newstyle_with_max_io(&mut stream, &backend, false, Some(256 * 1024))
+            .unwrap()
+            .expect("expected negotiated export");
+        assert_eq!(neg.name, "disk");
+        assert_eq!(neg.size, 1024 * 1024);
+        assert!(neg.structured_replies);
+        assert!(neg.meta_context_base_allocation);
+        assert_eq!(neg.max_io_size, Some(256 * 1024));
+        assert_eq!(backend.list_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.open_calls.load(Ordering::Relaxed), 2);
     }
 }

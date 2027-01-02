@@ -25,7 +25,11 @@ On `overlay`, `cubestorcli attach` prepares the local layer first and connects d
 
 Connect commands use Fabrics capsules. Property reads return implemented controller registers. Property writes accept only `CC` (offset `0x14`) to set `EN` and transition to ready; other property writes return Invalid Field.
 
-Keep-Alive timeout is governed by the `KATO` negotiated at connect time (`0` disables timeout). Once expired, the controller stops accepting I/O and closes.
+Control workers use nonblocking socket I/O for handshakes and Admin messages. At most `accept-queue` plus the number of control workers can be handshaking at once. The 30-second handshake deadline starts when the server accepts the connection and includes time waiting for a worker. A handshake can expire before a worker reads the first message. An in-progress backend open cannot be interrupted; its result is discarded if it returns after the deadline.
+
+`KATO` controls Keep Alive timeout (`0` disables it). Receiving commands updates controller activity. If a complete command capsule is waiting on an I/O socket of an otherwise expired controller, the check allows up to one additional KATO interval. Peeking neither consumes the command nor refreshes activity; a partial capsule does not qualify. Expiry closes the controller and its I/O queues.
+
+A one-second timer schedules both handshake and Keep Alive timeout checks. If all control workers are blocked opening volumes, both checks and the release of unrelated controllers' volume locks can be delayed.
 
 ## Supported Admin commands
 
@@ -61,7 +65,7 @@ Set / Get Features (`FID`):
 
 | FID | Behavior |
 | --- | --- |
-| `0x07` Number of Queues | Non-discovery only; capped to configured `io-queues`, Get returns granted count |
+| `0x07` Number of Queues | Non-discovery only; capped to `min(online CPUs, threads)` (max 128), Get returns granted count |
 | `0x0F` Keep Alive Timer | Set updates KATO, Get returns current value |
 | `0x06` Volatile Write Cache | Get returns `1`; Set succeeds without changing volume flush durability rules |
 | `0x0B` Async Event Config | Get returns `0`; Set succeeds |
@@ -95,4 +99,4 @@ The following return Invalid Opcode / Invalid Field or are rejected during hands
 - Non-loopback listen addresses
 - Mapping multiple namespaces onto one controller
 
-Queue count never exceeds configured `io-queues`; requesting more queues via `Set Features` is capped to that limit.
+Configured `io-queues` (default 4, static range `1..=128`) sets the default queue count for `cubestorcli attach` when `--io-queues` is omitted; passing `--io-queues` overrides it per attachment. The target caps `Set Features` grants to `min(online CPUs, threads)` (at most 128).

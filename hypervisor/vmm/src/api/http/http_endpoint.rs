@@ -8,10 +8,10 @@ use crate::api::http::{error_response, EndpointHandler, HttpError};
 use crate::api::vm_coredump;
 use crate::api::{
     vm_add_device, vm_add_disk, vm_add_fs, vm_add_net, vm_add_pmem, vm_add_user_device,
-    vm_add_vdpa, vm_add_vsock, vm_boot, vm_counters, vm_create, vm_delete, vm_info, vm_pause,
-    vm_power_button, vm_reboot, vm_receive_migration, vm_remove_device, vm_resize, vm_resize_zone,
-    vm_restore, vm_resume, vm_send_migration, vm_shutdown, vm_snapshot, vm_wait_start, vmm_ping,
-    vmm_shutdown, VmAction, VmConfig,
+    vm_add_vdpa, vm_add_vsock, vm_boot, vm_cancel_snapshot, vm_counters, vm_create, vm_delete,
+    vm_info, vm_pause, vm_power_button, vm_reboot, vm_receive_migration, vm_remove_device,
+    vm_resize, vm_resize_zone, vm_restore, vm_resume, vm_send_migration, vm_shutdown, vm_snapshot,
+    vm_wait_start, vmm_ping, vmm_shutdown, VmAction, VmConfig,
 };
 use crate::api::{vm_pause2snapshot, vm_resume_from_snapshot, vm_set_fs};
 use crate::vm_config::NetConfig;
@@ -124,6 +124,7 @@ impl EndpointHandler for VmActionHandler {
                 Pause => vm_pause(),
                 Resume => vm_resume(),
                 PowerButton => vm_power_button(),
+                CancelSnapshot => vm_cancel_snapshot(),
                 _ => return Err(HttpError::BadRequest),
             }
         }

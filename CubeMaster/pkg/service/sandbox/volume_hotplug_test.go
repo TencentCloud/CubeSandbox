@@ -16,10 +16,14 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	grpcpool "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/grpc-middleware/pool"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet/grpcconn"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/admission"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -82,6 +86,31 @@ func TestHotplugSpecCompleteAcceptsMountWithoutSources(t *testing.T) {
 	require.Error(t, err, "a stored source with a different driver must conflict")
 }
 
+func TestAttachVolumeConnectionFailureReleasesOnlyItsReservation(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	db, id, _ := newGuardedCreateFixture(t, patches)
+	other, _, err := admission.BeginCreate(t.Context(), db, []string{"shared"})
+	require.NoError(t, err)
+	patches.ApplyFuncReturn(sandboxspec.Get, &types.CreateCubeSandboxReq{Containers: []*types.Container{{Name: "sandbox"}}}, nil)
+	attempts := 0
+	patches.ApplyFunc(grpcconn.GetWorkerConn, func(context.Context, string) (grpcpool.Conn, error) {
+		attempts++
+		return nil, grpcpool.ErrClosed
+	})
+
+	result := attachVolumeOnNode(t.Context(), &types.AttachVolumeRequest{
+		RequestID: "req-1", SandboxID: "sb-1", VolumeID: "shared", ContainerPath: "/data",
+	}, "host-1", "127.0.0.1")
+	require.Equal(t, int(errorcode.ErrorCode_ReqCubeAPIFailed), result.RetCode)
+	_, err = admission.BeginDelete(t.Context(), db, id)
+	require.ErrorIs(t, err, admission.ErrBusy)
+	require.NoError(t, other.Finish(t.Context(), nil, false))
+	_, err = admission.BeginDelete(t.Context(), db, id)
+	require.NoError(t, err)
+	require.Equal(t, 1, attempts)
+}
+
 func TestAttachVolumeReconcilesUnknownOutcome(t *testing.T) {
 	refEventBytes := []byte(`[{"volume_id":"data","referenced":1}]`)
 	for _, tc := range []struct {
@@ -89,12 +118,21 @@ func TestAttachVolumeReconcilesUnknownOutcome(t *testing.T) {
 		initialRef     int64
 		attachRsp      *cubeboxv1.UpdateCubeSandboxResponse
 		attachErr      error
+		probeErr       error
 		probeStatus    string
 		probeRefEvents []byte
 		wantRef        int64
+		wantPending    int64
 		wantCode       int
 		wantStored     bool
 	}{
+		{
+			name:        "connection failure on probe cannot settle a lost attach reply",
+			attachErr:   context.DeadlineExceeded,
+			probeErr:    ret.Err(errorcode.ErrorCode_ConnHostFailed, "worker dial failed"),
+			wantPending: 1,
+			wantCode:    int(errorcode.ErrorCode_ReqCubeAPIFailed),
+		},
 		{
 			name:           "lost reply attached first node holder",
 			attachErr:      errors.New("deadline exceeded"),
@@ -180,6 +218,9 @@ func TestAttachVolumeReconcilesUnknownOutcome(t *testing.T) {
 					require.Equal(t, attachReqID, req.GetRequestID())
 					require.NotContains(t, req.GetAnnotations()[cubeboxv1.AnnotationRuntimeVolumeHotplug], "privateData")
 					require.NotContains(t, req.GetAnnotations()[cubeboxv1.AnnotationRuntimeVolumeHotplug], "secret")
+					if tc.probeErr != nil {
+						return nil, tc.probeErr
+					}
 					ext := map[string][]byte{cubeboxv1.ExtVolumeAttachStatus: []byte(tc.probeStatus)}
 					if tc.probeRefEvents != nil {
 						ext[refcount.ExtInfoKey] = tc.probeRefEvents
@@ -203,7 +244,7 @@ func TestAttachVolumeReconcilesUnknownOutcome(t *testing.T) {
 			var row models.VolumeRecord
 			require.NoError(t, db.Where("volume_id = ?", "data").First(&row).Error)
 			require.EqualValues(t, tc.wantRef, row.RefCount)
-			require.Zero(t, row.InFlightCreates)
+			require.Equal(t, tc.wantPending, row.InFlightCreates)
 			if tc.wantStored {
 				require.Same(t, spec, stored)
 				require.NotContains(t, stored.Annotations, AnnotationPluginVolumeSources)

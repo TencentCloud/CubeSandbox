@@ -622,6 +622,10 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
   if [[ -z "${MERGE_OLD_BASELINE}" ]]; then
     log "note: no env.example baseline from the previous install; used two-way merge. Future upgrades will use a full three-way merge."
   fi
+  if grep -Fq '  ^ CUBE_CUBESTOR_THREADS:' "${ENV_DIFF_FILE}"; then
+    unset CUBE_CUBESTOR_THREADS
+    log "NOTE: CUBE_CUBESTOR_THREADS=16 was commented out on upgrade; cubestord now auto-derives worker threads from online CPUs (4x, clamped to 16..=256). Uncomment it in ${INSTALL_PREFIX}/.one-click.env to set a custom value."
+  fi
 
   # Override bundle/default values with the merged (old-priority) env so the
   # rest of the installer keeps the user's existing configuration.
@@ -660,9 +664,6 @@ check_cubes3lvol_removal_gate
 for idle_key in "${!CUBE_IDLE_@}" CUBE_PROXY_ADMIN_TOKEN; do
   [[ ! ${!idle_key+x} ]] || die "put ${idle_key} in the appropriate /etc/cubesandbox/lifecycle role file, not the shared installer environment"
 done
-if [[ "${DEPLOY_ROLE}" == control && -z "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" ]]; then
-  die "set CUBE_SANDBOX_CUBE_PROXY_IMAGE to a matching Master-wake capable Proxy image (see README)"
-fi
 
 # Check the effective values before stopping services or replacing files.
 validate_s3_addressing_styles
@@ -2380,11 +2381,18 @@ case "${CUBE_CUBESTOR_FRONTEND}" in
   nbd|nvme|ublk) ;;
   *) die "CUBE_CUBESTOR_FRONTEND must be nvme, nbd, or ublk (got: '${CUBE_CUBESTOR_FRONTEND}')" ;;
 esac
-CUBE_CUBESTOR_NVME_IO_QUEUES="${CUBE_CUBESTOR_NVME_IO_QUEUES:-4}"
+CUBE_CUBESTOR_IO_QUEUES="${CUBE_CUBESTOR_IO_QUEUES:-${CUBE_CUBESTOR_NVME_IO_QUEUES:-4}}"
+[[ "${CUBE_CUBESTOR_IO_QUEUES}" =~ ^[1-9][0-9]*$ ]] \
+  && (( CUBE_CUBESTOR_IO_QUEUES <= 128 )) \
+  || die "CUBE_CUBESTOR_IO_QUEUES must be an integer in 1..=128 (got: '${CUBE_CUBESTOR_IO_QUEUES}')"
 CUBE_CUBESTOR_NVME_PORT="${CUBE_CUBESTOR_NVME_PORT:-4420}"
 CUBE_CUBESTOR_NBD_PORT="${CUBE_CUBESTOR_NBD_PORT:-10809}"
 CUBE_CUBESTOR_UBLK_PORT="${CUBE_CUBESTOR_UBLK_PORT:-10810}"
-CUBE_CUBESTOR_THREADS="${CUBE_CUBESTOR_THREADS:-16}"
+CUBE_CUBESTOR_THREADS="${CUBE_CUBESTOR_THREADS:-}"
+if [[ -n "${CUBE_CUBESTOR_THREADS}" ]]; then
+  [[ "${CUBE_CUBESTOR_THREADS}" =~ ^[1-9][0-9]*$ ]] \
+    || die "CUBE_CUBESTOR_THREADS must be a positive integer (got: '${CUBE_CUBESTOR_THREADS}')"
+fi
 CUBE_CUBESTOR_LOG_LEVEL="${CUBE_CUBESTOR_LOG_LEVEL:-info}"
 CUBE_CUBESTOR_CONTROL_SOCKET="${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
 CUBE_CUBESTOR_CUBESTORCLI_PATH="${CUBE_CUBESTOR_CUBESTORCLI_PATH:-/usr/local/bin/cubestorcli}"
@@ -2393,8 +2401,8 @@ CUBE_CUBESTOR_CUBESTORCLI_PATH="${CUBE_CUBESTOR_CUBESTORCLI_PATH:-/usr/local/bin
 #   1. explicit custom CUBE_CUBESTOR_CUBESTORD_IMAGE
 #   2. MIRROR=cn -> cube-sandbox-cn.tencentcloudcr.com
 #   3. default   -> cube-sandbox-int.tencentcloudcr.com
-CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.1"
-CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.1"
+CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:v1.0.0-rc2"
+CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:v1.0.0-rc2"
 if [[ -z "${CUBE_CUBESTOR_CUBESTORD_IMAGE:-}" ]]; then
   if [[ "${MIRROR:-}" == "cn" ]]; then
     CUBE_CUBESTOR_CUBESTORD_IMAGE="${CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT}"
@@ -2423,11 +2431,13 @@ CUBE_CUBESTOR_UBLKS_MAX="${CUBE_CUBESTOR_UBLKS_MAX:-10240}"
 [[ "${CUBE_CUBESTOR_UBLKS_MAX}" =~ ^[1-9][0-9]*$ ]] || die "CUBE_CUBESTOR_UBLKS_MAX must be a positive integer (got: '${CUBE_CUBESTOR_UBLKS_MAX}')"
 # Reclaim defaults to level 2 so a busy node evicts synced local copies once
 # free space drops below RECLAIM_LOW instead of growing until the disk fills.
-# The watermarks are free space inside the local quota, in the same G/M form as
-# CUBE_CUBESTOR_LOCAL_QUOTA; mount.sh converts them to bare MiB for cubestord.
+# Watermarks stay unset on fresh installs so cubestord uses its built-in
+# capacity-based defaults (10% / 20% of local filesystem capacity); existing
+# values on upgrade are preserved verbatim. Explicit values use the same G/M
+# form as CUBE_CUBESTOR_LOCAL_QUOTA; mount.sh converts them to bare MiB.
 CUBE_CUBESTOR_RECLAIM="${CUBE_CUBESTOR_RECLAIM:-2}"
-CUBE_CUBESTOR_RECLAIM_LOW="${CUBE_CUBESTOR_RECLAIM_LOW:-10G}"
-CUBE_CUBESTOR_RECLAIM_HIGH="${CUBE_CUBESTOR_RECLAIM_HIGH:-100G}"
+CUBE_CUBESTOR_RECLAIM_LOW="${CUBE_CUBESTOR_RECLAIM_LOW:-}"
+CUBE_CUBESTOR_RECLAIM_HIGH="${CUBE_CUBESTOR_RECLAIM_HIGH:-}"
 CUBE_CUBESTOR_RECLAIM_INTERVAL="${CUBE_CUBESTOR_RECLAIM_INTERVAL:-60}"
 # Cubelet-side CLI bounds: metadata commands finish fast, `sync` merges into the
 # shared image and needs minutes. Empty leaves Cubelet's own defaults.
@@ -2515,6 +2525,13 @@ assert_safe_install_prefix "${INSTALL_PREFIX}"
 # and host settings before stopping services.
 stage_cubelet_config "${INSTALL_MODE}" "${INSTALL_PREFIX}" "${PKG_ROOT}"
 
+# Refuse to silently replace hand-edited component configs (CubeMaster,
+# CubeTemplateCenter, Cubelet) unless the operator confirms or no baseline
+# exists yet. Must run before services are stopped.
+if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
+  check_config_replacement_gate "${INSTALL_PREFIX}"
+fi
+
 stop_existing_systemd_deployment
 stop_existing_legacy_deployment "${installed_role}"
 
@@ -2526,6 +2543,8 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
     cp -f "${ENV_DIFF_FILE}" "${UPGRADE_BACKUP_DIR}/env-diff.txt"
     log "env merge diff written to ${UPGRADE_BACKUP_DIR}/env-diff.txt"
   fi
+  write_config_replacement_record "${INSTALL_PREFIX}" "${UPGRADE_BACKUP_DIR}"
+  invalidate_config_baseline "${INSTALL_PREFIX}"
 fi
 
 # Remove the retired CubeS3lvol unit/tree only now that the backup exists and
@@ -2593,6 +2612,10 @@ else
   patch_cubemaster_external_deps
   cp -a "${PKG_ROOT}/." "${INSTALL_PREFIX}/"
 fi
+
+# Preserve previous host-mount switch on upgrade.
+restore_host_mount_config_from_upgrade_backup \
+  "${INSTALL_PREFIX}" "${INSTALL_MODE}" "${UPGRADE_BACKUP_DIR:-}"
 
 cubestor_payload="${INSTALL_PREFIX}/cubestor"
 # The bundler always ships the Cubestor CLI payload, and the documented
@@ -2676,6 +2699,10 @@ fi
 # mode is preserved across every later upsert rather than reverting to 0644.
 chmod 600 "${RUNTIME_ENV_FILE}"
 persist_s3_addressing_styles "${RUNTIME_ENV_FILE}" "${INSTALL_MODE}"
+# Never persist the one-shot config reset confirmation into .one-click.env,
+# otherwise future upgrades would silently bypass the replacement gate.
+_remove_env_keys "${RUNTIME_ENV_FILE}" ONE_CLICK_CONFIRM_CONFIG_RESET
+unset ONE_CLICK_CONFIRM_CONFIG_RESET
 # Drop keys of the removed CubeS3lvol backend from the runtime env so an old
 # install's merged environment does not keep advertising a backend that is gone.
 _remove_env_keys "${RUNTIME_ENV_FILE}" \
@@ -2716,7 +2743,11 @@ if [[ -n "${CUBE_SANDBOX_NODE_ID:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_NODE_ID" "${CUBE_SANDBOX_NODE_ID}"
 fi
 if [[ "${DEPLOY_ROLE}" == control ]]; then
-  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE" "${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
+  if [[ -n "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" ]]; then
+    upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE" "${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
+  else
+    remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE"
+  fi
 fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PVM_ENABLE" "${CUBE_PVM_ENABLE}"
 # An explicitly empty sampler is reported as unsupported by some OTel SDKs.
@@ -2864,8 +2895,8 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOCAL_QUOTA" "${CUBE_CUBESTOR
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOCAL_QUOTA_PROJECT_ID" "${CUBE_CUBESTOR_LOCAL_QUOTA_PROJECT_ID}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MAX_OPEN_FILES" "${CUBE_CUBESTOR_MAX_OPEN_FILES}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM" "${CUBE_CUBESTOR_RECLAIM}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_LOW" "${CUBE_CUBESTOR_RECLAIM_LOW}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_HIGH" "${CUBE_CUBESTOR_RECLAIM_HIGH}"
+[[ -n "${CUBE_CUBESTOR_RECLAIM_LOW}" ]] && upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_LOW" "${CUBE_CUBESTOR_RECLAIM_LOW}"
+[[ -n "${CUBE_CUBESTOR_RECLAIM_HIGH}" ]] && upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_HIGH" "${CUBE_CUBESTOR_RECLAIM_HIGH}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_INTERVAL" "${CUBE_CUBESTOR_RECLAIM_INTERVAL}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_COMMAND_TIMEOUT_MS" "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_SYNC_TIMEOUT_MS" "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS}"
@@ -2874,11 +2905,16 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CACHE_DIR" "${CUBE_CUBESTOR_C
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CACHE_SIZE_MB" "${CUBE_CUBESTOR_CACHE_SIZE_MB}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MOUNT_OPTS" "${CUBE_CUBESTOR_MOUNT_OPTS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_FRONTEND" "${CUBE_CUBESTOR_FRONTEND}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_IO_QUEUES" "${CUBE_CUBESTOR_NVME_IO_QUEUES}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_IO_QUEUES" "${CUBE_CUBESTOR_IO_QUEUES}"
+remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_IO_QUEUES"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_PORT" "${CUBE_CUBESTOR_NVME_PORT}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NBD_PORT" "${CUBE_CUBESTOR_NBD_PORT}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_UBLK_PORT" "${CUBE_CUBESTOR_UBLK_PORT}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS" "${CUBE_CUBESTOR_THREADS}"
+if [[ -n "${CUBE_CUBESTOR_THREADS}" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS" "${CUBE_CUBESTOR_THREADS}"
+else
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS"
+fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOG_LEVEL" "${CUBE_CUBESTOR_LOG_LEVEL}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CONTROL_SOCKET" "${CUBE_CUBESTOR_CONTROL_SOCKET}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CUBESTORCLI_PATH" "${CUBE_CUBESTOR_CUBESTORCLI_PATH}"
@@ -3066,6 +3102,13 @@ install_cubeshim_logrotate
 mask_external_dep_services
 check_runtime_file_paths_not_directories
 start_systemd_target
+
+# Snapshot the rendered component configs before quickcheck/observability so a
+# later failure cannot leave the previous baseline (which would make the next
+# upgrade re-detect installer-rendered changes as manual edits). Start scripts
+# (prepare-compute-role.sh / cubelet-start.sh) have already applied their
+# config.toml writes at this point.
+save_config_baseline "${INSTALL_PREFIX}"
 
 if [[ "${ONE_CLICK_RUN_QUICKCHECK:-1}" == "1" ]]; then
   if [[ "${CUBESTOR_START_RC}" -ne 0 ]]; then

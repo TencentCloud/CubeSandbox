@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Tencent. All rights reserved.
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -29,6 +29,10 @@ import {
   Settings as SettingsIcon,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import {
+  getAgentTemplateReadiness,
+  type AgentTemplateListState,
+} from '@/lib/agentTemplateSelection';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ROBOT_CHANNELS, type Agent, type RobotChannel } from '@/data/agents';
@@ -39,7 +43,6 @@ import { AgentSettingsDialog } from '@/components/agents/AgentSettingsDialog';
 import { OnboardingGuide } from '@/components/agents/OnboardingGuide';
 import {
   agentHubApi,
-  templateApi,
   type AgentOperationDto,
   type AgentSnapshotDto,
   type AgentTemplateDto,
@@ -169,10 +172,12 @@ export default function AgentHubPage() {
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [previewNoticeDismissed, setPreviewNoticeDismissed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [onboardingLoading, setOnboardingLoading] = useState(true);
+  const [settingsLoading, setSettingsLoading] = useState(true);
   const [apiKeyConfigured, setApiKeyConfigured] = useState(false);
   const [llmModel, setLlmModel] = useState('deepseek/deepseek-v4-flash');
-  const [templateReady, setTemplateReady] = useState(false);
+  const [templateList, setTemplateList] = useState<AgentTemplateListState>({ status: 'loading' });
+  const settingsRequestRef = useRef(0);
+  const templateRequestRef = useRef(0);
 
   const userAgents = useAgentStore((s) => s.userAgents);
   const setAgents = useAgentStore((s) => s.setAgents);
@@ -199,44 +204,64 @@ export default function AgentHubPage() {
     };
   }, [setAgents]);
 
-  // First-run readiness: a DeepSeek API key must be configured and at least one
-  // 龙虾助手 template (cluster template installed from the market, or a published
-  // assistant template) must exist before assistants can be created.
-  const refreshOnboarding = useCallback(() => {
-    setOnboardingLoading(true);
-    return Promise.allSettled([
-      agentHubApi.getSettings(),
-      templateApi.list(),
-      agentHubApi.listTemplates(),
-    ]).then(([settingsRes, clusterRes, agentRes]) => {
-      setApiKeyConfigured(
-        settingsRes.status === 'fulfilled'
-          ? (settingsRes.value.llmApiKeyConfigured ?? settingsRes.value.deepseekApiKeyConfigured)
-          : false,
-      );
-      setLlmModel(
-        settingsRes.status === 'fulfilled'
-          ? settingsRes.value.llmModel || 'deepseek/deepseek-v4-flash'
-          : 'deepseek/deepseek-v4-flash',
-      );
-      setGatewayDomain(
-        settingsRes.status === 'fulfilled' ? (settingsRes.value.gatewayDomain ?? '') : '',
-      );
-      const clusterHasOpenclaw =
-        clusterRes.status === 'fulfilled' &&
-        clusterRes.value.some(
-          (tpl) =>
-            /openclaw|wecom-ds/i.test(tpl.templateID) || /openclaw/i.test(tpl.imageInfo ?? ''),
+  // First-run readiness requires configured LLM settings and a registered assistant template.
+  const reloadTemplates = useCallback(() => {
+    const requestId = ++templateRequestRef.current;
+    return agentHubApi
+      .listTemplates()
+      .then((templates) => {
+        if (requestId === templateRequestRef.current) {
+          setTemplateList({ status: 'ready', templates });
+        }
+      })
+      .catch(() => {
+        // Keep a previously loaded list on a failed refresh; only surface the error without one.
+        if (requestId !== templateRequestRef.current) return;
+        setTemplateList((previous) =>
+          previous.status === 'ready' ? previous : { status: 'error' },
         );
-      const hasAgentTemplate = agentRes.status === 'fulfilled' && agentRes.value.length > 0;
-      setTemplateReady(clusterHasOpenclaw || hasAgentTemplate);
-      setOnboardingLoading(false);
-    });
+      });
   }, []);
+
+  const refreshOnboarding = useCallback(() => {
+    const requestId = ++settingsRequestRef.current;
+    setSettingsLoading(true);
+    return Promise.allSettled([agentHubApi.getSettings(), reloadTemplates()]).then(
+      ([settingsRes]) => {
+        if (requestId !== settingsRequestRef.current) return;
+        setApiKeyConfigured(
+          settingsRes.status === 'fulfilled'
+            ? (settingsRes.value.llmApiKeyConfigured ?? settingsRes.value.deepseekApiKeyConfigured)
+            : false,
+        );
+        setLlmModel(
+          settingsRes.status === 'fulfilled'
+            ? settingsRes.value.llmModel || 'deepseek/deepseek-v4-flash'
+            : 'deepseek/deepseek-v4-flash',
+        );
+        setGatewayDomain(
+          settingsRes.status === 'fulfilled' ? (settingsRes.value.gatewayDomain ?? '') : '',
+        );
+        setSettingsLoading(false);
+      },
+    );
+  }, [reloadTemplates]);
+
+  useEffect(
+    () => () => {
+      settingsRequestRef.current += 1;
+      templateRequestRef.current += 1;
+    },
+    [],
+  );
 
   useEffect(() => {
     void refreshOnboarding();
   }, [refreshOnboarding]);
+
+  const templateStatus = getAgentTemplateReadiness(templateList);
+  // Hide the checklist while either prerequisite is still loading, to avoid a mid-flight state.
+  const onboardingLoading = settingsLoading || templateStatus === 'loading';
 
   useEffect(() => {
     const templateId = new URLSearchParams(location.search).get('createTemplate')?.trim();
@@ -301,8 +326,12 @@ export default function AgentHubPage() {
       <OnboardingGuide
         loading={onboardingLoading}
         apiKeyConfigured={apiKeyConfigured}
-        templateReady={templateReady}
+        templateStatus={templateStatus}
         onConfigureApiKey={() => setSettingsOpen(true)}
+        onOpenTemplates={() => setTemplateListOpen(true)}
+        onRetryTemplates={() => {
+          void reloadTemplates();
+        }}
       />
 
       <div className="flex items-center gap-2 rounded-full bg-muted/40 p-1 ring-1 ring-border/60 w-fit">
@@ -333,6 +362,9 @@ export default function AgentHubPage() {
           onConfigureWecom={setWecomAgent}
           onCloned={addAgent}
           onDeleted={removeAgent}
+          onTemplatePublished={() => {
+            void reloadTemplates();
+          }}
         />
       ) : (
         <TeamComingSoon />
@@ -342,6 +374,8 @@ export default function AgentHubPage() {
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         initialTemplateId={initialTemplateId}
+        templateList={templateList}
+        onReloadTemplates={reloadTemplates}
         apiKeyConfigured={apiKeyConfigured}
         llmModel={llmModel}
         onConfigureApiKey={() => {
@@ -365,7 +399,16 @@ export default function AgentHubPage() {
       />
       <TemplateListDialog
         open={templateListOpen}
-        onOpenChange={setTemplateListOpen}
+        onOpenChange={(next) => {
+          setTemplateListOpen(next);
+          if (next) void reloadTemplates();
+        }}
+        templates={templateList.status === 'ready' ? templateList.templates : []}
+        loading={templateList.status === 'loading'}
+        error={templateList.status === 'error'}
+        onRefresh={() => {
+          void reloadTemplates();
+        }}
         onUseTemplate={(templateId) => {
           setInitialTemplateId(templateId);
           setTemplateListOpen(false);
@@ -428,33 +471,28 @@ function TabButton({
 function TemplateListDialog({
   open,
   onOpenChange,
+  templates,
+  loading,
+  error,
+  onRefresh,
   onUseTemplate,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  templates: AgentTemplateDto[];
+  loading: boolean;
+  error: boolean;
+  onRefresh: () => void;
   onUseTemplate: (templateId: string) => void;
 }) {
   const { t } = useTranslation('agentHub');
-  const [templates, setTemplates] = useState<AgentTemplateDto[]>([]);
-  const [loading, setLoading] = useState(false);
   const [actingTemplateId, setActingTemplateId] = useState<string | null>(null);
   const [renameTemplate, setRenameTemplate] = useState<AgentTemplateDto | null>(null);
   const [deleteTemplate, setDeleteTemplate] = useState<AgentTemplateDto | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const loadTemplates = () => {
-    setLoading(true);
-    setError(null);
-    agentHubApi
-      .listTemplates()
-      .then(setTemplates)
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => setLoading(false));
-  };
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    loadTemplates();
+    if (open) setActionError(null);
   }, [open]);
 
   const handleRenameTemplate = async (template: AgentTemplateDto, nextName: string) => {
@@ -463,13 +501,13 @@ function TemplateListDialog({
       return;
     }
     setActingTemplateId(template.templateId);
-    setError(null);
+    setActionError(null);
     try {
       await agentHubApi.updateTemplate(template.templateId, { name: nextName });
       setRenameTemplate(null);
-      loadTemplates();
+      onRefresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setActionError(e instanceof Error ? e.message : String(e));
     } finally {
       setActingTemplateId(null);
     }
@@ -477,12 +515,12 @@ function TemplateListDialog({
 
   const handleToggleRecommended = async (template: AgentTemplateDto) => {
     setActingTemplateId(template.templateId);
-    setError(null);
+    setActionError(null);
     try {
       await agentHubApi.updateTemplate(template.templateId, { recommended: !template.recommended });
-      loadTemplates();
+      onRefresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setActionError(e instanceof Error ? e.message : String(e));
     } finally {
       setActingTemplateId(null);
     }
@@ -490,15 +528,13 @@ function TemplateListDialog({
 
   const handleDeleteTemplate = async (template: AgentTemplateDto) => {
     setActingTemplateId(template.templateId);
-    setError(null);
+    setActionError(null);
     try {
       await agentHubApi.deleteTemplate(template.templateId);
-      setTemplates((previous) =>
-        previous.filter((item) => item.templateId !== template.templateId),
-      );
       setDeleteTemplate(null);
+      onRefresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setActionError(e instanceof Error ? e.message : String(e));
     } finally {
       setActingTemplateId(null);
     }
@@ -524,7 +560,7 @@ function TemplateListDialog({
                 size="sm"
                 variant="outline"
                 disabled={loading}
-                onClick={loadTemplates}
+                onClick={onRefresh}
               >
                 {loading ? t('templates.actions.loading') : t('templates.actions.refresh')}
               </Button>
@@ -541,12 +577,12 @@ function TemplateListDialog({
           </div>
 
           <div className="overflow-y-auto px-6 py-5">
-            {error && (
+            {(error || actionError) && (
               <div className="mb-4 rounded-xl border border-rose-500/20 bg-rose-500/10 p-3 text-xs text-rose-500">
-                {error}
+                {error ? t('templates.errors.loadFailed') : actionError}
               </div>
             )}
-            {!loading && templates.length === 0 ? (
+            {!loading && !error && templates.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-border/70 bg-muted/20 px-6 py-10 text-center">
                 <LayoutTemplate className="mx-auto text-muted-foreground/50" size={28} />
                 <div className="mt-3 text-sm font-medium">{t('templates.emptyTitle')}</div>
@@ -695,6 +731,7 @@ function PersonalGrid({
   onConfigureWecom,
   onCloned,
   onDeleted,
+  onTemplatePublished,
 }: {
   agents: Agent[];
   selectedId: string | null;
@@ -704,6 +741,7 @@ function PersonalGrid({
   onConfigureWecom: (agent: Agent) => void;
   onCloned: (agent: Agent) => void;
   onDeleted: (id: string) => void;
+  onTemplatePublished: () => void;
 }) {
   return (
     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
@@ -720,6 +758,7 @@ function PersonalGrid({
             onConfigureWecom={onConfigureWecom}
             onCloned={onCloned}
             onDeleted={onDeleted}
+            onTemplatePublished={onTemplatePublished}
           />
         ),
       )}
@@ -759,6 +798,7 @@ function AgentCard({
   onConfigureWecom,
   onCloned,
   onDeleted,
+  onTemplatePublished,
 }: {
   agent: Agent;
   selected?: boolean;
@@ -767,6 +807,7 @@ function AgentCard({
   onConfigureWecom: (agent: Agent) => void;
   onCloned: (agent: Agent) => void;
   onDeleted: (id: string) => void;
+  onTemplatePublished: () => void;
 }) {
   const { t } = useTranslation('agentHub');
   const [restarting, setRestarting] = useState(false);
@@ -1177,6 +1218,7 @@ function AgentCard({
         snapshotId: selectedSnapshotId || undefined,
       });
       setPublishResult(result.templateId);
+      onTemplatePublished();
       const items = await agentHubApi.listSnapshots(agent.id);
       setSnapshots(items);
       setTemplateName('');

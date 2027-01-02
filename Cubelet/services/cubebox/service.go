@@ -308,6 +308,7 @@ func redactRunReqForDebug(req *cubebox.RunCubeSandboxRequest) *cubebox.RunCubeSa
 		return nil
 	}
 	cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
+	cubebox.RedactCubeNetworkConfig(tmpReq.CubeNetworkConfig)
 	return tmpReq
 }
 
@@ -343,6 +344,7 @@ func safePrint(req *cubebox.RunCubeSandboxRequest) string {
 		tmpReq.Annotations[constants.MasterAnnotationsUserData] = "*"
 		cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
 	}
+	cubebox.RedactCubeNetworkConfig(tmpReq.CubeNetworkConfig)
 
 	return utils.InterfaceToString(tmpReq)
 }
@@ -690,7 +692,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			log.G(ctx).Warnf("restore paused tombstone after failed resume: %v", err)
 		}
 	}
-	if s.restarts != nil {
+	if s.restarts != nil && !createInfo.IsCreateSnapshot() {
 		if armedID != "" {
 			s.restarts.finishCreate(armedID, ret.IsSuccessCode(rsp.Ret.RetCode))
 		} else if ret.IsSuccessCode(rsp.Ret.RetCode) {

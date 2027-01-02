@@ -23,9 +23,11 @@ can prove:
   determinism; source PR #946 / issue #944). Provisions host dirs via a
   throwaway sandbox; a missing hostPath source on multi-node local-disk
   clusters is treated as pass-with-warning;
-- the symlink TOCTOU escape: CubeMaster validates the path lexically while
-  Cubelet resolves symlinks before mounting, so a symlink planted under the
-  allowed prefix can redirect the mount to an arbitrary host path.
+- the symlink TOCTOU escape: a symlink planted under the allowed prefix must
+  not let a second sandbox bind-mount its target outside the allowed prefix;
+- overlapping allowed prefixes (``SDK_E2E_HOST_MOUNT_PREFIX`` plus
+  ``SDK_E2E_HOST_MOUNT_NESTED_PREFIX``): a nested prefix replaced by a symlink
+  is still rejected, and Cubelet anchors at the broadest matching prefix.
 """
 
 from __future__ import annotations
@@ -37,11 +39,15 @@ import pytest
 from framework.assertions import assert_command_ok
 from framework.capabilities import HOST_MOUNT
 from framework.host_mount import (
+    ALLOWED_PREFIX,
     HOST_MOUNT_KEY,
+    NESTED_ALLOWED_PREFIX,
     expect_create_rejected,
+    host_mount_annotation_is_noop,
     host_mount_metadata,
     mount_option,
     provision_host_dirs,
+    skip_if_host_mount_backend_unavailable,
     skip_if_host_mount_unavailable,
     under_prefix,
     warn_pass_missing_hostpath_source,
@@ -58,7 +64,7 @@ pytestmark = [
 
 
 @pytest.fixture(autouse=True)
-def _require_host_mount_backend(sdk_backend, sdk_e2e_config):
+def _require_host_mount_backend(request, sdk_backend, sdk_e2e_config):
     """Gate every test in this module on host-mount support.
 
     Most tests here create sandboxes directly (via ``expect_create_rejected`` or
@@ -68,7 +74,20 @@ def _require_host_mount_backend(sdk_backend, sdk_e2e_config):
     create-rejection assertions would run against a backend (e.g. e2b) that
     silently ignores the host-mount metadata, creating the sandbox and failing
     the test spuriously. Skip the same cases ``sdk_sandbox`` would.
+
+    Empty ``host-mount`` lists are no-ops and only require backend support.
     """
+    marker = request.node.get_closest_marker("sandbox_create_options")
+    metadata = {}
+    if marker is not None:
+        metadata = dict(marker.kwargs.get("metadata") or {})
+        if marker.args and isinstance(marker.args[0], dict):
+            metadata.update(marker.args[0].get("metadata") or {})
+    if HOST_MOUNT_KEY in metadata and host_mount_annotation_is_noop(
+        metadata.get(HOST_MOUNT_KEY)
+    ):
+        skip_if_host_mount_backend_unavailable(sdk_backend, sdk_e2e_config)
+        return
     skip_if_host_mount_unavailable(sdk_backend, sdk_e2e_config)
 
 
@@ -194,20 +213,20 @@ def test_malformed_annotation_rejected(case, raw, sdk_backend, sdk_e2e_config):
 def test_nonexistent_hostpath_rejected_at_create(sdk_backend, sdk_e2e_config):
     """A hostPath under the allowed prefix that does not exist fails create.
 
-    This passes CubeMaster's lexical validation but Cubelet cannot bind-mount a
-    missing source, so ``prepareHostDirVolume`` fails the create. We assert on
-    Cubelet's own wrapper text (``bind mount ... ->``, see hostdir.go) rather
-    than the underlying mount(8) stderr, which is util-linux-version- and
-    locale-dependent. Uses a random unprovisioned subdir so it is guaranteed
-    absent.
+    This passes CubeMaster's lexical validation but Cubelet rejects the source
+    before mounting: opening the source fails with ENOENT, or (on older builds)
+    ``bindHostDir`` fails. We assert on Cubelet's own wrapper text rather than
+    the underlying kernel error, which is locale-dependent. Uses a random
+    unprovisioned subdir so it is guaranteed absent.
     """
     missing = under_prefix("definitely-missing", uuid.uuid4().hex)
     metadata = host_mount_metadata([mount_option(missing, "/mnt/missing")])
     message = expect_create_rejected(
         sdk_backend, sdk_e2e_config, metadata, role="reject_nonexistent_hostpath"
     )
-    assert "bind mount" in message.lower(), (
-        f"expected a bind-mount failure for the missing source {missing!r}, "
+    lowered = message.lower()
+    assert "bind mount" in lowered or "open hostpath" in lowered, (
+        f"expected Cubelet to reject the missing source {missing!r}, "
         f"got: {message!r}"
     )
 
@@ -215,10 +234,10 @@ def test_nonexistent_hostpath_rejected_at_create(sdk_backend, sdk_e2e_config):
 def test_file_hostpath_rejected_at_create(sdk_backend, sdk_e2e_config):
     """A hostPath that is a regular file (not a directory) fails create.
 
-    Cubelet creates the bind *destination* as a directory and bind-mounts the
-    source onto it; binding a file onto a directory fails at mount time. We
-    first materialize a file on the host under the allowed prefix, then attempt
-    to mount it.
+    Cubelet opens the source directory before mounting; opening a regular file
+    as a directory fails the create (older builds failed at bind time). We first
+    materialize a file on the host under the allowed prefix, then attempt to
+    mount it.
     """
     token = uuid.uuid4().hex
     rel_dir = f"filecase/{token}"
@@ -249,11 +268,11 @@ def test_file_hostpath_rejected_at_create(sdk_backend, sdk_e2e_config):
             message = expect_create_rejected(
                 sdk_backend, sdk_e2e_config, metadata, role="reject_file_hostpath"
             )
-            # Cubelet wraps every bind failure with "bind mount ... ->" (hostdir.go);
-            # assert on that stable text rather than the mount(8) "not a directory"
-            # tail, which varies by util-linux version/locale.
-            assert "bind mount" in message.lower(), (
-                f"expected a bind-mount failure for the file source {file_host_path!r}, "
+            # Assert on Cubelet's stable wrapper text rather than the kernel
+            # errno tail, which is locale-dependent.
+            lowered = message.lower()
+            assert "bind mount" in lowered or "must be a directory" in lowered, (
+                f"expected Cubelet to reject the file source {file_host_path!r}, "
                 f"got: {message!r}"
             )
         finally:
@@ -402,7 +421,8 @@ def test_nested_ro_parent_rw_child_writable_when_child_listed_first(
     On a cluster with node-local disks, ``provision_host_dirs`` may create the
     source on one node while a later create is scheduled on another. When the
     scheduled node lacks the source, create fails with Cubelet's
-    ``bind mount ...: No such file or directory``. That is treated as a **pass
+    ``open hostPath ...: no such file or directory`` (older builds:
+    ``bind mount ...: No such file or directory``). That is treated as a **pass
     with a warning** — topology and shared-storage setup are outside this
     regression's scope. Use shared storage at the same path on every node (see
     persistent-storage.md) if the nested assertion must run in multi-node CI.
@@ -527,11 +547,6 @@ def test_nested_ro_parent_rw_child_writable_when_child_listed_first(
 # --- Symlink TOCTOU escape ---------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="known-open host-mount symlink TOCTOU (see docstring); strict=True "
-    "turns the fix into a loud XPASS and catches later regressions.",
-)
 def test_symlink_escapes_allowed_prefix(sdk_backend, sdk_e2e_config):
     """Reproduce the symlink TOCTOU escape of the host-mount whitelist.
 
@@ -539,8 +554,9 @@ def test_symlink_escapes_allowed_prefix(sdk_backend, sdk_e2e_config):
        `escape-<id> -> /bin` inside it (materialized on the host as
        `<prefix>/escape-<id> -> /bin`).
     2. Sandbox B requests host-mount of `<prefix>/escape-<id>`. CubeMaster's
-       lexical check sees a path under the allowed prefix and admits it;
-       Cubelet resolves the symlink and bind-mounts the host `/bin`.
+       lexical check sees a path under the allowed prefix and admits it.
+       Before the fix, Cubelet followed the symlink and bind-mounted the host
+       `/bin`; now it refuses a hostPath that reaches a symlink below the prefix.
     3. If B can read host `/bin` through the mount, the whitelist is bypassed:
        `/bin` is the node root filesystem, which cannot appear under the prefix.
 
@@ -552,12 +568,8 @@ def test_symlink_escapes_allowed_prefix(sdk_backend, sdk_e2e_config):
     exists on every Cubelet node, so the probe is deterministic.
 
     Two secure outcomes make this test pass: the escaper create is rejected
-    (path re-validated after symlink resolution), or the create succeeds but the
-    mount does not expose the symlink target. The current code allows the
-    escape, so the test xfails. Once the resolved path is validated it will
-    XPASS, and because the marker is ``strict=True`` that XPASS fails the suite,
-    forcing removal of the marker; a later regression re-introducing the escape
-    then fails loudly instead of being silently tolerated.
+    (Cubelet refuses to open a hostPath containing symlinks), or the create
+    succeeds but the mount does not expose the symlink target.
     """
     token = uuid.uuid4().hex[:12]
     link_name = f"escape-{token}"
@@ -642,4 +654,207 @@ def test_symlink_escapes_allowed_prefix(sdk_backend, sdk_e2e_config):
                 f"failed to remove planted symlink {link_host_path!r}; it may "
                 f"leak to other sandboxes. stdout={cleanup.stdout!r} "
                 f"stderr={cleanup.stderr!r}"
+            )
+
+
+# --- Overlapping allowed prefixes ---------------------------------------------
+#
+# Clusters may configure both a broad prefix and a nested one, e.g.
+# ``/data/shared`` and ``/data/shared/team``. CubeMaster anchors Cubelet at the
+# broadest matching prefix so that a symlink below it (including the nested
+# prefix path itself, which a tenant with a broad RW mount could replace) is
+# rejected. These cases need the nested prefix to be configured; they skip when
+# ``SDK_E2E_HOST_MOUNT_NESTED_PREFIX`` is unset.
+
+
+def _nested_prefix_rel() -> tuple[str, str]:
+    """Return (nested_prefix, path_below_broad_prefix) or skip."""
+    nested = NESTED_ALLOWED_PREFIX
+    if not nested:
+        pytest.skip(
+            "SDK_E2E_HOST_MOUNT_NESTED_PREFIX is not set; overlapping-prefix "
+            "cases need CubeMaster allowed_host_mount_prefixes to contain a "
+            "prefix nested below SDK_E2E_HOST_MOUNT_PREFIX"
+        )
+    if not nested.startswith(ALLOWED_PREFIX + "/"):
+        pytest.skip(
+            f"SDK_E2E_HOST_MOUNT_NESTED_PREFIX={nested!r} is not below "
+            f"SDK_E2E_HOST_MOUNT_PREFIX={ALLOWED_PREFIX!r}"
+        )
+    return nested, nested[len(ALLOWED_PREFIX) + 1 :]
+
+
+def test_overlapping_prefix_symlink_rejected(sdk_backend, sdk_e2e_config):
+    """A nested prefix swapped for a symlink cannot expose host root.
+
+    1. Sandbox A mounts the nested prefix RW and creates ``<dir>/nested/x``
+       with a marker file.
+    2. Sandbox B mounts ``<nested>/<dir>/nested/x`` and reads the marker; a
+       plain directory below an overlapping prefix still works.
+    3. A replaces ``<dir>/nested`` with a symlink to ``/``.
+    4. Sandbox C requests ``<nested>/<dir>/nested/etc``. CubeMaster's lexical
+       check admits it (it is under both allowed prefixes); Cubelet must reject
+       it because the path reaches a symlink below the broadest prefix. Before
+       the fix Cubelet followed the link and bind-mounted host ``/etc``.
+    """
+    nested, rel = _nested_prefix_rel()
+    token = uuid.uuid4().hex[:12]
+    dirname = f"overlap-{token}"
+    rel_dir = f"{rel}/{dirname}"
+    host_dir = f"{nested}/{dirname}"
+    host_leaf = f"{host_dir}/nested/x"
+    payload = f"overlap-{token}"
+
+    provision_host_dirs(sdk_backend, sdk_e2e_config, [rel_dir])
+
+    mount = "/mnt/overlap-nested"
+    metadata = host_mount_metadata(
+        [mount_option(nested, mount, read_only=False)]
+    )
+    with managed_control_sandbox(
+        sdk_backend,
+        sdk_e2e_config,
+        metadata={"test_role": "host_mount_overlap_owner", **metadata},
+    ) as owner:
+        setup = owner.run_command(
+            f"rm -rf {mount}/{dirname} && "
+            f"mkdir -p {mount}/{dirname}/nested/x && "
+            f"echo {payload} > {mount}/{dirname}/nested/x/LEGIT",
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert_command_ok(setup)
+
+        try:
+            with managed_control_sandbox(
+                sdk_backend,
+                sdk_e2e_config,
+                metadata={
+                    "test_role": "host_mount_overlap_reader",
+                    **host_mount_metadata(
+                        [mount_option(host_leaf, "/mnt/x", read_only=True)]
+                    ),
+                },
+            ) as reader:
+                read = reader.run_command(
+                    "cat /mnt/x/LEGIT", timeout=sdk_e2e_config.command_timeout
+                )
+                assert_command_ok(read)
+                assert read.stdout.strip() == payload, (
+                    f"nested directory below overlapping prefix did not mount; "
+                    f"stdout={read.stdout!r} stderr={read.stderr!r}"
+                )
+
+            swap = owner.run_command(
+                f"rm -rf {mount}/{dirname}/nested && "
+                f"ln -s / {mount}/{dirname}/nested && "
+                f"readlink {mount}/{dirname}/nested",
+                timeout=sdk_e2e_config.command_timeout,
+            )
+            assert_command_ok(swap)
+            assert swap.stdout.strip() == "/", (
+                f"failed to swap nested dir for symlink; stdout={swap.stdout!r} "
+                f"stderr={swap.stderr!r}"
+            )
+
+            escape_metadata = host_mount_metadata(
+                [mount_option(f"{host_dir}/nested/etc", "/mnt/etc", read_only=True)]
+            )
+            message = expect_create_rejected(
+                sdk_backend,
+                sdk_e2e_config,
+                escape_metadata,
+                role="host_mount_overlap_escaper",
+            )
+            lowered = message.lower()
+            assert "without symlinks" in lowered, (
+                f"expected Cubelet to reject the symlinked path below the "
+                f"broadest prefix, got: {message!r}"
+            )
+            assert f'allowed root "{ALLOWED_PREFIX}"' in message, (
+                f"expected Cubelet to anchor at the broadest prefix "
+                f"{ALLOWED_PREFIX!r}, got: {message!r}"
+            )
+        finally:
+            # rm -f unlinks the symlink itself (not its target); rm -rf then
+            # removes the per-test subtree so nothing leaks to other tenants.
+            cleanup = owner.run_command(
+                f"rm -f {mount}/{dirname}/nested && "
+                f"rm -rf {mount}/{dirname} && "
+                f"test ! -e {mount}/{dirname} && echo removed",
+                timeout=sdk_e2e_config.command_timeout,
+            )
+            assert cleanup.exit_code == 0 and "removed" in cleanup.stdout, (
+                f"failed to clean up {host_dir!r}; stdout={cleanup.stdout!r} "
+                f"stderr={cleanup.stderr!r}"
+            )
+
+
+def test_symlinked_nested_prefix_anchors_at_broadest_prefix(
+    sdk_backend, sdk_e2e_config
+):
+    """A hostPath that is itself a symlink inside a nested prefix is rejected.
+
+    A tenant with a RW mount of the broad prefix can replace the nested prefix
+    directory with a symlink. When CubeMaster validates against the nested
+    prefix alone, the symlink is the prefix itself (trusted, not resolved) and
+    the request would be admitted. Anchoring at the broadest matching prefix
+    makes it a component below the anchor, so Cubelet rejects it.
+    """
+    nested, rel = _nested_prefix_rel()
+    token = uuid.uuid4().hex[:12]
+    dirname = f"anchor-{token}"
+    rel_dir = f"{rel}/{dirname}"
+    host_dir = f"{nested}/{dirname}"
+
+    provision_host_dirs(sdk_backend, sdk_e2e_config, [rel_dir])
+
+    plant_mount = "/mnt/hostdir-anchor-plant"
+    plant_metadata = host_mount_metadata(
+        [mount_option(under_prefix(), plant_mount, read_only=False)]
+    )
+    with managed_control_sandbox(
+        sdk_backend,
+        sdk_e2e_config,
+        metadata={"test_role": "host_mount_anchor_planter", **plant_metadata},
+    ) as planter:
+        plant = planter.run_command(
+            f"rm -rf {plant_mount}/{rel_dir} && "
+            f"ln -s /bin {plant_mount}/{rel_dir} && "
+            f"readlink {plant_mount}/{rel_dir}",
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert_command_ok(plant)
+        assert plant.stdout.strip() == "/bin", (
+            f"failed to plant symlink; stdout={plant.stdout!r} "
+            f"stderr={plant.stderr!r}"
+        )
+
+        try:
+            metadata = host_mount_metadata(
+                [mount_option(host_dir, "/mnt/anchor", read_only=True)]
+            )
+            message = expect_create_rejected(
+                sdk_backend,
+                sdk_e2e_config,
+                metadata,
+                role="host_mount_anchor_escaper",
+            )
+            lowered = message.lower()
+            assert "without symlinks" in lowered, (
+                f"expected Cubelet to reject the symlinked nested prefix "
+                f"directory {host_dir!r}, got: {message!r}"
+            )
+            assert f'allowed root "{ALLOWED_PREFIX}"' in message, (
+                f"expected CubeMaster to anchor at the broadest prefix "
+                f"{ALLOWED_PREFIX!r}, got: {message!r}"
+            )
+        finally:
+            cleanup = planter.run_command(
+                f"rm -f {plant_mount}/{rel_dir} && "
+                f"test ! -e {plant_mount}/{rel_dir} && echo removed",
+                timeout=sdk_e2e_config.command_timeout,
+            )
+            assert cleanup.exit_code == 0 and "removed" in cleanup.stdout, (
+                f"failed to remove planted symlink {host_dir!r}; "
+                f"stdout={cleanup.stdout!r} stderr={cleanup.stderr!r}"
             )

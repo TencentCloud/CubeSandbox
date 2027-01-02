@@ -28,6 +28,7 @@ See [Sandbox lifecycle](../lifecycle.md) for node-local idle detection, upgrades
 | Tools | `kubectl`, Helm v3.10+ |
 | Storage | A usable StorageClass in the cluster |
 | Image pull | Nodes can reach the Internet to pull images |
+| Compute node kernel | Compute-node Linux kernel **≥ 5.4.259** for CubeEgress. See [Egress Proxy · Host kernel](../security-proxy.md#host-kernel). |
 
 ### Node roles
 
@@ -151,6 +152,17 @@ redis:
 
 
 ### More configuration
+
+**Host directory mounts**
+
+Host directory mounts (`metadata["host-mount"]`) are disabled by default. To enable them, set the following in `runtime-values.yaml`:
+
+```yaml
+hostMount:
+  enabled: true
+```
+
+Create the target directories under `hostPaths.dataShared` (default `/data/shared`) on compute nodes before mounting them into sandboxes.
 
 **Control-plane PVC configuration**
 

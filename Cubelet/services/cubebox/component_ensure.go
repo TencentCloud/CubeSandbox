@@ -108,8 +108,18 @@ func seedCubeBoxComponentVersionsFromRequest(cb *cubeboxstore.CubeBox, flowOpts 
 	if cb == nil {
 		return nil
 	}
+	// A cold boot from snapshot (fs-only or rootfs-only) starts a fresh VM on
+	// the target host's active kernel; never carry the source snapshot's kernel
+	// pin into Ensure or CubeBox.ComponentVersions.
+	ignoreKernel := flowOpts != nil && flowOpts.IsColdBootFromSnapshot()
+	if ignoreKernel && cb.LocalRunTemplate != nil && cb.LocalRunTemplate.Componts != nil {
+		delete(cb.LocalRunTemplate.Componts, templatetypes.CubeComponentCubeKernel)
+	}
 	out := make(map[string]string)
 	for k, v := range cb.ComponentVersions {
+		if ignoreKernel && k == templatetypes.CubeComponentCubeKernel {
+			continue
+		}
 		if key := templatetypes.InventoryVersionKey(v); key != "" {
 			out[k] = key
 		}
@@ -124,6 +134,9 @@ func seedCubeBoxComponentVersionsFromRequest(cb *cubeboxstore.CubeBox, flowOpts 
 	}
 	if flowOpts != nil && flowOpts.ReqInfo != nil {
 		for name, ver := range componentVersionsFromAnnotations(flowOpts.ReqInfo.GetAnnotations()) {
+			if ignoreKernel && name == templatetypes.CubeComponentCubeKernel {
+				continue
+			}
 			// The master's selected replica can explicitly migrate the shim
 			// without rewriting a sealed snapshot's catalog. Keep guest, agent
 			// and kernel pins immutable; only the host runtime binding changes.
@@ -142,6 +155,9 @@ func seedCubeBoxComponentVersionsFromRequest(cb *cubeboxstore.CubeBox, flowOpts 
 		}
 	}
 	if len(out) == 0 {
+		if ignoreKernel {
+			delete(cb.ComponentVersions, templatetypes.CubeComponentCubeKernel)
+		}
 		return nil
 	}
 	cb.ComponentVersions = out

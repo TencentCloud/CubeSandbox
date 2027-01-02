@@ -244,7 +244,7 @@ var SnapshotInfoCommand = cli.Command{
 	Usage:   "show snapshot metadata and node replicas",
 	Flags: []cli.Flag{
 		cli.StringFlag{Name: "snapshot-id", Usage: "snapshot id to query"},
-		cli.BoolFlag{Name: "include-request", Usage: "include stored create request"},
+		cli.BoolFlag{Name: "include-request", Usage: "include the snapshot create configuration with credentials removed"},
 		cli.BoolFlag{Name: "json", Usage: "print raw json response"},
 	},
 	Action: func(c *cli.Context) error {

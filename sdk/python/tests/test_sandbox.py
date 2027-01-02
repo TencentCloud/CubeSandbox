@@ -20,8 +20,10 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+import requests
+from urllib3.exceptions import ReadTimeoutError
 
-from cubesandbox import NEVER_TIMEOUT, CommandResult, Template
+from cubesandbox import NEVER_TIMEOUT, CommandResult, PartialWriteError, Template
 from cubesandbox._template import TemplateInfo
 from cubesandbox._commands import Commands
 from cubesandbox._config import Config
@@ -335,6 +337,31 @@ class TestCreate:
             )
         body = m.call_args.kwargs["json"]
         assert body["lifecycle"] == {"autoResume": True}
+
+    @pytest.mark.parametrize(
+        "lifecycle",
+        [
+            {"onTimeout": "pause"},  # camelCase wire name, not the SDK key
+            {"autoResume": True},
+            {"on_timeout": "pause", "auto_resum": True},  # typo
+        ],
+    )
+    def test_create_lifecycle_unknown_key_raises(self, lifecycle):
+        # Unknown keys must not be silently dropped: a camelCase or
+        # misspelled key would otherwise create the sandbox with the
+        # server-side default lifecycle instead of the requested one.
+        with pytest.raises(ValueError, match="lifecycle has unsupported keys"):
+            Sandbox.create(lifecycle=lifecycle, config=make_config())
+
+    @pytest.mark.parametrize("auto_resume", ["false", "true", 1, 0, None])
+    def test_create_lifecycle_auto_resume_must_be_bool(self, auto_resume):
+        # bool("false") is True, so coercing would silently enable
+        # auto-resume for callers passing a stringified flag.
+        with pytest.raises(ValueError, match="auto_resume must be a bool"):
+            Sandbox.create(
+                lifecycle={"on_timeout": "pause", "auto_resume": auto_resume},
+                config=make_config(),
+            )
 
 
 # ── MCP gateway (E2B-compatible ``mcp`` option) ───────────────────────────────
@@ -1281,6 +1308,22 @@ class TestIsRunning:
         sb._client = httpx.Client(transport=httpx.MockTransport(handler))
         return sb
 
+    @pytest.mark.parametrize("request_timeout, expected", [(None, 7), (0.25, 0.25)])
+    def test_request_timeout_applies_to_both_probes(self, request_timeout, expected):
+        sb = Sandbox(SANDBOX_DATA, config=make_config(request_timeout=7))
+        seen = []
+
+        def handler(request):
+            seen.append(request.extensions["timeout"]["read"])
+            return httpx.Response(204)
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            sb._client = client
+            with patch.object(sb._session, "get", return_value=mock_response(SANDBOX_DATA)) as get:
+                assert sb.is_running(request_timeout=request_timeout) is True
+        assert get.call_args.kwargs["timeout"] == expected
+        assert seen == [expected]
+
     def test_running_state_probes_data_plane_true(self):
         sb = self._sandbox(lambda req: httpx.Response(204))
         with patch.object(sb, "get_info", return_value=self._info("running")):
@@ -1662,6 +1705,37 @@ class TestExecutionModel:
         assert msg.error is True
 
 
+# ── POST /execute (ndjson stream) ─────────────────────────────────────────────
+
+class TestRunCode:
+    @pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+    def test_preserves_unicode_separators_in_ndjson(self, separator):
+        sb = make_sandbox()
+        text = f"before{separator}after"
+        event = json.dumps({"type": "stdout", "text": text}, ensure_ascii=False).encode()
+        split = event.index(separator.encode()) + 1
+        calls = []
+
+        def chunks():
+            # Split both the UTF-8 separator and the CRLF across reads.
+            yield event[:split]
+            yield event[split:] + b"\r"
+            yield b'\n{"type":"stderr","text":"warn"}\n'
+            assert calls == [text]  # callbacks must not wait for EOF
+            yield b'{"type":"result","text":"done","is_main_result":true}'
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=chunks())
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            sb._client = client
+            execution = sb.run_code("print(x)", on_stdout=lambda m: calls.append(m.text))
+
+        assert execution.logs.stdout == [text]
+        assert execution.logs.stderr == ["warn"]
+        assert execution.text == "done"
+
+
 # ── _parse_line (ndjson stream) ───────────────────────────────────────────────
 
 class TestParseStream:
@@ -1706,6 +1780,23 @@ class TestParseStream:
         ex = Execution()
         _parse_line(ex, "not json at all")
         assert ex.results == []
+
+    @pytest.mark.parametrize("line", ["null", "42", '"hello"', "[1, 2]", "true"])
+    def test_ignores_non_object_json(self, line):
+        ex = Execution()
+        _parse_line(ex, line)
+        _parse_line(ex, '{"type":"stdout","text":"after\\n"}')
+        assert ex.results == []
+        assert ex.error is None
+        assert ex.logs.stdout == ["after\n"]
+
+    def test_run_code_keeps_output_after_non_object_line(self):
+        body = b'null\n{"type":"stdout","text":"after\\n"}\n'
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+        sb = make_sandbox()
+        sb._client = httpx.Client(transport=transport)
+        execution = sb.run_code("print('after')")
+        assert execution.logs.stdout == ["after\n"]
 
     def test_ignores_empty_line(self):
         ex = Execution()
@@ -2504,23 +2595,59 @@ class TestFilesystem:
 
     def test_write_files_stops_on_error(self):
         sb = make_sandbox()
-        calls = {"count": 0}
+        paths = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            calls["count"] += 1
-            path = request.url.params.get("path", "")
+            path = request.url.params["path"]
+            paths.append(path)
             if path == "/tmp/b.txt":
                 return httpx.Response(500, json={"message": "disk full"})
             return httpx.Response(200, json=[])
 
         client = httpx.Client(transport=httpx.MockTransport(handler))
         with patch.object(sb, "_build_data_client", return_value=client):
-            with pytest.raises(IOError, match="write_files failed at /tmp/b.txt"):
+            with pytest.raises(PartialWriteError, match="write_files failed at /tmp/b.txt") as exc:
                 sb.files.write_files([
                     ("/tmp/a.txt", "ok"),
                     ("/tmp/b.txt", "fail"),
                     ("/tmp/c.txt", "skip"),
                 ])
+        assert exc.value.written == 1
+        assert isinstance(exc.value.__cause__, OSError)
+        assert "disk full" in str(exc.value.__cause__)
+        assert paths == ["/tmp/a.txt", "/tmp/b.txt", "/tmp/b.txt"]
+
+    @pytest.mark.parametrize("error_type", [httpx.RemoteProtocolError, httpx.WriteTimeout])
+    @pytest.mark.parametrize("multipart", [False, True], ids=["direct", "multipart"])
+    @pytest.mark.parametrize("written", [0, 1])
+    def test_write_files_stops_on_transport_error(self, error_type, multipart, written):
+        sb = make_sandbox()
+        files = [("/a", "a"), ("/b", b"b"), ("/c", "c")]
+        failed_path = files[written][0]
+        error = error_type("upload interrupted")
+        uploads = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.params["path"]
+            content_type = request.headers["content-type"].split(";", 1)[0]
+            uploads.append((path, content_type))
+            if path != failed_path:
+                return httpx.Response(200)
+            if multipart and content_type == "application/octet-stream":
+                return httpx.Response(415)
+            raise error
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            with pytest.raises(PartialWriteError, match=failed_path) as exc:
+                sb.files.write_files(files)
+
+        assert exc.value.written == written
+        assert exc.value.__cause__ is error
+        expected = [(path, "application/octet-stream") for path, _ in files[: written + 1]]
+        if multipart:
+            expected.append((failed_path, "multipart/form-data"))
+        assert uploads == expected
 
     def test_filesystem_rpc_raises_on_error(self):
         sb = make_sandbox()
@@ -3831,9 +3958,10 @@ class TestControlPlaneTimeout:
     def test_instance_calls_pass_request_timeout(self):
         cfg = self._cfg()
         sb = Sandbox(SANDBOX_DATA, config=cfg)
+        get_body = {**SANDBOX_DATA, "endpoint": "127.0.0.1:20006"}
         patches = [
             patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA)),
-            patch("requests.Session.get", return_value=mock_response(SANDBOX_DATA)),
+            patch("requests.Session.get", return_value=mock_response(get_body)),
             patch("requests.Session.put", return_value=mock_response(SANDBOX_DATA)),
             patch("requests.Session.delete", return_value=mock_response(SANDBOX_DATA)),
         ]
@@ -3845,6 +3973,7 @@ class TestControlPlaneTimeout:
             sb.update_network(None)
             sb.kill()
             sb.get_info()
+            sb.get_exposed_port_endpoint(8080)
             sb.create_snapshot()
             sb.rollback("snap-1")
         finally:
@@ -3934,6 +4063,19 @@ class TestRootfsResize:
                 Sandbox.create(template="tpl-test", rootfs_size=bad, config=cfg)
         with pytest.raises(ValueError, match="must be a string"):
             Sandbox.create(template="tpl-test", rootfs_size=20, config=cfg)  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def advance_clock(monkeypatch):
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", advance)
+    return advance
 
 
 class TestRemoteStatus:
@@ -4046,7 +4188,9 @@ class TestRemoteStatus:
             assert Sandbox.get_snapshot("   ", config=cfg) is None
             mock_get.assert_not_called()
 
-    def test_wait_pause_remote_ready_normalizes_state_and_reports_pausing_on_timeout(self):
+    def test_wait_pause_remote_ready_normalizes_state_and_reports_pausing_on_timeout(
+        self, advance_clock
+    ):
         cfg = make_config()
         sb = Sandbox(SANDBOX_DATA, config=cfg)
         with patch(
@@ -4070,3 +4214,98 @@ class TestRemoteStatus:
                 sb.wait_pause_remote_ready(timeout=0.02, interval=0.01)
 
 
+@pytest.mark.parametrize("kind", ["snapshot", "pause"])
+class TestRemoteReadyDeadline:
+    @staticmethod
+    def _wait(kind, cfg, timeout=1.0, interval=0.25):
+        if kind == "snapshot":
+            return Sandbox.wait_snapshot_remote_ready(
+                "snap-1", timeout=timeout, poll_interval=interval, config=cfg
+            )
+        sb = Sandbox(SANDBOX_DATA, config=cfg)
+        try:
+            return sb.wait_pause_remote_ready(timeout=timeout, interval=interval)
+        finally:
+            sb.close()
+
+    @staticmethod
+    def _response(kind, status):
+        if kind == "snapshot":
+            return mock_response([{"snapshotID": "snap-1", "remoteStatus": status}])
+        return mock_response({**SANDBOX_DATA, "state": "paused", "pauseRemoteStatus": status})
+
+    def test_no_poll_when_sleep_uses_remaining_budget(self, kind, advance_clock):
+        responses = [self._response(kind, status) for status in ("uploading", "ready")]
+        with patch("requests.Session.get", side_effect=responses) as get:
+            with pytest.raises(TimeoutError, match="last status: 'uploading'"):
+                self._wait(kind, make_config(), timeout=0.1, interval=1.0)
+        get.assert_called_once()
+        assert time.monotonic() == 0.1
+
+    @pytest.mark.parametrize("delay", [1.0, 1.25])
+    def test_rejects_ready_at_or_after_deadline(self, kind, advance_clock, delay):
+        def slow_get(*args, **kwargs):
+            advance_clock(delay)
+            return self._response(kind, "ready")
+
+        with patch("requests.Session.get", side_effect=slow_get) as get:
+            with pytest.raises(TimeoutError):
+                self._wait(kind, make_config())
+        get.assert_called_once()
+        assert get.call_args.kwargs["timeout"] == 1.0
+
+    def test_caps_each_get_without_changing_config(self, kind, advance_clock):
+        cfg = make_config(request_timeout=0.75)
+        statuses = iter(["uploading", "ready"])
+
+        def get_status(*args, **kwargs):
+            assert cfg.request_timeout == 0.75
+            advance_clock(0.25)
+            return self._response(kind, next(statuses))
+
+        with patch("requests.Session.get", side_effect=get_status) as get:
+            info = self._wait(kind, cfg)
+        assert [call.kwargs["timeout"] for call in get.call_args_list] == [0.75, 0.5]
+        assert cfg.request_timeout == 0.75
+        assert info.is_remote_ready if kind == "snapshot" else info.is_pause_remote_ready
+
+    @pytest.mark.parametrize("body", [False, True])
+    def test_request_exhausts_wait_budget(self, kind, advance_clock, body):
+        def slow_get(*args, **kwargs):
+            advance_clock(1.0)
+            if body:
+                raise requests.ConnectionError(ReadTimeoutError(None, "/", "slow body"))
+            raise requests.ReadTimeout("slow headers")
+
+        with patch("requests.Session.get", side_effect=slow_get):
+            with pytest.raises(TimeoutError):
+                self._wait(kind, make_config())
+
+    def test_preserves_shorter_request_timeout(self, kind, advance_clock):
+        def slow_get(*args, **kwargs):
+            advance_clock(0.125)
+            raise requests.ReadTimeout("short request timeout")
+
+        with patch("requests.Session.get", side_effect=slow_get):
+            with pytest.raises(requests.ReadTimeout, match="short request timeout"):
+                self._wait(kind, make_config(request_timeout=0.125))
+
+    def test_preserves_connection_failure_even_at_deadline(self, kind, advance_clock):
+        def disconnected(*args, **kwargs):
+            advance_clock(1.0)
+            raise requests.ConnectionError("connection reset")
+
+        with patch("requests.Session.get", side_effect=disconnected):
+            with pytest.raises(requests.ConnectionError, match="connection reset"):
+                self._wait(kind, make_config())
+
+    def test_non_positive_values_use_defaults(self, kind, advance_clock):
+        responses = [self._response(kind, status) for status in ("uploading", "ready")]
+        with patch("requests.Session.get", side_effect=responses) as get:
+            self._wait(kind, make_config(request_timeout=400.0), timeout=0, interval=-1)
+        assert [call.kwargs["timeout"] for call in get.call_args_list] == [300.0, 299.0]
+
+    def test_preserves_api_error(self, kind, advance_clock):
+        with patch("requests.Session.get", return_value=mock_response({"message": "denied"}, 403)):
+            with pytest.raises(AuthenticationError, match="denied"):
+                self._wait(kind, make_config())

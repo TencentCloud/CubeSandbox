@@ -15,6 +15,8 @@ import (
 func TestCubeBoxRedactForLog(t *testing.T) {
 	require.Nil(t, (*CubeBox)(nil).RedactForLog())
 
+	audit := "metadata"
+	bearerFmt := "Bearer ${SECRET}"
 	box := &CubeBox{
 		Metadata: Metadata{
 			ID:        "sb-1",
@@ -26,6 +28,20 @@ func TestCubeBoxRedactForLog(t *testing.T) {
 		},
 		IP:      "192.168.1.2",
 		Volumes: []*cubeboxv1.Volume{{Name: "data"}},
+		CubeNetworkConfig: &cubeboxv1.CubeNetworkConfig{
+			Rules: []*cubeboxv1.EgressRule{{
+				Name: "allow-api",
+				Action: &cubeboxv1.EgressRuleAction{
+					Allow: true,
+					Audit: &audit,
+					Inject: []*cubeboxv1.EgressRuleInject{{
+						Header: "X-API-Key",
+						Secret: "egress-inject-secret-xyz",
+						Format: &bearerFmt,
+					}},
+				},
+			}},
+		},
 	}
 	container := &Container{Metadata: Metadata{
 		ID: "ctr",
@@ -47,6 +63,9 @@ func TestCubeBoxRedactForLog(t *testing.T) {
 	require.NotContains(t, logged, "secret-pd")
 	require.NotContains(t, logged, "secret-hp")
 	require.NotContains(t, logged, "secret-orig")
+	require.NotContains(t, logged, "egress-inject-secret-xyz")
+	require.Contains(t, logged, "***REDACTED***")
+	require.Contains(t, logged, "X-API-Key")
 	require.NotContains(t, logged, "private_data")
 	require.NotContains(t, logged, "privateData")
 	require.Empty(t, redacted.OriginalRequest)
@@ -63,5 +82,6 @@ func TestCubeBoxRedactForLog(t *testing.T) {
 
 	// Original CubeBox must stay intact.
 	require.Contains(t, box.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
+	require.Equal(t, "egress-inject-secret-xyz", box.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 	require.NotEmpty(t, box.OriginalRequest)
 }

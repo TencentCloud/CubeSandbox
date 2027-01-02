@@ -23,8 +23,8 @@ CubeVS 在报文可能经过的三个网络边界上各挂载一个 BPF 程序�
 | 程序 | 源文件 | 挂载点 | 方向 | 职责 |
 |------|--------|--------|------|------|
 | `from_cube` | `mvmtap.bpf.c` | 各 TAP 设备的 TC ingress | 沙箱 --> 宿主机 | 策略检查、DNS 拦截、SNAT、会话创建、ARP 代理 |
-| `from_world` | `nodenic.bpf.c` | 宿主机网卡的 TC ingress | 外部 --> 宿主机 | 反向 NAT、端口映射代理 |
-| `from_envoy` | `localgw.bpf.c` | cube-dev 的 TC egress | 宿主机 --> 沙箱 | 处理宿主机侧发往沙箱的流量：透明代理（CubeEgress）回包与宿主机就绪/存活探测 |
+| `from_world` | `nodenic.bpf.c` | 宿主机主网卡的 TC ingress（启用时同时挂在 `cube-router` TC egress） | 外部 --> 宿主机 | 反向 NAT、端口映射入站 DNAT、入站活跃度统计（`mvm_meta.last_active_ns`）、已跟踪 DNS 响应拦截与上传 |
+| `from_envoy` | `localgw.bpf.c` | cube-dev 的 TC egress | 宿主机 --> 沙箱 | 处理宿主机侧发往沙箱的流量：CubeEgress 代理回包、同机 CubeProxy 直连流量（`SandboxIP:containerPort`）与宿主机就绪/存活探测；统计映射端口入站活跃度（跳过带 `SO_MARK` 的 Cubelet 内部探测） |
 
 ### 1.3 Go 控制面
 
@@ -39,17 +39,21 @@ CubeVS 在报文可能经过的三个网络边界上各挂载一个 BPF 程序�
 
 ### 1.4 BPF Map
 
-三个程序通过固定在 `/sys/fs/bpf/` 下的 BPF Map 共享状态。这些 Map 按功能划分为六组：
+三个程序通过固定在 `/sys/fs/bpf/` 下的 BPF Map 共享状态。这些固定 Map 按功能划分为九组：
 
 | 分组 | Map | 用途 |
 |------|-----|------|
 | 设备注册表 | `mvmip_to_ifindex`、`ifindex_to_mvmmeta` | 沙箱的 IP-到-设备、设备-到-元数据查找 |
 | NAT 会话 | `egress_sessions`、`ingress_sessions` | 双向五元组会话跟踪（见 §3） |
 | SNAT 池 | `snat_iplist` | SNAT IP 及每个 IP 的源端口水位线 |
+| 直连邻居缓存 | `direct_neigh` | 直连出网模式下的同网段邻居 MAC 缓存与用户态扫描器触发状态 |
 | 端口映射 | `remote_port_mapping`、`local_port_mapping` | 沙箱对外暴露服务的静态 NAT 规则（见 §7） |
 | 全局策略 | `global_deny_out` | 计算节点本地全局黑名单，先于沙箱规则检查（见 §5） |
-| L3/L4 策略 | `allow_out_v3`、`deny_out` | 每沙箱的 CIDR 允许/拒绝列表（见 §5） |
-| L7 / 域名策略 | `dns_allow_v2`、`dns_query_track`、`dns_learn_ipchk` | 每沙箱的域名规则、DNS 查询待响应状态，以及节点级 DNS 学习服务器 IP 校验开关（见 §6） |
+| L3/L4 策略 | `allow_out_v3`、`deny_out` | 每沙箱的 IP/CIDR、端口级及 L7 允许/拒绝列表（见 §5） |
+| L7 / 域名策略与 DNS 学习 | `dns_allow_v2`、`dns_query_track`、`dns_learn_ipchk`、`dns_track_rl`、`dns_events`、`dns_tail_calls` | 每沙箱域名规则、待响应 DNS 查询、节点级解析器 IP 校验开关、每沙箱 DNS 跟踪限速、上传至 Cubelet 的 DNS 响应事件队列及 DNS 解析尾调用跳转表（见 §6） |
+| 沙箱流量指标 | `sandbox_metrics` | 按沙箱 IP 统计的入/出方向收发包数、字节数、丢包数及 SNAT 端口分配失败计数 |
+
+此外，DNS 尾调用流水线还在内核内部使用三张未固定的每 CPU 暂存 Map（`dns_query_scratch`、`dns_query_state`、`dns_response_state`）。
 
 `allow_out_v3` 中的条目可携带可选的过期时间，使 DNS 学习出来的规则与静态规则共存于同一个 Map。
 
@@ -78,7 +82,7 @@ graph LR
 3. `from_cube` 检查目标。若为沙箱网关（`169.254.68.5`），过滤器将报文重定向到 `cube-dev`，交给宿主机协议栈处理。
 4. 对于其他目标，`from_cube` 依次执行：
    - 对已开启 DNS 学习的沙箱发出的 UDP/53，先**拦截 DNS 查询**（见 §6），再在创建 NAT 会话时评估沙箱策略。
-   - 对其余流量，**评估网络策略**（见 §5）。被策略标记为需要经 L7 透明代理（CubeEgress）检查的流量会被重定向到 `cube-dev`，不再走直接 NAT 路径；宿主机侧代理再从那里接手。
+   - 对其余流量，**评估网络策略**（见 §5）。被策略标记为需要经 L7 透明代理（CubeEgress）检查的流量会被重定向到 `cube-dev`，不再走直接 NAT 路径；宿主机侧代理再从那里接手。CubeEgress 要求计算节点 Linux 内核版本不低于 **5.4.259**。详见[出网安全代理 · 宿主机内核](../guide/security-proxy.md#宿主机内核)。
    - **创建或更新 NAT 会话**，写入 `egress_sessions` 与 `ingress_sessions`。
    - **执行 SNAT**：将沙箱源 IP 和端口替换为 SNAT 池中的 IP 及动态分配的端口，同时更新 L3 和 L4 校验和。
    - **重定向**改写后的报文到宿主机网卡。
@@ -95,27 +99,31 @@ graph LR
     D --> E["沙箱<br/>169.254.68.6:dst_port"]
 ```
 
-`from_world` 处理两种情况：
+`from_world` 处理三类关键路径：
 
-- **基于会话的反向 NAT** —— 过滤器在 `ingress_sessions` 中查找报文的五元组。若匹配成功，则重建沙箱侧的原始五元组，执行反向 DNAT，并将报文重定向到对应 TAP 设备。
-- **端口映射入站** —— 若会话未匹配，过滤器根据目标端口查找 `remote_port_mapping`。若匹配成功，说明这是沙箱对外暴露服务的入站连接，过滤器将目标 DNAT 到沙箱的监听端口并重定向至 TAP。
+- **端口映射入站 DNAT** —— 当报文来自宿主机主网卡时，对 TCP 流量先按目标端口查找 `remote_port_mapping`。若匹配成功，说明这是沙箱对外暴露服务的入站连接：客户端 SYN 会在 `egress_sessions` 中创建 `PORT_MAPPING_PACKET` 会话（后续报文更新连接跟踪状态；无活跃会话的非 SYN 报文会被重置或丢弃），过滤器将目标 DNAT 到沙箱的监听端口并重定向至 TAP，同时按 1 秒节流更新 `mvm_meta.last_active_ns` 入站活跃时间戳。
+- **基于会话的反向 NAT** —— 未命中端口映射的报文（以及来自 `cube-router` 的回包）会在 `ingress_sessions` 与 `egress_sessions` 中查找五元组。若匹配成功，过滤器更新连接状态、重建沙箱侧原始五元组、执行反向 DNAT，并将报文重定向到对应 TAP 设备。
+- **已跟踪 DNS 响应拦截** —— 对源端口为 `53` 的 UDP 反向 NAT 响应，`from_world` 通过 `dns_tail_calls` 尾调用进入 DNS 响应流水线，核对 `dns_query_track`。对于可学习的正向 A 记录应答，数据面在完成反向 NAT 后将帧经 `dns_events` 上传给 Cubelet 并返回 `TC_ACT_SHOT` 暂扣内核转发，由 Cubelet 写入 `allow_out_v3` 后再注入沙箱 TAP（见 §6）。
 
 ### 2.3 宿主机到沙箱流量
 
-宿主机侧有两类流量通过 `cube-dev` 进入沙箱，均由 `from_envoy` 处理：
+宿主机侧有三类流量通过 `cube-dev` 进入沙箱，均由 `from_envoy` 处理：
 
 ```mermaid
 graph LR
-    A["CubeEgress 代理<br/>宿主机就绪探测"] -->|报文| B["cube-dev"]
+    A["CubeEgress 代理<br/>同机 CubeProxy 直连<br/>宿主机就绪/存活探测"] -->|报文| B["cube-dev"]
     B -->|TC egress| C["from_envoy<br/>(localgw.bpf.c)"]
     C -->|DNAT 到沙箱 IP<br/>重定向| D["TAP 设备"]
     D --> E["沙箱"]
 ```
 
-两种情况下 `from_envoy` 都会将目标改写为沙箱内部 IP（`169.254.68.6`），然后将报文重定向到沙箱的 TAP。差别在于源地址的处理方式：
+这三类场景中 `from_envoy` 都会将目标改写为沙箱内部 IP（`169.254.68.6`），然后将报文重定向到沙箱的 TAP。差别在于会话与源地址的处理方式：
 
-- **CubeEgress 代理回包。** 当沙箱的出站 HTTP/HTTPS 被重定向到宿主机上的 L7 透明代理（CubeEgress）时，CubeEgress 会代表沙箱与真实远端建立连接、接收响应，然后通过 `cube-dev` 把响应送回沙箱，源 IP 保留为真实的远端地址（借助 `IP_TRANSPARENT`）。`from_envoy` **保留该源 IP**，因此沙箱看到的响应就像是从远端对端直接回来的一样。
-- **宿主机发起的就绪/存活探测。** 宿主机自身会向沙箱内的服务发送就绪与存活探测。这类报文来自宿主机协议栈，通过 `cube-dev` 出站，源 IP 是 cube-dev 自身的地址。`from_envoy` **将源地址改写为沙箱网关**（`169.254.68.5`），因此沙箱看到的探测就像是从其默认网关发来的一样。
+- **CubeEgress 代理回包。** 当沙箱的出站 HTTP/HTTPS 被重定向到宿主机上的 L7 透明代理（CubeEgress）时，CubeEgress 会代表沙箱与真实远端建立连接、接收响应，然后通过 `cube-dev` 把响应送回沙箱，源 IP 保留为真实的远端地址（借助 `IP_TRANSPARENT`）。`from_envoy` 更新对应 L7（及本机直连）会话的 TCP 状态（对回滚前的陈旧会话发送 RST），并**保留该源 IP**，因此沙箱看到的响应就像是从远端对端直接回来的一样。
+- **同机 CubeProxy / 同机直连流量（`SandboxIP:containerPort`）。** 同机 CubeProxy 或同机宿主机调用方直接访问 `SandboxIP:containerPort` 时，流量经 `cube-dev` 出站进入 `from_envoy`。`from_envoy` 将目的地址 DNAT 为 `169.254.68.6`（若源地址为 `cube-dev` 自身地址则改写为沙箱网关 `169.254.68.5`，否则保留原源地址）并重定向至目标 TAP。
+- **宿主机发起的就绪/存活探测。** 宿主机自身会向沙箱内的服务发送就绪与存活探测。这类报文来自宿主机协议栈，通过 `cube-dev` 出站，源 IP 是 `cube-dev` 自身的地址。`from_envoy` **将源地址改写为沙箱网关**（`169.254.68.5`），因此沙箱看到的探测就像是从其默认网关发来的一样。
+
+此外，对发往已映射沙箱监听端口（命中 `local_port_mapping` 且非 L7/本机回包）的入站流量，`from_envoy` 会更新 `mvm_meta.last_active_ns`（1 秒节流）以记录沙箱入站活跃度；同时会跳过带有 Cubelet 内部探测 `SO_MARK`（默认 `0xCE030000`，掩码 `0xFFFF0000`）的探测报文，避免内部探活刷新沙箱空闲计时。
 
 ---
 
@@ -128,7 +136,7 @@ CubeVS 维护有状态的连接跟踪，以确保回复报文能被正确反向 
 两个 Map 协同工作：
 
 - **`egress_sessions`** 是主会话表。Key 为沙箱侧的原始五元组。Value 保存完整的 NAT 状态：SNAT IP 和端口、TAP ifindex、时间戳、TCP 状态以及主动关闭标志。
-- **`ingress_sessions`** 是反向查找表。Key 为外部侧的五元组。Value 仅存储足以重建 `egress_sessions` Key 并完成反向 NAT 的信息。
+- **`ingress_sessions`** 是反向查找表。Key 为外部侧的五元组。Value 存储足以重建 `egress_sessions` Key 并完成反向 NAT 的信息。L7 条目还带有 `l3_fallback`，供 CubeEgress 在拦截到的请求本身不是 L7 目标时读取。回落只执行这次 L3 放行或拒绝。CubeVS 仍把这张表 pin 在 `/sys/fs/bpf/ingress_sessions`，并把同一张表再 pin 到 `/sys/fs/bpf/cube-egress/ingress_sessions`。CubeEgress 只挂 `/sys/fs/bpf/cube-egress` 这个子目录。
 
 这种双 Map 方案避免了在两个方向上重复存储完整的会话状态，同时仍能从连接的任意一端实现 O(1) 查找。
 
@@ -152,7 +160,7 @@ CubeVS 参照 Linux 内核 `nf_conntrack` 实现 TCP 状态跟踪，识别标准
 | UDP | UNREPLIED / REPLIED | 30 秒 / 180 秒 |
 | ICMP | 任意 | 30 秒 |
 
-会话过期时，回收器同时删除 `egress_sessions` 与 `ingress_sessions` 中的条目。若会话不在正常终止状态（例如 `ESTABLISHED` 未经 FIN 即超时），会记录告警。回收器还会监控会话数量，当占用率超过 Map 容量的 80% 时发出告警。
+会话过期时，回收器同时删除 `egress_sessions` 与 `ingress_sessions` 中的条目（端口映射会话仅在 `egress_sessions` 中建表，没有 `ingress_sessions` 条目，回收器按相同 TCP 超时将其从 `egress_sessions` 删除）。若会话不在正常终止状态（例如 `ESTABLISHED` 未经 FIN 即超时），会记录告警。回收器还会监控会话数量，当占用率超过 Map 容量的 80% 时发出告警。
 
 ---
 
@@ -172,9 +180,9 @@ CubeVS 参照 Linux 内核 `nf_conntrack` 实现 TCP 状态跟踪，识别标准
 
 DNAT 发生在三种场景中：
 
-1. **宿主机到沙箱流量**（cube-dev 上的 `from_envoy`）—— 目标 IP 被改写为沙箱内部 IP（`169.254.68.6`）。源地址要么保留（CubeEgress 代理回包），要么改写为沙箱网关（宿主机发起的探测）；详见 §2.3。
+1. **宿主机到沙箱流量**（cube-dev 上的 `from_envoy`）—— 目标 IP 被改写为沙箱内部 IP（`169.254.68.6`）。源地址要么保留（CubeEgress 代理回包及非网关源地址的直连流量），要么改写为沙箱网关（来源为 `cube-dev` IP 的探测或直连流量）；详见 §2.3。
 2. **会话回复流量**（宿主机网卡上的 `from_world`）—— 目标 IP 和端口从节点的 SNAT 地址改写回沙箱的原始源地址和端口，由 `ingress_sessions` 中的反向查找提供转换。
-3. **端口映射流量**（宿主机网卡上的 `from_world`）—— 对通过端口映射暴露的服务，目标直接根据 `remote_port_mapping` 改写为沙箱的监听端口，不经过会话表。
+3. **端口映射流量**（宿主机主网卡上的 `from_world`）—— 对通过端口映射暴露的服务，`from_world` 查找 `remote_port_mapping` 并在 `egress_sessions` 中创建或更新 `PORT_MAPPING_PACKET` 会话（不写 `ingress_sessions`；仅客户端 SYN 可新建会话，无会话的非 SYN 报文会被重置/丢弃），随后将目标改写为 `169.254.68.6:sandbox_listen_port`、更新入站活跃时间并重定向至 TAP。`from_cube` 在回包路径上校验该 `egress_sessions` 条目，会话回收器按 §3.3 的 TCP 连接跟踪超时清理过期会话。
 
 ---
 
@@ -186,7 +194,7 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 
 每个沙箱可以为其 TAP 设备关联两个 LPM Trie：
 
-- **`allow_out_v3`** —— 以 `(目的 IP, 目的端口, 协议)` 为键、按最长前缀匹配的允许列表。一行要么是 IP/CIDR（`/32` 或更短，任意端口和协议），要么是 `(ip, port, proto)/56` 精确行：L7 规则的端口（TCP，带 `L7_REQUIRED`），或限定端口的 `allow_out` 条目，例如 `203.0.113.10:993:tcp`。旧版本把 L7 行写成 `(ip, port)/48`，数据面在沙箱策略下一次收敛前仍按旧语义处理这些行。若目标匹配，报文将被放行，不再检查拒绝列表。条目可携带过期时间，DNS 学习出来的规则（§6）正是通过这种方式与静态规则共存于同一个 Map。
+- **`allow_out_v3`** —— 以 `(目的 IP, 目的端口, 协议)` 为键、按最长前缀匹配的允许列表。一行要么是 IP/CIDR（`/32` 或更短，任意端口和协议），要么是带 `L7_REQUIRED` 的 `(ip, port, TCP)/58` L7 行，要么是限定端口的 `allow_out` 条目，例如 `203.0.113.10:993:tcp` 写成的 `(ip, port, proto)/56` 行。上一版本把 L7 行写成 `/56`，更旧的版本写成 `(ip, port)/48`；数据面在沙箱策略下一次收敛前仍处理这些行。若目标匹配，报文将被放行，不再检查拒绝列表。条目可携带过期时间，DNS 学习出来的规则（§6）正是通过这种方式与静态规则共存于同一个 Map。
 - **`deny_out`** —— 目标 CIDR 的拒绝列表。若目标匹配（且未在允许列表中），报文将被丢弃。
 
 两者均实现为以 TAP ifindex 为 Key 的 Hash-of-Maps，因此一个沙箱的策略更新不会触及其他沙箱的 Map。
@@ -203,12 +211,17 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 
 ### 5.3 策略配置
 
-注册 TAP 设备时，调用方提供 `MVMOptions` 结构体，其中包含：
+注册或更新 TAP 设备策略时，调用方提供 `MVMOptions` 结构体，其中包含：
 
-- `AllowInternetAccess` —— 若为 `false`，安装 `0.0.0.0/0` 全面拒绝规则。
-- `AllowOut` / `DenyOut` —— CIDR 列表（对于 `AllowOut`，也可以是域名 —— 见 §6 —— 以及限定端口的条目，例如 `host:993:tcp`、`host:icmp`）。
+- `AllowInternetAccess` —— 若为 `false`，在 `deny_out` 中安装 `0.0.0.0/0` 全面拒绝规则。
+- `AllowOut` —— IPv4/CIDR、域名（见 §6）及限定端口/协议的条目（例如 `host:993:tcp`、`host:icmp`）。
+- `L7AllowOut` —— `L7Target` 列表，描述每个 L7 目标主机（单个 IPv4 或域名）及可选的 `(port, scheme)` 组合；单主机 IP 写入 `allow_out_v3` 的 `(ip, port, TCP)/58` L7 行，域名写入 `dns_allow_v2` 并带 `L7_REQUIRED` 标记。
+- `DNSCatchAll` —— 可选的 `*` 全域名通配 L7 规则及其显式或默认 `(port, scheme)` 集合。
+- `DenyOut` —— IPv4/CIDR 拒绝列表。
 
-策略可在运行时通过修改内层 LPM Trie 进行更新，无需卸载或重新加载 BPF 程序。
+节点级出网控制独立于单沙箱策略配置：`global_deny_out` 是节点级共享 LPM Trie，由 Cubelet 根据 `common.global_egress_policy` 通过 `SyncGlobalEgressPolicy()` 热加载同步；节点本地 `common.operator_allow_out` 则由 Cubelet 在安装或更新沙箱策略时合入 `MVMOptions.AllowOut`（不持久化为调用方策略，且在同一 `(ip, port)` 上让位于 L7 规则）。
+
+策略可在运行时通过更新内层 LPM Trie 并递增 `mvm_meta.policy_version` 生效，无需卸载或重新加载 BPF 程序。
 
 ---
 
@@ -249,10 +262,13 @@ DNS 拦截是逐沙箱按需启用的。`from_cube` 与 `from_world` 都用沙�
 ### 7.2 入站流程
 
 1. 外部客户端发送报文到 `node_ip:host_port`。
-2. `from_world` 查找 `remote_port_mapping[host_port]`。
-3. 若匹配，过滤器将目标改写为 `169.254.68.6:sandbox_listen_port` 并重定向到 TAP 设备。
+2. `from_world` 查找 `remote_port_mapping[host_port]`，并通过 `ifindex_to_mvmmeta` 读取沙箱的 `vm_ip` 与当前回滚代次 `version`。
+3. `from_world` 在 `egress_sessions` 中查找或创建 `PORT_MAPPING_PACKET` 会话（不写 `ingress_sessions`；键的 `version` 固定为 `0`，回滚代次记录在 `nat_session.gen` 中）：
+   - 仅外部客户端的 `SYN` 包可以新建会话；无活跃会话的非 `SYN` 报文会被重置或丢弃，防止绕过出站策略。
+   - 已有会话上的后续报文按 TCP 状态机推进连接跟踪（端口映射方向上，外部客户端为 `IP_CT_DIR_ORIGINAL`，沙箱内服务端为 `IP_CT_DIR_REPLY`）；若会话的 `gen` 与沙箱当前 `mvm_meta.version` 不一致（回滚后陈旧会话），非 `SYN` 报文会收到 RST 并清理旧条目。
+4. 过滤器将目标改写为 `169.254.68.6:sandbox_listen_port`，重定向到 TAP 设备并更新 `mvm_meta.last_active_ns`。
 
-此路径不会在会话表中创建条目，使 Map 在长连接服务场景下保持精简。
+沙箱返回响应时，`from_cube` 在命中 `local_port_mapping` 后会校验 `egress_sessions` 中是否存在对应的活跃 `PORT_MAPPING_PACKET` 会话并更新 TCP 连接状态；会话不存在或已过期回收时，非 `SYN` 回包会被直接丢弃。端口映射会话由 §3.3 的会话回收器按标准 TCP 连接跟踪超时清理（例如 `ESTABLISHED` 空闲超时为 3 小时），因此长连接空闲服务应配置小于 3 小时的 TCP keepalive。
 
 ### 7.3 管理
 
@@ -302,7 +318,7 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 
 ## 9. 初始化
 
-`cubevs.Init()` 在 Cubelet 内嵌网络运行时启动时调用一次（网络插件 / `NetworkController` 初始化阶段）。在加载之前，先将宿主机相关的常量（沙箱 IP 与网关 IP，cube-dev 接口索引/IP/MAC，宿主机网卡接口索引/IP/MAC，下一跳网关 MAC）注入到 BPF 字节码中，然后将三个 BPF 程序及其 Map 加载并固定到 `/sys/fs/bpf/` 下。随后挂载共享 TC 过滤器：`from_envoy` 挂到 cube-dev 的 egress，`from_world` 挂到宿主机网卡的 ingress。每 TAP 的 `from_cube` 过滤器在稍后随沙箱的创建逐个挂载（见 §8）。
+`cubevs.Init()` 在 Cubelet 内嵌网络运行时启动时调用一次（网络插件 / `NetworkController` 初始化阶段）。在加载之前，先将宿主机相关的常量（沙箱 IP 与网关 IP，cube-dev 接口索引/IP/MAC，宿主机网卡接口索引/IP/MAC，下一跳网关 MAC）注入到 BPF 字节码中，然后将三个 BPF 程序及其 Map 加载并固定到 `/sys/fs/bpf/` 下。`ingress_sessions` 固定之后，Init 还会把同一张表再导出到 `/sys/fs/bpf/cube-egress`，供 CubeEgress 使用。这次导出失败会使 Init 失败，错误会标明这是 CubeEgress 导出 pin。随后挂载共享 TC 过滤器：`from_envoy` 挂到 cube-dev 的 egress，`from_world` 挂到宿主机网卡的 ingress。每 TAP 的 `from_cube` 过滤器在稍后随沙箱的创建逐个挂载（见 §8）。
 
 ---
 
@@ -321,7 +337,7 @@ CubeVS 通过三层 eBPF 架构实现沙箱网络隔离：
 ```mermaid
 graph TB
     subgraph "宿主机"
-        EG["CubeEgress 代理 /<br/>宿主机探测"]
+        EG["CubeEgress 代理 / 同机 CubeProxy /<br/>宿主机探测"]
         CD["cube-dev<br/>(from_envoy)"]
         NIC["宿主机网卡<br/>(from_world)"]
     end

@@ -332,7 +332,7 @@ func TestCubestorResolveDevPathConcurrentConnectsOnce(t *testing.T) {
 func TestCubestorDefaultMediumVolumeNamesByGeneration(t *testing.T) {
 	store, calls := newFakeCubestorStore(t)
 	formats := 0
-	stubInitDefaultMediumDevice(t, func(string) error {
+	stubInitDefaultMediumDevice(t, func(context.Context, string) error {
 		formats++
 		return nil
 	})
@@ -367,7 +367,7 @@ func TestCubestorDefaultMediumVolumeNamesByGeneration(t *testing.T) {
 
 func TestCubestorDefaultMediumReclaimLeavesGenerationVolume(t *testing.T) {
 	store, _ := newFakeCubestorStore(t)
-	stubInitDefaultMediumDevice(t, func(string) error { return nil })
+	stubInitDefaultMediumDevice(t, func(context.Context, string) error { return nil })
 
 	source, err := store.CreateDefaultMediumVolume(t.Context(), "sandbox", "data", 0, 8192)
 	if err != nil {
@@ -2424,7 +2424,7 @@ func TestCubestorLocalPolicyFlags(t *testing.T) {
 }
 
 func TestCubestorCreateVolumeTypeFlags(t *testing.T) {
-	stubInitDefaultMediumDevice(t, func(string) error { return nil })
+	stubInitDefaultMediumDevice(t, func(context.Context, string) error { return nil })
 	ctx := context.Background()
 
 	cases := []struct {
@@ -3741,7 +3741,7 @@ func TestCubestorStructuredJSONErrorMatching(t *testing.T) {
 				if isCubestorObjectBusy(err) || errors.Is(err, ErrCubestorBusy) {
 					t.Fatalf("unexpected busy match for %v", err)
 				}
-				if isCubestorAlreadyPublished(err) || isCubestorImportConflictError(err) {
+				if isCubestorAlreadyPublished(err) || isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists) {
 					t.Fatalf("unexpected code match for %v", err)
 				}
 			})

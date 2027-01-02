@@ -122,10 +122,11 @@ func TestBuildEvacuationRequestWithSnapshot(t *testing.T) {
 		InstanceType: "cubebox",
 		Backend:      "jfs",
 		Annotations: map[string]string{
-			constants.CubeAnnotationAppSnapshotTemplateID:     "tpl-original",
-			constants.CubeAnnotationRuntimeSnapshotID:         "stale",
-			constants.CubeAnnotationRestoreRootfsOnly:         "true",
-			constants.CubeAnnotationRuntimeSnapshotAttachedAt: "2026-05-01T00:00:00Z",
+			constants.CubeAnnotationAppSnapshotTemplateID:      "tpl-original",
+			constants.CubeAnnotationRuntimeSnapshotID:          "stale",
+			constants.CubeAnnotationRestoreRootfsOnly:          "true",
+			constants.CubeAnnotationRuntimeSnapshotAttachedAt:  "2026-05-01T00:00:00Z",
+			constants.CubeAnnotationComponentCubeKernelVersion: "sha256-665d550c5eed",
 		},
 	}
 	snap := candidate(snapshotmode.Full, snapshotmode.CaptureVMPaused, "jfs")
@@ -136,6 +137,7 @@ func TestBuildEvacuationRequestWithSnapshot(t *testing.T) {
 	require.Equal(t, "full", req.SnapshotMode)
 	require.Equal(t, "true", req.Annotations[constants.CubeAnnotationRestoreRootfsOnly])
 	require.NotContains(t, req.Annotations, constants.CubeAnnotationRuntimeSnapshotAttachedAt)
+	require.NotContains(t, req.Annotations, constants.CubeAnnotationComponentCubeKernelVersion)
 }
 
 // TestUnifiedRootfsOnlyColdBootAcrossLaunchSources verifies all three launch

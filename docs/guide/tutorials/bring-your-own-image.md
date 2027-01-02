@@ -159,6 +159,8 @@ cubemastercli tpl create-from-image \
 
 The uploaded file must be a non-empty ELF binary no larger than 16 MiB and compatible with the target rootfs operating system and CPU architecture. For example, a Linux x86_64 image requires a Linux x86_64 `envd` binary.
 
+Parent symlinks along `/usr/local/bin` are resolved inside the image rootfs and preserved, while a symlink or non-regular file at `/usr/local/bin/envd` itself (as well as symlink loops or non-directory parent components) is rejected as a permanent image layout error.
+
 If `cubemastercli` was built without an embedded default `envd`, `--envd-path` is required. To build the CLI with a default binary, prepare `envd` and run:
 
 ```bash

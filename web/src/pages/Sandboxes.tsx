@@ -16,14 +16,16 @@ import { formatBytes, formatCpu, formatRelative, short } from '@/lib/utils';
 import { cn } from '@/lib/utils';
 import { formatSandboxActionError } from '@/lib/sandboxActionError';
 import { SandboxActionErrorBanner } from '@/components/SandboxActionErrorBanner';
+import { sandboxStateBucket, type SandboxStateBucket } from '@/lib/sandboxStates';
 
-type StateFilter = 'all' | 'running' | 'paused';
+type StateFilter = 'all' | SandboxStateBucket;
 
 export default function SandboxesPage() {
   const [q, setQ] = useState('');
   const [stateFilter, setStateFilter] = useState<StateFilter>('all');
   const qc = useQueryClient();
   const { t } = useTranslation('sandboxes');
+  const { t: tCommon } = useTranslation('common');
 
   const { data, isLoading, refetch } = useQuery({
     queryKey: ['sandboxes'],
@@ -84,7 +86,9 @@ export default function SandboxesPage() {
   const filtered = useMemo(() => {
     if (!data) return [];
     const stateFiltered =
-      stateFilter === 'all' ? data : data.filter((sb) => (sb.state ?? 'running') === stateFilter);
+      stateFilter === 'all'
+        ? data
+        : data.filter((sb) => sandboxStateBucket(sb.state) === stateFilter);
     if (!q.trim()) return stateFiltered;
     const needle = q.toLowerCase();
     return stateFiltered.filter((sb) =>
@@ -95,9 +99,10 @@ export default function SandboxesPage() {
   }, [data, q, stateFilter]);
 
   const STATE_TABS: { key: StateFilter; label: string }[] = [
-    { key: 'all', label: t('filter.all') },
-    { key: 'running', label: t('filter.running') },
-    { key: 'paused', label: t('filter.paused') },
+    { key: 'all', label: tCommon('sandboxStates.all') },
+    { key: 'running', label: tCommon('sandboxStates.running') },
+    { key: 'paused', label: tCommon('sandboxStates.paused') },
+    { key: 'other', label: tCommon('sandboxStates.other') },
   ];
 
   return (
@@ -151,10 +156,12 @@ export default function SandboxesPage() {
                       'ml-1.5 rounded-full px-1.5 py-0.5 text-xs text-num',
                       key === 'running'
                         ? 'bg-cube-ok/20 text-cube-ok'
-                        : 'bg-cube-warn/20 text-cube-warn',
+                        : key === 'paused'
+                          ? 'bg-cube-warn/20 text-cube-warn'
+                          : 'bg-muted text-muted-foreground',
                     )}
                   >
-                    {data.filter((sb) => (sb.state ?? 'running') === key).length}
+                    {data.filter((sb) => sandboxStateBucket(sb.state) === key).length}
                   </span>
                 )}
               </button>
@@ -212,12 +219,15 @@ function Row({
   busy: boolean;
 }) {
   const { t } = useTranslation('sandboxes');
-  const state = sb.state ?? 'running';
+  const { t: tCommon } = useTranslation('common');
+  const state = sb.state;
   const tone = state === 'paused' ? 'warn' : state === 'running' ? 'ok' : 'mute';
   return (
     <div className="grid grid-cols-[120px_minmax(200px,1.2fr)_minmax(160px,1fr)_110px_120px_130px_120px_120px] gap-2 border-b border-border/60 px-4 py-3 text-sm transition hover:bg-muted/50">
       <div>
-        <Badge tone={tone as any}>{state}</Badge>
+        <Badge tone={tone as any}>
+          {tCommon(`sandboxStates.${state}`, { defaultValue: state })}
+        </Badge>
       </div>
       <div className="flex flex-col">
         <Link

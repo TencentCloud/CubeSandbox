@@ -25,7 +25,11 @@ NVMe 前端同样把块命令换成卷上的一段字节。它走 NVMe over Fabr
 
 连接命令走 Fabrics capsule。属性读返回控制器实现了的寄存器。属性写只接受 `CC`（偏移 `0x14`），用来置 `EN` 并进入 ready。其他属性写返回无效字段。
 
-Keep Alive 超时由连接时的 KATO 决定。KATO 为 0 时不超时。超时后控制器不再接受 I/O。
+控制线程以非阻塞方式收发握手和 Admin 报文。未完成的握手最多占用 `accept-queue` 加控制线程数个名额。握手的 30 秒期限从服务端接受连接时算起，包含等待控制线程的时间，因此可能在读取首个报文前就已超时。正在执行的后端打开操作不能被强制中断，超期后返回的结果会被丢弃。
+
+Keep Alive 超时由 KATO 决定，0 表示禁用。收到命令会更新活动时间。超时时若同一控制器的 I/O 套接字上已有完整的命令报文等待处理，最多宽限一个额外的 KATO。检查不会消费报文或刷新活动时间，半包不能获得宽限。到期后关闭控制器及其 I/O 队列。
+
+定时器每秒触发一次握手和保活超时检查。如果所有控制线程都阻塞在打开卷的操作上，两类检查都可能推迟，其他控制器的卷锁也可能延迟释放。
 
 ## 支持的 Admin 命令
 
@@ -61,7 +65,7 @@ Set / Get Features：
 
 | FID | 行为 |
 | --- | --- |
-| `0x07` Number of Queues | 非 discovery。按 `io-queues` 上限授予，Get 返回授予值 |
+| `0x07` Number of Queues | 非 discovery。按运行时上限 `min(在线 CPU 数, threads)`（最大 128）授予，Get 返回授予值 |
 | `0x0F` Keep Alive Timer | Set 更新 KATO，Get 返回当前值 |
 | `0x06` Volatile Write Cache | Get 返回 1。Set 返回成功，不改变落盘规则，写仍然按卷的 flush 语义 |
 | `0x0B` Asynchronous Event Configuration | Get 返回 0。Set 返回成功 |
@@ -95,4 +99,4 @@ nsid 必须是 1。LBA 大小来自卷的 `block_size`。范围越过卷末尾�
 - 非回环地址
 - 把一块盘分成多个 nsid。一个连接的 NQN 只对应一个卷
 
-队列数不能超过配置的 `io-queues`。`Set Features` 请求更多队列时，授予值会被 cap 到这个上限。
+配置的 `io-queues`（默认 4，静态范围 `1..=128`）决定 `cubestorcli attach` 未传 `--io-queues` 时的默认队列数；显式传入 `--io-queues` 可按需覆盖。服务端 `Set Features` 的授予上限为 `min(在线 CPU 数, threads)`（最大 128）。

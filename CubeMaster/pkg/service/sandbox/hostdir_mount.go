@@ -7,6 +7,7 @@ package sandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,16 @@ const (
 	// host-mount requests are silently dropped.
 	AnnotationHostDirMount = "host-mount"
 )
+
+var errHostMountDisabled = errors.New("host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration")
+
+// requireHostMountEnabled gates host-mount on new create requests.
+func requireHostMountEnabled() error {
+	if config.HostMountEnabled() {
+		return nil
+	}
+	return errHostMountDisabled
+}
 
 type HostDirMountOption struct {
 	HostPath string `json:"hostPath"`
@@ -75,12 +86,19 @@ func CreateRequestHasHostMount(req *types.CreateCubeSandboxReq) bool {
 }
 
 func injectHostDirMounts(ctx context.Context, req *types.CreateCubeSandboxReq) error {
+	// Reject non-empty (including malformed) host-mount requests before parsing when disabled.
+	if createRequestHasHostMount(req) {
+		if err := requireHostMountEnabled(); err != nil {
+			return err
+		}
+	}
 	if req.Annotations == nil {
 		log.G(ctx).Infof("[hostdir] no annotations, skip")
 		return nil
 	}
 	raw, ok := req.Annotations[AnnotationHostDirMount]
-	if !ok || strings.TrimSpace(raw) == "" {
+	raw = strings.TrimSpace(raw)
+	if !ok || raw == "" || raw == "[]" || strings.EqualFold(raw, "null") {
 		log.G(ctx).Infof("[hostdir] annotation %q absent or empty, skip", AnnotationHostDirMount)
 		return nil
 	}
@@ -105,7 +123,7 @@ func injectHostDirMounts(ctx context.Context, req *types.CreateCubeSandboxReq) e
 			return fmt.Errorf("%q entry[%d]: mountPath must be an absolute path, got %q",
 				AnnotationHostDirMount, i, o.MountPath)
 		}
-		cleaned, err := validateHostPath(o.HostPath)
+		cleaned, _, err := validateHostPath(o.HostPath)
 		if err != nil {
 			return fmt.Errorf("%q entry[%d]: %w", AnnotationHostDirMount, i, err)
 		}
@@ -202,17 +220,26 @@ func ensureHostDirVolumeMount(container *types.Container, name string, option Ho
 
 // validateHostPath checks that hostPath falls under one of the configured
 // allowed prefixes (see config.GetAllowedHostMountPrefixes). It resolves
-// ".." to prevent path-traversal bypasses and returns the cleaned path.
-func validateHostPath(hostPath string) (string, error) {
+// ".." to prevent path-traversal bypasses and returns the cleaned path plus
+// the broadest (shortest) matching allowed prefix without trailing slash for
+// Cubelet to anchor its symlink validation on. Cubelet follows symlinks only
+// while opening that anchor, so it must be the outermost matching prefix: a
+// narrower nested prefix lives inside a broader one whose tenants could
+// replace it with a symlink. The choice is independent of config order.
+func validateHostPath(hostPath string) (string, string, error) {
 	allowedPrefixes := config.GetAllowedHostMountPrefixes()
 	cleaned := filepath.Clean(hostPath)
 	check := cleaned + "/"
+	bestPrefix := ""
 	for _, prefix := range allowedPrefixes {
-		if strings.HasPrefix(check, prefix) {
-			return cleaned, nil
+		if strings.HasPrefix(check, prefix) && (bestPrefix == "" || len(prefix) < len(bestPrefix)) {
+			bestPrefix = prefix
 		}
 	}
-	return "", fmt.Errorf("hostPath %q is not within an allowed mount prefix", hostPath)
+	if bestPrefix == "" {
+		return "", "", fmt.Errorf("hostPath %q is not within an allowed mount prefix", hostPath)
+	}
+	return cleaned, strings.TrimSuffix(bestPrefix, "/"), nil
 }
 
 const (

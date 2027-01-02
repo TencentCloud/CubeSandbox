@@ -694,6 +694,1576 @@ impl ::protobuf::reflect::ProtobufValue for HotplugVirtioFsResponse {
     }
 }
 
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct SnapshotPauseRequest {
+    // message fields
+    pub snapshot_id: ::std::string::String,
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a SnapshotPauseRequest {
+    fn default() -> &'a SnapshotPauseRequest {
+        <SnapshotPauseRequest as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl SnapshotPauseRequest {
+    pub fn new() -> SnapshotPauseRequest {
+        ::std::default::Default::default()
+    }
+
+    // string snapshot_id = 1;
+
+
+    pub fn get_snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+    pub fn clear_snapshot_id(&mut self) {
+        self.snapshot_id.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_snapshot_id(&mut self, v: ::std::string::String) {
+        self.snapshot_id = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_snapshot_id(&mut self) -> &mut ::std::string::String {
+        &mut self.snapshot_id
+    }
+
+    // Take field
+    pub fn take_snapshot_id(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.snapshot_id, ::std::string::String::new())
+    }
+}
+
+impl ::protobuf::Message for SnapshotPauseRequest {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.snapshot_id)?;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if !self.snapshot_id.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.snapshot_id);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if !self.snapshot_id.is_empty() {
+            os.write_string(1, &self.snapshot_id)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> SnapshotPauseRequest {
+        SnapshotPauseRequest::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "snapshot_id",
+                |m: &SnapshotPauseRequest| { &m.snapshot_id },
+                |m: &mut SnapshotPauseRequest| { &mut m.snapshot_id },
+            ));
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<SnapshotPauseRequest>(
+                "SnapshotPauseRequest",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static SnapshotPauseRequest {
+        static instance: ::protobuf::rt::LazyV2<SnapshotPauseRequest> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(SnapshotPauseRequest::new)
+    }
+}
+
+impl ::protobuf::Clear for SnapshotPauseRequest {
+    fn clear(&mut self) {
+        self.snapshot_id.clear();
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for SnapshotPauseRequest {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for SnapshotPauseRequest {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct SnapshotPauseResponse {
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a SnapshotPauseResponse {
+    fn default() -> &'a SnapshotPauseResponse {
+        <SnapshotPauseResponse as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl SnapshotPauseResponse {
+    pub fn new() -> SnapshotPauseResponse {
+        ::std::default::Default::default()
+    }
+}
+
+impl ::protobuf::Message for SnapshotPauseResponse {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> SnapshotPauseResponse {
+        SnapshotPauseResponse::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let fields = ::std::vec::Vec::new();
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<SnapshotPauseResponse>(
+                "SnapshotPauseResponse",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static SnapshotPauseResponse {
+        static instance: ::protobuf::rt::LazyV2<SnapshotPauseResponse> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(SnapshotPauseResponse::new)
+    }
+}
+
+impl ::protobuf::Clear for SnapshotPauseResponse {
+    fn clear(&mut self) {
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for SnapshotPauseResponse {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for SnapshotPauseResponse {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct SnapshotRequest {
+    // message fields
+    pub snapshot_id: ::std::string::String,
+    pub destination_url: ::std::string::String,
+    pub memory_vol_url: ::std::string::String,
+    pub snapshot_type: ::std::string::String,
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a SnapshotRequest {
+    fn default() -> &'a SnapshotRequest {
+        <SnapshotRequest as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl SnapshotRequest {
+    pub fn new() -> SnapshotRequest {
+        ::std::default::Default::default()
+    }
+
+    // string snapshot_id = 1;
+
+
+    pub fn get_snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+    pub fn clear_snapshot_id(&mut self) {
+        self.snapshot_id.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_snapshot_id(&mut self, v: ::std::string::String) {
+        self.snapshot_id = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_snapshot_id(&mut self) -> &mut ::std::string::String {
+        &mut self.snapshot_id
+    }
+
+    // Take field
+    pub fn take_snapshot_id(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.snapshot_id, ::std::string::String::new())
+    }
+
+    // string destination_url = 2;
+
+
+    pub fn get_destination_url(&self) -> &str {
+        &self.destination_url
+    }
+    pub fn clear_destination_url(&mut self) {
+        self.destination_url.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_destination_url(&mut self, v: ::std::string::String) {
+        self.destination_url = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_destination_url(&mut self) -> &mut ::std::string::String {
+        &mut self.destination_url
+    }
+
+    // Take field
+    pub fn take_destination_url(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.destination_url, ::std::string::String::new())
+    }
+
+    // string memory_vol_url = 3;
+
+
+    pub fn get_memory_vol_url(&self) -> &str {
+        &self.memory_vol_url
+    }
+    pub fn clear_memory_vol_url(&mut self) {
+        self.memory_vol_url.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_memory_vol_url(&mut self, v: ::std::string::String) {
+        self.memory_vol_url = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_memory_vol_url(&mut self) -> &mut ::std::string::String {
+        &mut self.memory_vol_url
+    }
+
+    // Take field
+    pub fn take_memory_vol_url(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.memory_vol_url, ::std::string::String::new())
+    }
+
+    // string snapshot_type = 4;
+
+
+    pub fn get_snapshot_type(&self) -> &str {
+        &self.snapshot_type
+    }
+    pub fn clear_snapshot_type(&mut self) {
+        self.snapshot_type.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_snapshot_type(&mut self, v: ::std::string::String) {
+        self.snapshot_type = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_snapshot_type(&mut self) -> &mut ::std::string::String {
+        &mut self.snapshot_type
+    }
+
+    // Take field
+    pub fn take_snapshot_type(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.snapshot_type, ::std::string::String::new())
+    }
+}
+
+impl ::protobuf::Message for SnapshotRequest {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.snapshot_id)?;
+                },
+                2 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.destination_url)?;
+                },
+                3 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.memory_vol_url)?;
+                },
+                4 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.snapshot_type)?;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if !self.snapshot_id.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.snapshot_id);
+        }
+        if !self.destination_url.is_empty() {
+            my_size += ::protobuf::rt::string_size(2, &self.destination_url);
+        }
+        if !self.memory_vol_url.is_empty() {
+            my_size += ::protobuf::rt::string_size(3, &self.memory_vol_url);
+        }
+        if !self.snapshot_type.is_empty() {
+            my_size += ::protobuf::rt::string_size(4, &self.snapshot_type);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if !self.snapshot_id.is_empty() {
+            os.write_string(1, &self.snapshot_id)?;
+        }
+        if !self.destination_url.is_empty() {
+            os.write_string(2, &self.destination_url)?;
+        }
+        if !self.memory_vol_url.is_empty() {
+            os.write_string(3, &self.memory_vol_url)?;
+        }
+        if !self.snapshot_type.is_empty() {
+            os.write_string(4, &self.snapshot_type)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> SnapshotRequest {
+        SnapshotRequest::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "snapshot_id",
+                |m: &SnapshotRequest| { &m.snapshot_id },
+                |m: &mut SnapshotRequest| { &mut m.snapshot_id },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "destination_url",
+                |m: &SnapshotRequest| { &m.destination_url },
+                |m: &mut SnapshotRequest| { &mut m.destination_url },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "memory_vol_url",
+                |m: &SnapshotRequest| { &m.memory_vol_url },
+                |m: &mut SnapshotRequest| { &mut m.memory_vol_url },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "snapshot_type",
+                |m: &SnapshotRequest| { &m.snapshot_type },
+                |m: &mut SnapshotRequest| { &mut m.snapshot_type },
+            ));
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<SnapshotRequest>(
+                "SnapshotRequest",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static SnapshotRequest {
+        static instance: ::protobuf::rt::LazyV2<SnapshotRequest> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(SnapshotRequest::new)
+    }
+}
+
+impl ::protobuf::Clear for SnapshotRequest {
+    fn clear(&mut self) {
+        self.snapshot_id.clear();
+        self.destination_url.clear();
+        self.memory_vol_url.clear();
+        self.snapshot_type.clear();
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for SnapshotRequest {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for SnapshotRequest {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct SnapshotResponse {
+    // message fields
+    pub written_bytes: u64,
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a SnapshotResponse {
+    fn default() -> &'a SnapshotResponse {
+        <SnapshotResponse as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl SnapshotResponse {
+    pub fn new() -> SnapshotResponse {
+        ::std::default::Default::default()
+    }
+
+    // uint64 written_bytes = 1;
+
+
+    pub fn get_written_bytes(&self) -> u64 {
+        self.written_bytes
+    }
+    pub fn clear_written_bytes(&mut self) {
+        self.written_bytes = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_written_bytes(&mut self, v: u64) {
+        self.written_bytes = v;
+    }
+}
+
+impl ::protobuf::Message for SnapshotResponse {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.written_bytes = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.written_bytes != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.written_bytes, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if self.written_bytes != 0 {
+            os.write_uint64(1, self.written_bytes)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> SnapshotResponse {
+        SnapshotResponse::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                "written_bytes",
+                |m: &SnapshotResponse| { &m.written_bytes },
+                |m: &mut SnapshotResponse| { &mut m.written_bytes },
+            ));
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<SnapshotResponse>(
+                "SnapshotResponse",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static SnapshotResponse {
+        static instance: ::protobuf::rt::LazyV2<SnapshotResponse> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(SnapshotResponse::new)
+    }
+}
+
+impl ::protobuf::Clear for SnapshotResponse {
+    fn clear(&mut self) {
+        self.written_bytes = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for SnapshotResponse {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for SnapshotResponse {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct SnapshotResumeRequest {
+    // message fields
+    pub snapshot_id: ::std::string::String,
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a SnapshotResumeRequest {
+    fn default() -> &'a SnapshotResumeRequest {
+        <SnapshotResumeRequest as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl SnapshotResumeRequest {
+    pub fn new() -> SnapshotResumeRequest {
+        ::std::default::Default::default()
+    }
+
+    // string snapshot_id = 1;
+
+
+    pub fn get_snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+    pub fn clear_snapshot_id(&mut self) {
+        self.snapshot_id.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_snapshot_id(&mut self, v: ::std::string::String) {
+        self.snapshot_id = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_snapshot_id(&mut self) -> &mut ::std::string::String {
+        &mut self.snapshot_id
+    }
+
+    // Take field
+    pub fn take_snapshot_id(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.snapshot_id, ::std::string::String::new())
+    }
+}
+
+impl ::protobuf::Message for SnapshotResumeRequest {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.snapshot_id)?;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if !self.snapshot_id.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.snapshot_id);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if !self.snapshot_id.is_empty() {
+            os.write_string(1, &self.snapshot_id)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> SnapshotResumeRequest {
+        SnapshotResumeRequest::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "snapshot_id",
+                |m: &SnapshotResumeRequest| { &m.snapshot_id },
+                |m: &mut SnapshotResumeRequest| { &mut m.snapshot_id },
+            ));
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<SnapshotResumeRequest>(
+                "SnapshotResumeRequest",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static SnapshotResumeRequest {
+        static instance: ::protobuf::rt::LazyV2<SnapshotResumeRequest> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(SnapshotResumeRequest::new)
+    }
+}
+
+impl ::protobuf::Clear for SnapshotResumeRequest {
+    fn clear(&mut self) {
+        self.snapshot_id.clear();
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for SnapshotResumeRequest {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for SnapshotResumeRequest {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct SnapshotResumeResponse {
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a SnapshotResumeResponse {
+    fn default() -> &'a SnapshotResumeResponse {
+        <SnapshotResumeResponse as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl SnapshotResumeResponse {
+    pub fn new() -> SnapshotResumeResponse {
+        ::std::default::Default::default()
+    }
+}
+
+impl ::protobuf::Message for SnapshotResumeResponse {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> SnapshotResumeResponse {
+        SnapshotResumeResponse::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let fields = ::std::vec::Vec::new();
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<SnapshotResumeResponse>(
+                "SnapshotResumeResponse",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static SnapshotResumeResponse {
+        static instance: ::protobuf::rt::LazyV2<SnapshotResumeResponse> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(SnapshotResumeResponse::new)
+    }
+}
+
+impl ::protobuf::Clear for SnapshotResumeResponse {
+    fn clear(&mut self) {
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for SnapshotResumeResponse {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for SnapshotResumeResponse {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct SnapshotRenewRequest {
+    // message fields
+    pub snapshot_id: ::std::string::String,
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a SnapshotRenewRequest {
+    fn default() -> &'a SnapshotRenewRequest {
+        <SnapshotRenewRequest as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl SnapshotRenewRequest {
+    pub fn new() -> SnapshotRenewRequest {
+        ::std::default::Default::default()
+    }
+
+    // string snapshot_id = 1;
+
+
+    pub fn get_snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+    pub fn clear_snapshot_id(&mut self) {
+        self.snapshot_id.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_snapshot_id(&mut self, v: ::std::string::String) {
+        self.snapshot_id = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_snapshot_id(&mut self) -> &mut ::std::string::String {
+        &mut self.snapshot_id
+    }
+
+    // Take field
+    pub fn take_snapshot_id(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.snapshot_id, ::std::string::String::new())
+    }
+}
+
+impl ::protobuf::Message for SnapshotRenewRequest {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.snapshot_id)?;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if !self.snapshot_id.is_empty() {
+            my_size += ::protobuf::rt::string_size(1, &self.snapshot_id);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if !self.snapshot_id.is_empty() {
+            os.write_string(1, &self.snapshot_id)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> SnapshotRenewRequest {
+        SnapshotRenewRequest::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                "snapshot_id",
+                |m: &SnapshotRenewRequest| { &m.snapshot_id },
+                |m: &mut SnapshotRenewRequest| { &mut m.snapshot_id },
+            ));
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<SnapshotRenewRequest>(
+                "SnapshotRenewRequest",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static SnapshotRenewRequest {
+        static instance: ::protobuf::rt::LazyV2<SnapshotRenewRequest> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(SnapshotRenewRequest::new)
+    }
+}
+
+impl ::protobuf::Clear for SnapshotRenewRequest {
+    fn clear(&mut self) {
+        self.snapshot_id.clear();
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for SnapshotRenewRequest {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for SnapshotRenewRequest {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct SnapshotRenewResponse {
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a SnapshotRenewResponse {
+    fn default() -> &'a SnapshotRenewResponse {
+        <SnapshotRenewResponse as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl SnapshotRenewResponse {
+    pub fn new() -> SnapshotRenewResponse {
+        ::std::default::Default::default()
+    }
+}
+
+impl ::protobuf::Message for SnapshotRenewResponse {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> SnapshotRenewResponse {
+        SnapshotRenewResponse::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let fields = ::std::vec::Vec::new();
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<SnapshotRenewResponse>(
+                "SnapshotRenewResponse",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static SnapshotRenewResponse {
+        static instance: ::protobuf::rt::LazyV2<SnapshotRenewResponse> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(SnapshotRenewResponse::new)
+    }
+}
+
+impl ::protobuf::Clear for SnapshotRenewResponse {
+    fn clear(&mut self) {
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for SnapshotRenewResponse {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for SnapshotRenewResponse {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct PauseSnapshotResumeRequest {
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a PauseSnapshotResumeRequest {
+    fn default() -> &'a PauseSnapshotResumeRequest {
+        <PauseSnapshotResumeRequest as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl PauseSnapshotResumeRequest {
+    pub fn new() -> PauseSnapshotResumeRequest {
+        ::std::default::Default::default()
+    }
+}
+
+impl ::protobuf::Message for PauseSnapshotResumeRequest {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> PauseSnapshotResumeRequest {
+        PauseSnapshotResumeRequest::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let fields = ::std::vec::Vec::new();
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<PauseSnapshotResumeRequest>(
+                "PauseSnapshotResumeRequest",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static PauseSnapshotResumeRequest {
+        static instance: ::protobuf::rt::LazyV2<PauseSnapshotResumeRequest> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(PauseSnapshotResumeRequest::new)
+    }
+}
+
+impl ::protobuf::Clear for PauseSnapshotResumeRequest {
+    fn clear(&mut self) {
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for PauseSnapshotResumeRequest {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for PauseSnapshotResumeRequest {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct PauseSnapshotResumeResponse {
+    // message fields
+    pub resumed: bool,
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a PauseSnapshotResumeResponse {
+    fn default() -> &'a PauseSnapshotResumeResponse {
+        <PauseSnapshotResumeResponse as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl PauseSnapshotResumeResponse {
+    pub fn new() -> PauseSnapshotResumeResponse {
+        ::std::default::Default::default()
+    }
+
+    // bool resumed = 1;
+
+
+    pub fn get_resumed(&self) -> bool {
+        self.resumed
+    }
+    pub fn clear_resumed(&mut self) {
+        self.resumed = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_resumed(&mut self, v: bool) {
+        self.resumed = v;
+    }
+}
+
+impl ::protobuf::Message for PauseSnapshotResumeResponse {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.resumed = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.resumed != false {
+            my_size += 2;
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if self.resumed != false {
+            os.write_bool(1, self.resumed)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> PauseSnapshotResumeResponse {
+        PauseSnapshotResumeResponse::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                "resumed",
+                |m: &PauseSnapshotResumeResponse| { &m.resumed },
+                |m: &mut PauseSnapshotResumeResponse| { &mut m.resumed },
+            ));
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<PauseSnapshotResumeResponse>(
+                "PauseSnapshotResumeResponse",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static PauseSnapshotResumeResponse {
+        static instance: ::protobuf::rt::LazyV2<PauseSnapshotResumeResponse> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(PauseSnapshotResumeResponse::new)
+    }
+}
+
+impl ::protobuf::Clear for PauseSnapshotResumeResponse {
+    fn clear(&mut self) {
+        self.resumed = false;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for PauseSnapshotResumeResponse {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for PauseSnapshotResumeResponse {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
 static file_descriptor_proto_data: &'static [u8] = b"\
     \n\x0eshim_ext.proto\x12\x10cube.shim.ext.v1\"\xd9\x02\n\x16HotplugVirti\
     oFsRequest\x12\x12\n\x03tag\x18\x01\x20\x01(\tR\x03tagB\0\x12\x1f\n\nsha\
@@ -705,7 +2275,20 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x08\x20\x01(\tR\x05cacheB\0\x12\x1e\n\twriteback\x18\t\x20\x01(\x08R\tw\
     ritebackB\0\x12'\n\x0eno_readdirplus\x18\n\x20\x01(\x08R\rnoReaddirplusB\
     \0:\0\"I\n\x17HotplugVirtioFsResponse\x12,\n\x11guest_mount_point\x18\
-    \x01\x20\x01(\tR\x0fguestMountPointB\0:\0B\0b\x06proto3\
+    \x01\x20\x01(\tR\x0fguestMountPointB\0:\0\";\n\x14SnapshotPauseRequest\
+    \x12!\n\x0bsnapshot_id\x18\x01\x20\x01(\tR\nsnapshotIdB\0:\0\"\x19\n\x15\
+    SnapshotPauseResponse:\0\"\xb0\x01\n\x0fSnapshotRequest\x12!\n\x0bsnapsh\
+    ot_id\x18\x01\x20\x01(\tR\nsnapshotIdB\0\x12)\n\x0fdestination_url\x18\
+    \x02\x20\x01(\tR\x0edestinationUrlB\0\x12&\n\x0ememory_vol_url\x18\x03\
+    \x20\x01(\tR\x0cmemoryVolUrlB\0\x12%\n\rsnapshot_type\x18\x04\x20\x01(\t\
+    R\x0csnapshotTypeB\0:\0\";\n\x10SnapshotResponse\x12%\n\rwritten_bytes\
+    \x18\x01\x20\x01(\x04R\x0cwrittenBytesB\0:\0\"<\n\x15SnapshotResumeReque\
+    st\x12!\n\x0bsnapshot_id\x18\x01\x20\x01(\tR\nsnapshotIdB\0:\0\"\x1a\n\
+    \x16SnapshotResumeResponse:\0\";\n\x14SnapshotRenewRequest\x12!\n\x0bsna\
+    pshot_id\x18\x01\x20\x01(\tR\nsnapshotIdB\0:\0\"\x19\n\x15SnapshotRenewR\
+    esponse:\0\"\x1e\n\x1aPauseSnapshotResumeRequest:\0\";\n\x1bPauseSnapsho\
+    tResumeResponse\x12\x1a\n\x07resumed\x18\x01\x20\x01(\x08R\x07resumedB\0\
+    :\0B\0b\x06proto3\
 ";
 
 static file_descriptor_proto_lazy: ::protobuf::rt::LazyV2<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::rt::LazyV2::INIT;

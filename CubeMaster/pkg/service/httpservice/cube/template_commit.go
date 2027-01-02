@@ -187,7 +187,8 @@ func commitTemplateErrorCode(err error) int {
 	switch {
 	case errors.Is(err, templatecenter.ErrTemplateIDRequired),
 		errors.Is(err, templatecenter.ErrDuplicateTemplate),
-		errors.Is(err, templatecenter.ErrTemplateAttemptInProgress):
+		errors.Is(err, templatecenter.ErrTemplateAttemptInProgress),
+		errors.Is(err, templatecenter.ErrInvalidCommitOverride):
 		return int(errorcode.ErrorCode_MasterParamsError)
 	case errors.Is(err, templatecenter.ErrTemplateNotFound):
 		return int(errorcode.ErrorCode_NotFound)
@@ -210,6 +211,8 @@ func commitTemplateErrorMessage(err error) string {
 		return templatecenter.ErrTemplateNotFound.Error()
 	case errors.Is(err, templatecenter.ErrTemplateStoreNotInitialized):
 		return "template service is unavailable"
+	case errors.Is(err, templatecenter.ErrInvalidCommitOverride):
+		return err.Error()
 	default:
 		return "failed to submit template commit"
 	}

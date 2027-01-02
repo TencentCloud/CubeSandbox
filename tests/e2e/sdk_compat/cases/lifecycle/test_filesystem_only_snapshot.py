@@ -1205,6 +1205,7 @@ def test_full_snapshot_then_restart_and_fs_only_keeps_the_writable_layer(
 
 
 @pytest.mark.volume
+@pytest.mark.host_mount
 @pytest.mark.requires_capability(VOLUME_PLUGIN)
 @pytest.mark.requires_capability(HOST_MOUNT)
 def test_fs_only_snapshot_drops_external_mounts(sdk_backend, sdk_sandbox, sdk_e2e_config):

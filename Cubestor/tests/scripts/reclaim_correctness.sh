@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Overlay reclaim correctness: level 0/1/2, skips, priority order, prepare restore,
-# open-volume protection, lock busy, and a short daemon reclaim pass.
+# open-volume protection, lock busy, daemon reclaim, and low-space writes.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CLI_BIN="${CLI_BIN:-$ROOT/target/release/cubestorcli}"
@@ -71,7 +71,7 @@ start_daemon() {
   sleep 0.2
   "$DAEMON" --multi-instance --frontend nbd --listen "$LISTEN" --backend overlay \
     --local-dir "$LOCAL" --shared-dir "$SHARED" --follow=true --threads 4 \
-    --shared-fallback-low 0 --reclaim 0 \
+    --reclaim 0 --verify-policy error \
     ${extra[@]+"${extra[@]}"} >"$WORKDIR/daemon.log" 2>&1 &
   DAEMON_PID=$!
   wait_port || { log "DAEMON_FAIL"; tail -50 "$WORKDIR/daemon.log"; exit 1; }
@@ -99,9 +99,10 @@ write_vol() {
 }
 
 check_vol() {
-  local name=$1 pages=$2 gen=$3 salt=$4
+  local name=$1 pages=$2 gen=$3 salt=$4 start_page=${5:-0}
   start_daemon
-  python3 "$NBD_IO" --host "$HOST" --port "$PORT" --name "$name" --op check --pages "$pages" --gen "$gen" --salt "$salt"
+  python3 "$NBD_IO" --host "$HOST" --port "$PORT" --name "$name" --op check \
+    --start-page "$start_page" --pages "$pages" --gen "$gen" --salt "$salt"
   stop_daemon
 }
 
@@ -297,8 +298,7 @@ pkill -f "cubestord --multi-instance --frontend nbd --listen $LISTEN" 2>/dev/nul
 sleep 0.2
 "$DAEMON" --multi-instance --frontend nbd --listen "$LISTEN" --backend overlay \
   --local-dir "$LOCAL" --shared-dir "$SHARED" --follow=true --threads 2 \
-  --shared-fallback-low 0 \
-  --reclaim 1 --reclaim-interval 2 \
+  --reclaim 1 --reclaim-interval 2 --reclaim-orphan-grace 0 \
   >"$WORKDIR/daemon-reclaim.log" 2>&1 &
 DAEMON_PID=$!
 wait_port || { log "DAEMON_FAIL reclaim thread"; tail -40 "$WORKDIR/daemon-reclaim.log"; exit 1; }
@@ -314,7 +314,37 @@ stop_daemon
 log "daemon reclaim ok"
 
 ############################################
-log "=== 8) final checks ==="
+log "=== 8) low-space device writes stay local until sync ==="
+create_vol pressure 16M
+SHARED_BEFORE=$(sha256sum "$SHARED/pressure")
+# Leave room for metadata and data writes, but less than the old default
+# threshold. Only fill the isolated loop filesystem, never the host volume.
+assert "loop filesystem missing" mountpoint -q "$LOCAL"
+AVAIL=$(free_mb)
+if (( AVAIL > 64 )); then
+  fallocate -l "$((AVAIL - 64))M" "$LOCAL/.pressure-filler"
+fi
+AVAIL=$(free_mb)
+(( AVAIL > 0 && AVAIL <= 64 )) || { log "FAIL unexpected free space: ${AVAIL}M"; exit 1; }
+write_vol pressure 32 8 1
+write_vol pressure 16 9 2
+check_vol pressure 16 9 2
+INFO=$(CLI info --name pressure --dir "$LOCAL")
+if grep -Eq '^local_flags .*fallback' <<<"$INFO"; then
+  log "FAIL new volume acquired a legacy FALLBACK flag"
+  exit 1
+fi
+assert "low-space writes changed shared" test "$(sha256sum "$SHARED/pressure")" = "$SHARED_BEFORE"
+rm -f "$LOCAL/.pressure-filler"
+sync_vol pressure
+CLI check --name pressure --local-dir "$LOCAL" --shared-dir "$SHARED"
+CLI clone pressure pressure_snap --local-dir "$LOCAL" --shared-dir "$SHARED" --follow true
+CLI check --name pressure_snap --local-dir "$LOCAL" --shared-dir "$SHARED"
+check_vol pressure_snap 16 9 2
+check_vol pressure_snap 16 8 1 16
+
+############################################
+log "=== 9) final checks ==="
 CLI check --name dirty --local-dir "$LOCAL" --shared-dir "$SHARED" | tee -a "$REPORT" | grep -q clean || true
 # dirty never synced — check may still be clean for local/shared consistency
 if [[ -e "$LOCAL/sync_tmpl" ]]; then

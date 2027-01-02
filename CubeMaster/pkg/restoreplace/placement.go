@@ -450,6 +450,15 @@ func nodeInRequestedScope(n *node.Node, scope []string) bool {
 	return scopeAllows(n.ID(), n.HostIP(), scope)
 }
 
+// OriginMatchesScope checks whether the origin node satisfies scope using the
+// live identity from localcache (falling back to the persisted snapshot
+// identifiers when the node is absent from cache). Checking only the resolved
+// identity avoids falsely matching a stale IP that may have been reassigned.
+func OriginMatchesScope(nodeID, nodeIP string, scope []string) bool {
+	resolvedID, resolvedIP := localcache.ResolveNodeIdentity(nodeID, nodeIP)
+	return ScopeAllows(resolvedID, resolvedIP, scope)
+}
+
 // ScopeAllows reports whether nodeID or nodeIP matches any non-empty entry in
 // scope. An empty scope permits every node.
 func ScopeAllows(nodeID, nodeIP string, scope []string) bool {

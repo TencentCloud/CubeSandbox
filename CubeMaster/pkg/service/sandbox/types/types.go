@@ -86,7 +86,8 @@ type CreateCubeSandboxReq struct {
 	// exposes it (constructCreateReq clears any client value).
 	SnapshotMode string `json:"snapshot_mode,omitempty"`
 
-	// RestartPolicy is Never, OnFailure or Always. Empty means Never.
+	// RestartPolicy is Never, OnFailure or Always. Create paths materialize the
+	// configured default; an empty legacy value is treated as Never.
 	RestartPolicy  string                          `json:"restart_policy,omitempty"`
 	RestartBackoff *cubeboxv1.RestartBackoffConfig `json:"restart_backoff,omitempty"`
 	// LivenessProbe is applied to the first container when that container
@@ -1003,11 +1004,17 @@ type UpdateRequest struct {
 	// DistributionScope optionally constrains which compute node IDs or host IPs
 	// may host the sandbox when resuming from a pause snapshot.
 	DistributionScope []string `json:"distribution_scope,omitempty"`
+	// ExpectedPauseSnapshotID, when non-empty on action="pause", makes the call
+	// reconcile-only: CubeMaster only completes a matching pending binding and
+	// returns Conflict instead of starting a new pause if it is gone or changed.
+	ExpectedPauseSnapshotID string `json:"expected_pause_snapshot_id,omitempty"`
 }
 
 // UpdateNetworkRequest is the wire shape for POST /cube/sandbox/network. The
 // config is the complete desired egress policy, not a patch: an omitted or
-// empty field clears whatever the sandbox currently has.
+// empty egress field clears whatever the sandbox currently has.
+// AllowPublicTraffic and MaskRequestHost are create-only: an update ignores
+// them and keeps the values stored in the create spec.
 type UpdateNetworkRequest struct {
 	RequestID         string             `json:"requestID"`
 	SandboxID         string             `json:"sandboxID"`

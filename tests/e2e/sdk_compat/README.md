@@ -130,9 +130,12 @@ The suite still requires a ready `CUBE_TEMPLATE_ID` for preflight.
   overrides sandbox allows, and `operator_allow_out` overrides sandbox denies.
 - IP protocol isolation tests bind TCP and UDP to the same ephemeral port
   on the test host, independent of DNS grants. Set `SDK_E2E_NODE_IP` to a
-  local address if the default route's source address is unsuitable. Allow
-  ephemeral ports and ICMP echo from the control sandbox. The tests verify
-  connectivity before creating a restricted sandbox and never change global policy.
+  local address if the default route's source address is unsuitable. The fixture
+  validates both listeners locally and preflights sandbox-to-node TCP and UDP
+  with exact protocol-and-port `allow_out` rules. It also preflights and tests
+  ICMP when the runner has a working `ping` command and the node answers echo
+  requests. The default sandbox policy denies private node addresses; subsequent
+  restricted sandboxes check isolation without changing global policy.
 
 ## Quick Start
 
@@ -213,6 +216,10 @@ pytest --run-e2e -m volume --sdk-e2e-backends=cubesandbox
 
 # Broader regression
 SDK_E2E_BACKENDS=e2b,cubesandbox pytest --run-e2e -m "p0 or p1 or p2"
+
+# Two-lane xdist run: parallel lane + serial exclusive-state lane
+pytest --run-e2e -n auto -m "not exclusive_global_state"
+pytest --run-e2e -n 0 -m exclusive_global_state
 ```
 
 Run one test suite, file, or test case:
@@ -505,8 +512,9 @@ Optional:
 - `SDK_E2E_NODE_RESTART`: set `true` to run
   `cases/volume/test_node_restart_refcount.py`. The cases restart Cubelet and
   simulate a host reboot, so they need a single-node deployment and must run as
-  root on the Cubelet host. Unset skips them. They also skip under more than
-  one xdist worker, so run them on their own with `-n 0` or `-n 1`. Override
+  root on the Cubelet host. Unset skips them. They carry the
+  `exclusive_global_state` marker and skip automatically under more than one
+  xdist worker; run the serial lane with `-n 0 -m exclusive_global_state`. Override
   the Cubelet systemd unit, plugin binary and volume base dir with
   `SDK_E2E_CUBELET_UNIT` (default `cube-sandbox-cubelet`),
   `SDK_E2E_VOLUME_PLUGIN_BIN` (default
@@ -615,8 +623,14 @@ Current capability domains:
   already-established connections (`test_policy_update.py`, CubeSandbox only).
 - `cases/concurrency/`: simultaneous multi-sandbox isolation.
 - `cases/host-mount/`: host-directory mount extension — happy path plus create-time
-  validation, runtime bind-mount failures, cross-sandbox sharing boundaries, and
-  multi-generation snapshot restore, rollback, and clone external-reference semantics.
+  validation, runtime bind-mount failures, symlink-escape rejection, cross-sandbox
+  sharing boundaries, and multi-generation snapshot restore, rollback, and clone
+  external-reference semantics. Set `SDK_E2E_HOST_MOUNT_PREFIX` to the allowed prefix
+  and, when CubeMaster lists overlapping prefixes, `SDK_E2E_HOST_MOUNT_NESTED_PREFIX`
+  to the nested one (overlapping-prefix cases skip when unset).
+  Requires CubeMaster `extra_conf.enable_host_mount: true` (Helm: `hostMount.enabled=true`);
+  when disabled (the default), mount cases skip while empty-list and disabled-rejection
+  cases still run.
 - `cases/volume/`: Volume Plugin CRUD, bind/unbind, read-only attachments, v2
   same-volume data readback, sibling-prefix deletion isolation and raw
   private-data input rejection (CubeSandbox only; default driver `s3`). Runs
@@ -663,12 +677,15 @@ Capability markers:
   `volume_plugin`, `auth_simple_key`, `restart_policy`, and
   `filesystem_only_snapshot`.
 - `platform_lifecycle` is available only to CubeSandbox platform-managed lifecycle cases.
-- `host_mount` is a CubeSandbox-only extension; `cases/host-mount/` uses it via
-  `@pytest.mark.requires_capability("host_mount")` to skip backends (e.g. e2b) that
-  do not support host-directory mounts.
+- `host_mount` is a CubeSandbox-only extension (`@pytest.mark.host_mount` /
+  `@pytest.mark.requires_capability("host_mount")`) that skips unsupported backends
+  (e.g. e2b) and clusters where CubeMaster has host-mount disabled.
 - `volume_plugin` is available only to CubeSandbox Volume Plugin cases.
 - `restart_policy` is available only to CubeSandbox. The cluster needs a
   template that exposes envd on port 49983 and root sysrq in the guest.
+  Cases that commit a template need a local `cubemastercli` and
+  `CUBE_MASTER_ADDR`/`CUBE_MASTER_PORT` (default `127.0.0.1:8089`); they skip
+  when that control-plane access is unavailable.
   Run with `pytest --run-e2e -m restart_policy`.
 
 ## Cleanup

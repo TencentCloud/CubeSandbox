@@ -471,7 +471,7 @@ func TestSnapshotRollbackPublishesNewGen(t *testing.T) {
 	t.Cleanup(func() { SetWebhookPublisher(nil) })
 
 	require.NoError(t, runSnapshotRollbackJob(context.Background(), "job-rb", "sb-rb", "snap-rb", "node-1", "10.0.0.1",
-		ReplicaStatus{}, 7, 0, "xfs"))
+		7, 0, "xfs"))
 
 	payload := awaitEvents(t, bodies, webhook.TypeSnapshotRollback)[webhook.TypeSnapshotRollback]
 	require.Equal(t, "snap-rb", payload["snapshot_id"])

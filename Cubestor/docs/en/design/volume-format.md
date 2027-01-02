@@ -59,7 +59,7 @@ chunk metadata
 └── CRC table          optional; 4-byte CRC32C per virtual block, then pad to data alignment
 ```
 
-Without `DATA_VERIFY`, there is no CRC region: the delta bitmap is followed by padding straight to data alignment. The valid bitmap length is the block count divided by 8 and rounded up. `chunk_blocks` is a multiple of data alignment divided by block size, so the data region is naturally data-aligned. `global_meta_offset` and `global_meta_bytes` are both zero or both multiples of 4096. Create writes zero and does not store anything in that region.
+Without `DATA_VERIFY`, there is no CRC region: the delta bitmap is followed by padding straight to data alignment. The valid bitmap length is the block count divided by 8 and rounded up. `chunk_blocks` is a multiple of data alignment divided by block size, so the data region is naturally data-aligned. `global_meta_offset` and `global_meta_bytes` are both zero or both multiples of 4096; when non-zero, the span `[global_meta_offset, global_meta_offset + global_meta_bytes]` must fall within `[local_header_begin + 4096 + journal_size, chunk_meta_offset]` (and after any extended local header). Create writes zero and does not store anything in that region.
 
 ## Capacity and chunk count
 
@@ -118,7 +118,7 @@ Multi-byte fields use the creator's native byte order. The `u32` at offset 0 mus
 | 92 | u64 | `global_meta_bytes` |
 | 100 | u64 | `chunk_meta_offset` |
 | 108 | u64 | `chunk_meta_bytes` |
-| 116 | u64 | `local_header_begin` |
+| 116 | u64 | `local_header_begin` (at least 4096, multiple of 4096) |
 | 124 | u32 | `global_cache_policy`: template policy, 0 `inherit`, 1 `writeback`, 2 `writebehind`, 3 `writearound` |
 | 128 | u32 | `global_cache_writebehind_threshold`: template threshold in bytes, 0 to inherit, otherwise 4 KiB–8 MiB in 4 KiB steps |
 
@@ -142,7 +142,7 @@ A non-zero journal size reserves space and sets `JOURNAL` at create or import.
 
 Updates of an existing image change known fields in place. Flag bits are read and only the known bits change. Resize patches `virtual_size` and `chunk_count`. The page is not rewritten from scratch, and a `header_size` larger than 4096 is left as stored. Only a new image zeroes the whole header page before writing the known fields.
 
-When both layers are open, `block_size`, `chunk_blocks`, `chunk_count`, `chunk_meta_offset`, `chunk_meta_bytes`, `journal_size`, `local_header_begin`, and chunk 0 `data_begin` must match.
+When both layers are open (and during `sync`, `resize`, and `reclaim`), `version`, `header_size`, `virtual_size`, `block_size`, `chunk_blocks`, `chunk_count`, `chunk_meta_offset`, `chunk_meta_bytes`, `journal_size`, `local_header_begin`, `global_meta_offset`, `global_meta_bytes`, known `compat_features`, `incompat_features`, `JOURNAL`, `DATA_VERIFY`, and chunk 0 `data_begin` must match. `FULL`, unknown `compat_features`, and unknown `global_flags` bits are ignored for forward compatibility.
 
 ## Local header
 
@@ -180,9 +180,11 @@ Local flags:
 
 - `FOLLOW` (`0x1`): an unchanged page may be read from the local parent.
 - `DELTA` (`0x2`): cloned from a `FULL` baseline. Sync publishes only delta blocks set after the clone.
-- `FALLBACK` (`0x4`): device writes temporarily use the shared file because local space is low.
+- `FALLBACK` (`0x4`): legacy flag. Reads follow existing local and shared mappings. A writable open clears the flag without migrating data; reclaim skips the volume while the flag is set.
 - `RECLAIMABLE` (`0x8`): local layer holds no unpublished private writes and is eligible for level-2 reclaim when its shared baseline is `FULL` (requires `READONLY`; writable volumes cannot carry `RECLAIMABLE`; automatically set together with `READONLY` on `sync` and overlay `import`, and explicitly controllable via `prepare` / `set-local-flags` and `clear-local-flags`; normal `check --fix` preserves valid `READONLY | RECLAIMABLE` flags and clears `RECLAIMABLE` only when inconsistent, such as without `READONLY` or on a local-backend image, while `shared-cache` read copy-ups preserve it).
 - `READONLY` (`0x10`): volume-level read-only policy marker that advertises the export read-only to frontends, rejects device writes (`EROFS`) and `resize`, while keeping `shared -> local` `shared-cache` read copy-up active (automatically set on `sync` and overlay `import`, and explicitly controllable on `UNSYNCED` volumes via `prepare` / `clone` / `set-local-flags` and `clear-local-flags`).
+
+- `WRITE_ERROR_SEEN` (`0x20`, previously `WRITE_ERROR`): a device write or writeback failed and the local data may be incomplete. The daemon attempts to persist the bit immediately. Successful retries, reattachment and policy changes do not clear it. It blocks managed device light flush, clone, sync and `export --format cubestor`. It does not change reclaim eligibility or block ordinary I/O, detach, raw export or explicit deletion. The rename does not change the on-disk format.
 
 Local incompatible features (`local incompat_features`):
 - `BLOCK_REMAP` (`0x1`): local physical block numbers and `alloc_bitmap` are independent of the shared baseline; `sync` translates dirty local blocks back to shared by logical page. This bit exists only in the local header (the shared image format is unchanged, so nodes with remap on/off can share one baseline); older binaries without `0x1` support safely refuse to open, `sync`, or `check --fix` remap local files.

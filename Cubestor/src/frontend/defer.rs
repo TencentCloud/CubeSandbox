@@ -73,13 +73,17 @@ impl TimerWheel {
 
     /// Pop tokens whose deadline has arrived and arm the next one.
     pub fn expire(&self) -> Vec<u64> {
+        let mut state = lock_unpoison(&self.state);
         let mut buf = [0u8; 8];
-        // SAFETY: `self.fd` is a valid timerfd and `buf` is an 8-byte buffer.
-        unsafe {
-            libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len());
+        loop {
+            // SAFETY: `self.fd` is a valid timerfd and `buf` is an 8-byte buffer.
+            let rc = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
         }
         let now = mono_ns().saturating_add(1_000_000);
-        let mut state = lock_unpoison(&self.state);
         let mut due = Vec::new();
         while let Some(Reverse((deadline, _))) = state.heap.peek().copied() {
             if deadline > now {
@@ -124,5 +128,102 @@ fn arm(fd: RawFd, deadline_ns: u64) {
     // SAFETY: `fd` is a valid timerfd and `&spec` points to a valid `itimerspec`.
     unsafe {
         libc::timerfd_settime(fd, libc::TFD_TIMER_ABSTIME, &spec, std::ptr::null_mut());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Instant;
+
+    #[test]
+    fn concurrent_schedule_and_expire_never_loses_timers() {
+        let wheel = Arc::new(TimerWheel::new().unwrap());
+        // SAFETY: `epoll_create1` takes only integer flags.
+        let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        assert!(epfd >= 0);
+
+        let mut ev = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: 1,
+        };
+        // SAFETY: `epfd` and `wheel.fd()` are valid open fds.
+        assert_eq!(
+            unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, wheel.fd(), &mut ev) },
+            0
+        );
+
+        let (producers, per_producer) = (4usize, 250usize);
+        let total = producers * per_producer;
+        let received = Arc::new(Mutex::new(HashSet::with_capacity(total)));
+        let received_count = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let consumers: Vec<_> = (0..4)
+            .map(|_| {
+                let (wheel, received, received_count, done) = (
+                    Arc::clone(&wheel),
+                    Arc::clone(&received),
+                    Arc::clone(&received_count),
+                    Arc::clone(&done),
+                );
+                thread::spawn(move || {
+                    let mut event = libc::epoll_event { events: 0, u64: 0 };
+                    while !done.load(Ordering::Acquire) {
+                        // SAFETY: `epfd` is open and `&mut event` holds 1 event.
+                        if unsafe { libc::epoll_wait(epfd, &mut event, 1, 20) } <= 0 {
+                            continue;
+                        }
+                        let due = wheel.expire();
+                        if !due.is_empty() {
+                            let mut guard = lock_unpoison(&received);
+                            for token in due {
+                                assert!(guard.insert(token), "duplicate token {token}");
+                            }
+                            received_count.store(guard.len(), Ordering::Release);
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let producer_handles: Vec<_> = (0..producers)
+            .map(|p| {
+                let wheel = Arc::clone(&wheel);
+                thread::spawn(move || {
+                    for i in 0..per_producer {
+                        let token = (p * per_producer + i) as u64;
+                        let delay_us = ((i * 37 + p * 13) % 5_000) as u64 + 100;
+                        wheel.schedule(token, Duration::from_micros(delay_us));
+                        if i % 16 == 0 {
+                            thread::yield_now();
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for h in producer_handles {
+            h.join().unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received_count.load(Ordering::Acquire) < total && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        done.store(true, Ordering::Release);
+        for h in consumers {
+            h.join().unwrap();
+        }
+        // SAFETY: `epfd` is closed once after all consumer threads exit.
+        unsafe { libc::close(epfd) };
+
+        let got = lock_unpoison(&received).len();
+        assert_eq!(got, total, "expected all {total} scheduled timers to fire");
     }
 }

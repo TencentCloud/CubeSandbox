@@ -5,8 +5,6 @@
     "title": "沙箱健康概览",
     "desc": "当前集群中沙箱的运行状态分布",
     "total": "沙箱总数",
-    "running": "运行中",
-    "paused": "已暂停",
     "distribution": "状态分布",
     "recent": "最近创建",
     "empty": "暂无沙箱",

@@ -271,6 +271,16 @@ pub struct Pmem {
     mapping: UserspaceMapping,
     seccomp_action: SeccompAction,
     exit_evt: EventFd,
+    // Whether pause() flushes the backend file. The file is mapped into
+    // guest memory before the device is created, so a guest may already have
+    // written to it when the device is first paused: a device created from
+    // scratch flushes from the start, as it always did. Only a device created
+    // from a snapshot starts with the flush off, because no guest has run
+    // before its state is restored; the device manager pauses such a device
+    // once, right before restoring it, and that flush is skipped. restore()
+    // and activate() turn the flush on. Nothing turns it off again: a
+    // guest-side device reset does not make the written data clean.
+    flush_on_pause: bool,
 
     // Hold ownership of the memory that is allocated for the device
     // which will be automatically dropped when the device is dropped.
@@ -300,6 +310,7 @@ impl Pmem {
         exit_evt: EventFd,
         state: Option<PmemState>,
     ) -> io::Result<Pmem> {
+        let flush_on_pause = state.is_none();
         let (avail_features, acked_features, config) = if let Some(state) = state {
             debug!("Restoring virtio-pmem {}", id);
             (state.avail_features, state.acked_features, state.config)
@@ -332,6 +343,7 @@ impl Pmem {
             config,
             mapping,
             seccomp_action,
+            flush_on_pause,
             _region,
             exit_evt,
         })
@@ -387,6 +399,9 @@ impl VirtioDevice for Pmem {
         interrupt_cb: Arc<dyn VirtioInterrupt>,
         mut queues: Vec<(usize, Queue, EventFd)>,
     ) -> ActivateResult {
+        // The guest's driver is up from now on; see `flush_on_pause`.
+        self.flush_on_pause = true;
+
         self.common.activate(&queues, &interrupt_cb)?;
         let (kill_evt, pause_evt) = self.common.dup_eventfds();
         if let Some(disk) = self.disk.as_ref() {
@@ -451,7 +466,12 @@ impl Pausable for Pmem {
         // Flush pmem backend file data to disk for cross-machine pause-snapshot
         // scenarios, ensuring all written data is persisted before the
         // snapshot is transferred to a remote host.
-        if let Some(disk) = self.disk.as_ref() {
+        //
+        // A device created from a snapshot that has not been restored or
+        // activated yet has no guest writes to persist: no guest has run.
+        // The device manager pauses such a device once, right before
+        // restoring it; that flush is skipped.
+        if let Some(disk) = self.disk.as_ref().filter(|_| self.flush_on_pause) {
             disk.sync_all().map_err(|e| {
                 MigratableError::Pause(anyhow!("Failed to fsync pmem device {}: {}", self.id, e))
             })?;
@@ -473,7 +493,208 @@ impl Snapshottable for Pmem {
     fn snapshot(&mut self) -> std::result::Result<Snapshot, MigratableError> {
         Snapshot::new_from_state(&self.id, &self.state())
     }
+
+    fn restore(&mut self, _snapshot: Snapshot) -> std::result::Result<(), MigratableError> {
+        // The device now belongs to a VM that is about to run, so every
+        // later pause flushes the file as it always did.
+        self.flush_on_pause = true;
+        Ok(())
+    }
 }
 
 impl Transportable for Pmem {}
 impl Migratable for Pmem {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MmapRegion;
+    use std::os::unix::io::FromRawFd;
+
+    const REGION_SIZE: u64 = 0x10_0000;
+
+    struct NoopVirtioInterrupt;
+
+    impl VirtioInterrupt for NoopVirtioInterrupt {
+        fn trigger(&self, _int_type: VirtioInterruptType) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // fsync(2) on a pipe fails with EINVAL on Linux. A pause that tries to flush this
+    // "backend file" therefore returns an error, which makes a flush attempt
+    // visible in a test.
+    fn unflushable_file() -> File {
+        let mut fds = [-1; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        let ret = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(ret, 0);
+        // SAFETY: `pipe2` succeeded; the read end is not needed, the write end is
+        // owned exclusively by the file from here on.
+        let file = unsafe {
+            libc::close(fds[0]);
+            File::from_raw_fd(fds[1])
+        };
+        // The tests rely on this: a flush that went through unnoticed would
+        // make them pass for the wrong reason.
+        assert_eq!(
+            file.sync_all().unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        file
+    }
+
+    // A backend file that can be flushed, without a file on disk.
+    fn flushable_file() -> File {
+        let name = b"pmem-pause-test\0";
+        // SAFETY: `name` is a valid NUL-terminated string.
+        let fd = unsafe { libc::memfd_create(name.as_ptr() as *const libc::c_char, 0) };
+        assert!(
+            fd >= 0,
+            "memfd_create failed: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: `fd` is a new descriptor that nothing else owns.
+        unsafe { File::from_raw_fd(fd) }
+    }
+
+    fn restored_state() -> PmemState {
+        PmemState {
+            avail_features: 1u64 << VIRTIO_F_VERSION_1,
+            acked_features: 0,
+            config: VirtioPmemConfig { start: 0, size: 0 },
+        }
+    }
+
+    // `state` is what the device manager hands over: none for a device created
+    // from scratch, some for one created from a snapshot.
+    fn new_device(disk: File, state: Option<PmemState>) -> Pmem {
+        let mmap = MmapRegion::new(REGION_SIZE as usize).unwrap();
+        let mapping = UserspaceMapping {
+            host_addr: mmap.as_ptr() as u64,
+            mem_slot: 0,
+            addr: GuestAddress(0),
+            len: REGION_SIZE,
+            mergeable: false,
+        };
+        let region = Arc::new(GuestRegionMmap::new(mmap, GuestAddress(0)).unwrap());
+        Pmem::new(
+            "pmem-test".to_string(),
+            disk,
+            GuestAddress(0),
+            mapping,
+            region,
+            false,
+            SeccompAction::Allow,
+            EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            state,
+        )
+        .unwrap()
+    }
+
+    // Activates the device with empty guest memory and a no-op interrupt, the
+    // way the device manager does once the guest's driver is up. The tests
+    // reset the device before they pause it, and should keep doing so: pause()
+    // waits at a barrier that the worker thread only reaches from inside its
+    // event loop, while the thread starts parked if it finds the device
+    // paused, so a pause() that comes right after activate() can wait forever.
+    // reset() stops the thread and takes the pause event away.
+    fn activate(device: &mut Pmem) {
+        let mem = GuestMemoryAtomic::new(GuestMemoryMmap::new());
+        let queues = vec![(
+            0,
+            Queue::new(QUEUE_SIZE).unwrap(),
+            EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+        )];
+        device
+            .activate(mem, Arc::new(NoopVirtioInterrupt {}), queues)
+            .unwrap();
+    }
+
+    fn assert_flush_attempted(device: &mut Pmem) {
+        let err = device
+            .pause()
+            .expect_err("the backend file must be flushed");
+        assert!(
+            matches!(&err, MigratableError::Pause(message) if message.to_string().contains("fsync pmem")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn pause_of_a_cold_boot_device_flushes_before_activation() {
+        // The backend file is mapped into guest memory before the device is
+        // created, so a guest may write to it before it activates the device.
+        // A device created from scratch flushes on every pause, as it always
+        // did.
+        let mut device = new_device(unflushable_file(), None);
+        assert_flush_attempted(&mut device);
+    }
+
+    #[test]
+    fn pause_of_a_just_created_restored_device_does_not_flush() {
+        // The device manager creates the device from its snapshot and pauses
+        // it once, right before restoring its state. No guest has run, so
+        // nothing can have been written: pause has to succeed even with a
+        // file that cannot be flushed.
+        let mut device = new_device(unflushable_file(), Some(restored_state()));
+        assert!(device.pause().is_ok());
+    }
+
+    #[test]
+    fn pause_after_restore_flushes_the_backend() {
+        // The pause that precedes restore() is the only one that is skipped.
+        let mut device = new_device(unflushable_file(), Some(restored_state()));
+        assert!(device.pause().is_ok());
+        let snapshot = device.snapshot().unwrap();
+        device.restore(snapshot).unwrap();
+        assert_flush_attempted(&mut device);
+    }
+
+    #[test]
+    fn pause_and_restore_succeed_with_a_flushable_file() {
+        // The same sequence with a backend file that can be flushed: no pause
+        // returns an error. Only the test with the pipe can see whether the
+        // pause after restore() tries to flush; this one shows that the
+        // sequence goes through with such a file.
+        let mut device = new_device(flushable_file(), Some(restored_state()));
+        assert!(device.pause().is_ok());
+        let snapshot = device.snapshot().unwrap();
+        device.restore(snapshot).unwrap();
+        assert!(device.pause().is_ok());
+    }
+
+    #[test]
+    fn activation_turns_the_flush_on_for_a_restored_device() {
+        // restore() is not the only thing that makes the device live: an
+        // activated device flushes from then on, even if restore() never ran.
+        // The reset in between only stops the device's worker thread; it does
+        // not change what a later pause does.
+        let mut device = new_device(unflushable_file(), Some(restored_state()));
+        activate(&mut device);
+        assert!(device.reset().is_some());
+        assert_flush_attempted(&mut device);
+    }
+
+    #[test]
+    fn pause_flushes_after_a_guest_reset() {
+        // A guest-side device reset tears the virtio device down but does not
+        // make the written data clean again: a later pause still flushes, for
+        // a device created from scratch and for one created from a snapshot.
+        for restored in [false, true] {
+            let state = restored.then(restored_state);
+            let mut device = new_device(unflushable_file(), state);
+            if restored {
+                assert!(device.pause().is_ok());
+                let snapshot = device.snapshot().unwrap();
+                device.restore(snapshot).unwrap();
+            }
+            activate(&mut device);
+
+            assert!(device.reset().is_some());
+            assert!(device.common.pause_evt.is_none());
+
+            assert_flush_attempted(&mut device);
+        }
+    }
+}

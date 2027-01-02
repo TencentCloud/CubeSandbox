@@ -61,6 +61,8 @@ curl -fsS http://127.0.0.1:18789/ >/dev/null
 
 创建请求既没有 `templateId` 也没有快照时，AgentHub 按以下顺序选择模板：
 
+> 下面的自动选择只适用于同时省略 `templateId` 和快照的直接 API 请求。WebUI 创建助手时必须显式选择已注册或已发布的模板，并始终发送 `templateId`，因此**推荐**标记不会影响 WebUI 创建。
+
 1. 在 AgentHub 页面被标记为**推荐**的模板（模板上的**标记推荐**操作）。有多个时取其中最近注册的一个。
 2. 否则取最近注册的模板。
 3. 否则使用内置标识 `wecom-ds-openclaw`，由 CubeMaster 按模板别名解析。只有在某个模板带有该别名的环境里才能解析成功，标准安装不会创建这个别名。
@@ -81,16 +83,22 @@ no agent template is registered: register one from the template market (POST /ap
 - **API。** 用 `POST /api/v1/agenthub/templates/market` 注册已有模板，只有 `templateId` 是必填，例如 `{"templateId": "<tpl-id>", "name": "OpenClaw"}`。该接口不会检查模板是否真的存在于 CubeSandbox，填错的 ID 也会被接受，并且作为最新注册的模板成为默认模板。
 
   已经注册过又删除的模板 ID，不能通过该接口或**启用到数字助手**再次注册，请求会返回 HTTP 409。请换一个模板，或从助手发布一个。
+
 - **从助手发布。** 在已有助手上使用**发布助手模板**，把它的某个存档发布为模板（`POST /api/v1/agenthub/instances/{agentID}/publish-template`）。
 - **按请求指定。** 显式传入 `templateId`，此时不会查询已注册模板。
 
-从模板市场注册不会把模板标记为**推荐**。如果希望某个模板在之后注册了更新的模板时仍保持为默认，请对它使用**标记推荐**。
+对于省略 `templateId` 的 API 请求，从模板市场注册不会把模板标记为**推荐**。如果希望某个模板在之后注册了更新的模板时仍保持为默认，请对它使用**标记推荐**。
 
 ### "the agent template selected by default could not be resolved"
 
 如果模板已注册，但 CubeMaster 已无法解析它——模板已从 CubeSandbox 删除、注册时填写的模板 ID 并不存在，或已发布模板背后的存档已不存在——创建会返回 HTTP `409`。重试无效：在已注册模板发生变化之前，每次都会选中同一个模板。出问题的就是上文所说的默认模板——被标记为推荐的那个；没有推荐时是最近注册的那个——在 AgentHub 页面或 `GET /api/v1/agenthub/templates` 中都能看到是哪一个。请把一个可用的模板标记为推荐，或显式传入 `templateId`。也可以删除这条失效的注册（`DELETE /api/v1/agenthub/templates/{templateID}`），但删除后该模板 ID 就无法再次注册（见上文）。CubeOps 会在日志中记录它发出的标识以及 CubeMaster 的原始错误（后者不一定包含该标识）。
 
 只有"找不到"这一类失败会被这样改写。选中的模板无法使用的其他情况——例如模板存在，但在健康节点上没有就绪副本——会以 HTTP `502` 返回 CubeMaster 的原始信息，其中带有 AgentHub 选中的模板 ID。请在 CubeSandbox 中检查该模板，或显式传入 `templateId`。
+
+## 状态管理模式
+
+- **完整快照型（默认）：** 将助手状态保存在沙箱 rootfs 中，无需开启 host-mount，开箱即用。
+- **文件共享型：** 通过 host-mount 将 OpenClaw 状态保存在宿主机上。由于全新安装默认关闭 host-mount，使用前需先在 CubeMaster 中开启 `extra_conf.enable_host_mount: true`（Helm：`hostMount.enabled=true`）。Kubernetes 部署还需保证 CubeOps Pod 与计算节点共享 `/data/shared`。
 
 ## 环境变量
 

@@ -25,6 +25,22 @@ from cubesandbox._exceptions import ApiError, TemplateNotFoundError
 
 from cases.templates.test_alias import DEFAULT_IMAGE
 from framework.build_throttle import template_build_slot
+from framework.capabilities import (
+    NETWORK_ALLOW_DENY,
+    NETWORK_DNS_ALLOW,
+    require_capabilities,
+)
+from framework.lifecycle import (
+    MIN_DATA_PLANE_PROBE_TIMEOUT,
+    wait_until_sandbox_data_plane_ready,
+)
+from framework.network_probe import (
+    TCP_TARGET_IP,
+    TCP_TARGET_PORT,
+    assert_tcp_blocked,
+    assert_tcp_reachable,
+    tcp_probe_command,
+)
 from framework.parallel import scale_timeout_for_xdist
 
 pytestmark = [
@@ -35,6 +51,7 @@ pytestmark = [
 ]
 
 DEFAULT_WRITABLE_LAYER_SIZE = "1G"
+_SANDBOX_TTL_SECONDS = 120
 
 # Annotation stamped on the stored create request with the built artifact id.
 _ARTIFACT_ID_ANNOTATION = "cube.master.rootfs.artifact.id"
@@ -105,8 +122,25 @@ def _kill(sandbox) -> None:
             pass
 
 
-def _read_etc_hosts(sandbox: Sandbox) -> str:
-    result = sandbox.commands.run("cat /etc/hosts", timeout=30)
+def _read_etc_hosts(
+    sandbox: Sandbox, *, sandbox_ttl: int = _SANDBOX_TTL_SECONDS
+) -> str:
+    """Read ``/etc/hosts`` within one budget shorter than the sandbox TTL."""
+    operation_budget = min(float(sandbox_ttl) - 5.0, scale_timeout_for_xdist(90))
+    if operation_budget <= 1.0:
+        raise ValueError("sandbox_ttl must exceed 6 seconds to budget readiness and /etc/hosts read")
+    deadline = time.monotonic() + operation_budget
+    read_reserve = min(30.0, max(1.0, operation_budget / 4.0))
+    readiness_timeout = operation_budget - read_reserve
+    wait_until_sandbox_data_plane_ready(
+        sandbox,
+        timeout=readiness_timeout,
+        command_timeout=min(10.0, readiness_timeout),
+    )
+    remaining = deadline - time.monotonic()
+    if remaining < MIN_DATA_PLANE_PROBE_TIMEOUT:
+        raise AssertionError("sandbox TTL budget expired before reading /etc/hosts")
+    result = sandbox.commands.run("cat /etc/hosts", timeout=min(30.0, remaining))
     assert result.exit_code == 0, (
         f"reading /etc/hosts failed (exit={result.exit_code})\n"
         f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
@@ -150,7 +184,9 @@ def test_template_hosts_land_in_sandbox_etc_hosts(sdk_backend, sdk_e2e_config):
             label="hosts_basic",
         )
 
-        sandbox = Sandbox.create(template=template_id, timeout=120, config=cfg)
+        sandbox = Sandbox.create(
+            template=template_id, timeout=_SANDBOX_TTL_SECONDS, config=cfg
+        )
         hosts = _read_etc_hosts(sandbox)
         assert "10.0.0.8 registry.internal" in hosts, hosts
         assert "10.0.0.8 git.internal" in hosts, hosts
@@ -249,7 +285,9 @@ def test_template_hosts_survive_a_shared_rootfs_artifact(
             (first, "10.0.0.8 registry.internal", "mirror.internal"),
             (second, "10.0.0.9 mirror.internal", "registry.internal"),
         ):
-            sandbox = Sandbox.create(template=template_id, timeout=120, config=cfg)
+            sandbox = Sandbox.create(
+                template=template_id, timeout=_SANDBOX_TTL_SECONDS, config=cfg
+            )
             sandboxes.append(sandbox)
             hosts = _read_etc_hosts(sandbox)
             assert expect in hosts, hosts
@@ -258,4 +296,92 @@ def test_template_hosts_survive_a_shared_rootfs_artifact(
         for sandbox in sandboxes:
             _kill(sandbox)
         for template_id in template_ids:
+            _delete_template(template_id, cfg)
+
+
+@pytest.mark.network
+@pytest.mark.requires_internet
+@pytest.mark.requires_capability(NETWORK_ALLOW_DENY)
+@pytest.mark.requires_capability(NETWORK_DNS_ALLOW)
+def test_template_hosts_skip_dns_learning_under_deny_all(
+    sdk_backend, sdk_e2e_config
+):
+    """``/etc/hosts`` resolves locally without DNS, so domain allow_out never learns it.
+
+    With ``allow_internet_access=False`` and ``allow_out=["alias.internal"]``,
+    resolving ``alias.internal`` hits ``/etc/hosts`` locally and bypasses the
+    DNS query path CubeVS learns from, so connecting to ``alias.internal`` stays
+    blocked until the literal IP is allowed.
+    """
+    _require_cubesandbox(sdk_backend)
+    require_capabilities(sdk_backend, NETWORK_ALLOW_DENY, NETWORK_DNS_ALLOW)
+    cfg = _cfg(sdk_e2e_config)
+    alias = "alias.internal"
+    template_id = None
+    sandbox_domain = None
+    sandbox_ip = None
+    try:
+        template_id = _build_with_hosts(
+            cfg,
+            [{"ip": TCP_TARGET_IP, "hostnames": [alias]}],
+            label="hosts_skip_dns_learning",
+        )
+
+        sandbox_domain = Sandbox.create(
+            template=template_id,
+            timeout=_SANDBOX_TTL_SECONDS,
+            allow_internet_access=False,
+            network={"allow_out": [alias], "deny_out": ["0.0.0.0/0"]},
+            config=cfg,
+        )
+        hosts = _read_etc_hosts(sandbox_domain)
+        assert f"{TCP_TARGET_IP} {alias}" in hosts, hosts
+
+        resolved = sandbox_domain.commands.run(
+            f"python3 -c \"import socket; print(socket.gethostbyname({alias!r}))\"",
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert resolved.exit_code == 0, (
+            f"{alias} did not resolve locally: {resolved.stderr!r}"
+        )
+        assert resolved.stdout.strip() == TCP_TARGET_IP, resolved.stdout
+
+        blocked = sandbox_domain.commands.run(
+            tcp_probe_command(
+                alias,
+                port=TCP_TARGET_PORT,
+                timeout=sdk_e2e_config.network_probe_timeout,
+            ),
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert_tcp_blocked(blocked, alias, TCP_TARGET_PORT)
+
+        _kill(sandbox_domain)
+        sandbox_domain = None
+
+        sandbox_ip = Sandbox.create(
+            template=template_id,
+            timeout=_SANDBOX_TTL_SECONDS,
+            allow_internet_access=False,
+            network={"allow_out": [TCP_TARGET_IP], "deny_out": ["0.0.0.0/0"]},
+            config=cfg,
+        )
+        hosts_ip = _read_etc_hosts(sandbox_ip)
+        assert f"{TCP_TARGET_IP} {alias}" in hosts_ip, hosts_ip
+
+        reachable = sandbox_ip.commands.run(
+            tcp_probe_command(
+                alias,
+                port=TCP_TARGET_PORT,
+                timeout=sdk_e2e_config.network_probe_timeout,
+            ),
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert_tcp_reachable(reachable, alias, TCP_TARGET_PORT)
+    finally:
+        if sandbox_domain is not None:
+            _kill(sandbox_domain)
+        if sandbox_ip is not None:
+            _kill(sandbox_ip)
+        if template_id:
             _delete_template(template_id, cfg)

@@ -8,5 +8,13 @@
   "comingSoon": "即將上線",
   "comingSoonDesc": "此功能正在路線圖規劃中，請關注後續版本。",
   "preview": "預覽",
-  "refreshed": "已重新整理"
+  "refreshed": "已重新整理",
+  "sandboxStates": {
+    "all": "全部",
+    "running": "執行中",
+    "paused": "已暫停",
+    "pausing": "暫停中",
+    "unknown": "未知",
+    "other": "其他"
+  }
 }

@@ -281,7 +281,12 @@ pub fn pread_full(fd: RawFd, mut buf: &mut [u8], mut offset: u64) -> io::Result<
 }
 
 #[inline]
-pub fn pwrite_full(fd: RawFd, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+pub fn pwrite_full_counted(
+    fd: RawFd,
+    mut buf: &[u8],
+    mut offset: u64,
+) -> std::result::Result<(), (usize, io::Error)> {
+    let mut written = 0usize;
     while !buf.is_empty() {
         // SAFETY: `buf` is a valid byte slice for `buf.len()` bytes; kernel validates `fd`.
         let rc = unsafe {
@@ -297,16 +302,22 @@ pub fn pwrite_full(fd: RawFd, mut buf: &[u8], mut offset: u64) -> io::Result<()>
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(err);
+            return Err((written, err));
         }
         if rc == 0 {
-            return Err(io::Error::from_raw_os_error(libc::EIO));
+            return Err((written, io::Error::from_raw_os_error(libc::EIO)));
         }
         let n = rc as usize;
+        written += n;
         buf = &buf[n..];
         offset += n as u64;
     }
     Ok(())
+}
+
+#[inline]
+pub fn pwrite_full(fd: RawFd, buf: &[u8], offset: u64) -> io::Result<()> {
+    pwrite_full_counted(fd, buf, offset).map_err(|(_, err)| err)
 }
 
 #[inline]
@@ -376,18 +387,25 @@ pub fn pwrite_blocks(
 /// 4 KiB-aligned (e.g., an [`AlignedBuf`]), this issues `pwrite` directly with
 /// zero copies; otherwise it copies through a thread-local 4 KiB-aligned bounce
 /// buffer in chunks of up to 512 KiB.
-pub fn pwrite_full_direct(fd: RawFd, buf: &[u8], off: u64) -> io::Result<()> {
+pub fn pwrite_full_direct_counted(
+    fd: RawFd,
+    buf: &[u8],
+    off: u64,
+) -> std::result::Result<(), (usize, io::Error)> {
     if buf.is_empty() {
         return Ok(());
     }
     if !off.is_multiple_of(DIRECT_IO_ALIGN as u64) || !buf.len().is_multiple_of(DIRECT_IO_ALIGN) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "direct write offset and length must be multiples of 4 KiB",
+        return Err((
+            0,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct write offset and length must be multiples of 4 KiB",
+            ),
         ));
     }
     if (buf.as_ptr() as usize).is_multiple_of(DIRECT_IO_ALIGN) {
-        return pwrite_full(fd, buf, off);
+        return pwrite_full_counted(fd, buf, off);
     }
     DIRECT_BOUNCE.with(|cell| {
         let mut bounce = cell.borrow_mut();
@@ -399,22 +417,29 @@ pub fn pwrite_full_direct(fd: RawFd, buf: &[u8], off: u64) -> io::Result<()> {
         while written < buf.len() {
             let chunk = (buf.len() - written).min(DIRECT_BOUNCE_MAX);
             bounce[..chunk].copy_from_slice(&buf[written..written + chunk]);
-            pwrite_full(fd, &bounce[..chunk], off + written as u64)?;
+            pwrite_full_counted(fd, &bounce[..chunk], off + written as u64)
+                .map_err(|(n, err)| (written + n, err))?;
             written += chunk;
         }
         Ok(())
     })
 }
 
+#[cfg(test)]
+pub fn pwrite_full_direct(fd: RawFd, buf: &[u8], off: u64) -> io::Result<()> {
+    pwrite_full_direct_counted(fd, buf, off).map_err(|(_, err)| err)
+}
+
 /// Zero-fill `block_count` contiguous blocks starting at `start_blk` on an
-/// `O_DIRECT` file descriptor using a thread-local 4 KiB-aligned zero buffer.
-pub fn pwrite_zero_blocks_direct(
+/// `O_DIRECT` file descriptor using a thread-local 4 KiB-aligned zero buffer,
+/// returning the number of bytes written before any error.
+pub fn pwrite_zero_blocks_direct_counted(
     fd: RawFd,
     data_begin: u64,
     start_blk: u32,
     block_count: u32,
     block_size: u32,
-) -> io::Result<()> {
+) -> std::result::Result<(), (usize, io::Error)> {
     if block_count == 0 {
         return Ok(());
     }
@@ -429,15 +454,32 @@ pub fn pwrite_zero_blocks_direct(
         if zeros.len() < target {
             zeros.resize(target, 0);
         }
+        let mut written = 0usize;
         let mut rem = total;
         while rem > 0 {
             let chunk = rem.min(target);
-            pwrite_full_direct(fd, &zeros[..chunk], off)?;
+            pwrite_full_direct_counted(fd, &zeros[..chunk], off)
+                .map_err(|(n, err)| (written + n, err))?;
+            written += chunk;
             off += chunk as u64;
             rem -= chunk;
         }
         Ok(())
     })
+}
+
+/// Zero-fill `block_count` contiguous blocks starting at `start_blk` on an
+/// `O_DIRECT` file descriptor using a thread-local 4 KiB-aligned zero buffer.
+#[cfg(test)]
+pub fn pwrite_zero_blocks_direct(
+    fd: RawFd,
+    data_begin: u64,
+    start_blk: u32,
+    block_count: u32,
+    block_size: u32,
+) -> io::Result<()> {
+    pwrite_zero_blocks_direct_counted(fd, data_begin, start_blk, block_count, block_size)
+        .map_err(|(_, err)| err)
 }
 
 /// Start asynchronous writeback of dirty pages in `[offset, offset + len)`
@@ -1214,15 +1256,15 @@ pub fn wait_accept_backoff(wake_fd: RawFd, stop: &AtomicBool, timeout_ms: libc::
     let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
 }
 
-/// Wait until `fd` becomes readable (or the peer closes/errors), waking early
-/// if `stop` is set or `deadline` expires.
-///
-/// Returns `Ok(true)` when `fd` is ready for `read()`, and `Ok(false)` when
-/// `stop` was set or `deadline` elapsed.
-pub fn poll_readable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> io::Result<bool> {
+fn poll_event_until(
+    fd: RawFd,
+    events: libc::c_short,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<bool> {
     let mut pfd = libc::pollfd {
         fd,
-        events: libc::POLLIN,
+        events,
         revents: 0,
     };
     loop {
@@ -1251,6 +1293,24 @@ pub fn poll_readable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> i
             return Err(err);
         }
     }
+}
+
+/// Wait until `fd` becomes readable (or the peer closes/errors), waking early
+/// if `stop` is set or `deadline` expires.
+///
+/// Returns `Ok(true)` when `fd` is ready for `read()`, and `Ok(false)` when
+/// `stop` was set or `deadline` elapsed.
+pub fn poll_readable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> io::Result<bool> {
+    poll_event_until(fd, libc::POLLIN, deadline, stop)
+}
+
+/// Wait until `fd` becomes writable (or the peer closes/errors), waking early
+/// if `stop` is set or `deadline` expires.
+///
+/// Returns `Ok(true)` when `fd` is ready for `write()`, and `Ok(false)` when
+/// `stop` was set or `deadline` elapsed.
+pub fn poll_writable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> io::Result<bool> {
+    poll_event_until(fd, libc::POLLOUT, deadline, stop)
 }
 
 /// Bounded FIFO queue shared between an accept loop and a fixed pool of worker
@@ -1702,5 +1762,35 @@ mod tests {
         assert!(should_log_rate_limited(100));
         assert!(!should_log_rate_limited(101));
         assert!(should_log_rate_limited(200));
+    }
+
+    #[test]
+    fn poll_writable_until_respects_readiness_stop_and_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("unix pair");
+        let stop = AtomicBool::new(false);
+
+        // Fresh socket is immediately writable.
+        assert!(super::poll_writable_until(
+            a.as_raw_fd(),
+            Instant::now() + Duration::from_secs(1),
+            &stop
+        )
+        .unwrap());
+
+        // Already-set stop flag returns false immediately.
+        stop.store(true, Ordering::Release);
+        assert!(!super::poll_writable_until(
+            a.as_raw_fd(),
+            Instant::now() + Duration::from_secs(1),
+            &stop
+        )
+        .unwrap());
+
+        // Expired deadline returns false immediately.
+        stop.store(false, Ordering::Release);
+        assert!(!super::poll_writable_until(a.as_raw_fd(), Instant::now(), &stop).unwrap());
     }
 }

@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use crate::stats::VolumeStats;
@@ -63,11 +64,43 @@ pub struct SessionInfo {
     pub can_multi_conn: bool,
 }
 
+/// Opaque post-reply cache work returned by [`Session::pread_for_reply`].
+/// Pass it back to [`Session::finish_read_cache`] on the same worker with the
+/// unmodified reply bytes, or drop it if delivery fails.
+pub struct ReadCache(Box<dyn Any + Send>);
+
+impl ReadCache {
+    pub(crate) fn new<T: Send + 'static>(work: T) -> Self {
+        Self(Box::new(work))
+    }
+
+    pub(crate) fn take<T: 'static>(self) -> Option<T> {
+        self.0.downcast::<T>().ok().map(|b| *b)
+    }
+}
+
 /// One open volume. Frontends share it across connections and queues.
 pub trait Session: Send + Sync + 'static {
     fn info(&self) -> SessionInfo;
     fn volume_stats(&self) -> &VolumeStats;
     fn pread(&self, buf: &mut [u8], offset: u64, flags: IoFlags) -> Result<()>;
+    /// Read and validate the response, releasing all locks before delivery.
+    /// Pass the optional work to [`Self::finish_read_cache`] only after
+    /// sending the successful reply.
+    fn pread_for_reply(
+        &self,
+        buf: &mut [u8],
+        offset: u64,
+        flags: IoFlags,
+    ) -> Result<Option<ReadCache>> {
+        self.pread(buf, offset, flags)?;
+        Ok(None)
+    }
+
+    /// Run optional post-reply cache fill on this worker using the unmodified
+    /// reply bytes. A cache error must never retry a completed I/O.
+    fn finish_read_cache(&self, _cache: ReadCache, _buf: &[u8]) {}
+
     /// Non-consuming write rate-limit precheck for frontends (such as ublk
     /// `USER_COPY`) that must copy payload from the kernel before calling
     /// [`Self::pwrite`]. Returns `Err(Error::throttle(_))` if a write of
@@ -83,6 +116,13 @@ pub trait Session: Send + Sync + 'static {
     fn extents(&self, offset: u64, len: u32, flags: IoFlags, out: &mut Vec<Extent>) -> Result<()>;
 }
 
+/// Result of checking a quiesced device after kernel writeback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteCheck {
+    Ready,
+    NeedFlush,
+}
+
 /// A storage plugin. Frontends only see this trait.
 pub trait Backend: Send + Sync + 'static {
     fn name(&self) -> &'static str;
@@ -94,15 +134,17 @@ pub trait Backend: Send + Sync + 'static {
     fn set_local_flags(&self, _export_name: &str, _flags: u64) -> Result<()> {
         Err(unsupported("set-local-flags"))
     }
-    fn shutdown(&self);
-
-    /// How often the daemon main thread should call `maintain`. `None` means never.
-    fn maintenance_interval_ms(&self) -> Option<u64> {
-        None
+    /// Report write errors and whether the caller needs a device flush.
+    /// Never perform the flush on a control worker.
+    fn check_write(&self, _export_name: &str) -> Result<WriteCheck> {
+        Err(unsupported("check-write"))
     }
-
-    /// Periodic work for the daemon main thread. Not called from the data path.
-    fn maintain(&self) {}
+    fn append_space_stats(&self, _out: &mut String) {}
+    /// Signal the backend that daemon shutdown has started, before frontend
+    /// worker pools are joined. Backends with blocking retry loops use this to
+    /// wake and abort in-flight waits so `pool.shutdown()` cannot deadlock.
+    fn begin_shutdown(&self) {}
+    fn shutdown(&self);
 }
 
 pub fn unsupported(op: &str) -> Error {

@@ -63,6 +63,7 @@ cubestorcli --config cubestord.conf local list volume
 | `VOLUME_MAPPED` | `EBUSY` | 目标卷仍映射到块设备，需先执行 `detach`。 |
 | `VOLUME_ALREADY_SYNCED` | `EALREADY` | 本地 overlay 卷已完成同步发布且 shared 层已标记为 `FULL`。 |
 | `VOLUME_CORRUPT` | `EIO` | 磁盘上的镜像头或块映射损坏，或不是有效的 Cubestor 镜像。 |
+| `VOLUME_WRITE_ERROR_SEEN` | `EIO` | 检查发现卷已记录写入或回写失败，因而拒绝操作。本次 I/O 直接失败时仍按实际错误返回，例如 `NO_SPACE` 或 `IO_ERROR`。 |
 | `METADATA_MISMATCH` | `EIO` | overlay 的 local 与 shared 元数据、布局或同步状态不一致（例如 local 标记为已同步而 shared 未标记 `FULL`）。 |
 | `DEVICE_NOT_ATTACHED` | `ENOENT` | `detach` 未找到指定 export 对应的已挂载设备。 |
 | `DAEMON_UNAVAILABLE` | `ENOENT` / `ECONNREFUSED` / `ETIMEDOUT` | 连接 `cubestord` 控制面或前端端点失败。 |
@@ -202,7 +203,7 @@ cubestorcli -c "$cfg" info --name remote-child
 
 只把卷变大。新大小必须是块大小的整数倍。缩小、大小不变、未对齐，以及卷正被打开，都会失败。
 
-overlay 同时扩大 local 和 shared，并且要求两边当前的块大小、分段布局和虚拟大小一致。local 后端用 `cubestorcli local resize --dir DIR --name NAME --size SIZE`，只扩大这一个文件。
+overlay 采用两阶段 prepare-then-commit 同时扩大 local 和 shared，正常情况下要求两边当前的块大小、分段布局和虚拟大小一致。若上一次 overlay `resize` 在提交 shared header 后中断（`shared > local`），使用不小于已提交 shared 大小的 `--size` 重跑 `resize` 会继续完成扩容（小于已提交大小的缩容以及 `local > shared` 仍会拒绝）。local 后端用 `cubestorcli local resize --dir DIR --name NAME --size SIZE`，只扩大这一个文件。
 
 已有 chunk 的块容量和数据位置不变。新的虚拟范围超过当前容量时，追加稀疏的新 chunk。header 只更新 `virtual_size` 和 `chunk_count`。布局见 [卷格式](../design/volume-format.md)。
 
@@ -217,11 +218,15 @@ overlay 同时扩大 local 和 shared，并且要求两边当前的块大小、�
 
 `cubestorcli sync --name NAME [--iops N] [--bandwidth RATE]`
 
-overlay 把 local 的改动发布到 shared。`sync` 不会把本地缓存覆盖值写入模板。`--name` 可以重复。local 后端接受限速参数但不复制。
+overlay 把 local 的改动发布到 shared。`sync` 不会把本地缓存覆盖值写入模板。`--name` 可以重复。local 后端接受限速参数但不复制。两个后端都拒绝 `sync` 或克隆带有 [`write_error_seen`](#info) 的本地卷；释放磁盘空间后重试也不会自动清除标记。
 
 `--iops` 和 `--bandwidth` 覆盖 `[cli] sync-iops` 和 `sync-bandwidth`。0 不限制。一次合并后的范围算 1 个 I/O。
 
 已经发布过的 local 不能再次 sync，需要先 clone。
+
+**一致性约束**：
+- **调用方需保证无活跃写者**：执行 `sync` 前必须先停止卷上的所有写入并刷盘（例如先冻结/切只读或先从克隆出的不可变快照卷发布）。允许在仅有只读会话打开的情况下执行在线 `sync`（live sync）；发布完成后 `cubestord` 会通过共享映射的本地头立即观测到 `SYNCED` 并以 `EROFS` 拒绝后续设备写入，但不支持边写边 `sync`。
+- **共享基线不可变且卷名不复用**：已发布为 `FULL` 的共享基线对集群内所有节点视为不可变对象；不得通过删除重建或外部覆写复用同名共享卷，否则其他节点缓存的元数据与已打开句柄会因卷头身份校验（UUID/大小）失败而拒绝访问。
 
 ### delete
 
@@ -233,9 +238,13 @@ overlay 删除 local 和 shared。`--name` 可以重复。正在被打开或映�
 
 `cubestorcli reclaim [--level 0|1|2]`
 
-只对 overlay。默认 level 2。level 0 只列出候选。level 2 还要 `--reclaim-low` / `--reclaim-high`，省略时按 [回收与回退](../design/reclaim-and-fallback.md) 从文件系统大小计算。
+> **警告：不指定 `--level` 时默认执行级别 2，会实际删除文件。** 级别 1 和 2 都可能将缺少同名共享基线的本地卷当作孤儿卷立即删除，包括 `UNSYNCED` 卷，导致未同步写入永久丢失。CLI 不使用守护进程的启动挂载指纹，也不等待默认 600 秒的观察期。
 
-回收只会丢失本地覆盖值，共享基线上的模板仍保留。下次 `prepare` 或 `attach` 自动重建本地层时默认采用原模板。如需恢复本机特有的设置，在 `attach` 前显式传给 `prepare`。
+日常回收建议交给守护进程。手动清理前，先确认 `shared-dir` 指向预期存储且能正常访问。仅确认目录存在不够：JuiceFS 卸载后，底层空目录仍可能可访问。再用相同配置执行 `cubestorcli reclaim --level 0`，只列出候选，不删除文件。若无法确认挂载目标，或发现本应存在的共享卷被列为 `orphan`，请停止操作。
+
+仅适用于 overlay。级别 2 使用 `--reclaim-low` / `--reclaim-high`，未配置时按文件系统大小计算。回收会跳过仍带旧版 `FALLBACK` 标记的卷，详见[本地空间回收](../design/reclaim.md)。
+
+回收会删除本地覆盖值。若共享基线仍在，下次 `prepare` 或 `attach` 自动重建本地层时默认采用共享基线上的原模板。如需恢复本机特有的设置，在 `attach` 前显式传给 `prepare`。
 
 ### mark-shared
 
@@ -270,11 +279,15 @@ overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 
 
 ### info
 
-`cubestorcli info --name NAME [--size]`
+`cubestorcli info --name NAME [--dir DIR] [--size]`
+
+**检查单卷写入错误**：运行 `cubestorcli info --name NAME`，查看 `local_flags` 中是否有 `write_error_seen`，例如 `local_flags delta write_error_seen`。旧版 CLI 将同一位显示为 `write_error`。overlay 看 `layer local`，不要看 `layer shared`；纯 local 直接看该卷。也可以用 `cubestorcli info --dir /path/to/local --name NAME` 只检查本地副本。`--size` 不输出标记。
+
+`info` 读取文件中的标记，不查询守护进程的内存状态。若日志出现 `setting WRITE_ERROR_SEEN`，请同时检查是否有 `cannot persist WRITE_ERROR_SEEN`。标记写入失败时，守护进程仍会拒绝该卷的受管设备轻量刷新，但 `info` 可能看不到标记。不能仅凭标记缺失判断快照有效。参见[保护范围与故障处置](../design/constraints.md#emergency)。
 
 完整 `info` 显示全局头模板（`global_cache_policy`、`global_cache_writebehind_threshold`）和本地头原值（`local_cache_policy`、`local_cache_writebehind_threshold`）。策略按名称显示，阈值按十进制字节数显示（如 `1M` 显示为 `1048576`）。`info` 不会将 `inherit` 或 `0` 换算为守护进程默认值。
 
-打印 header 字段和 map 计数。overlay 同时打印 local 和 shared。`--dir` 只看这一个目录里的文件。`--size` 只打印一行 virtual size；overlay 优先读 local 头部，local 不存在时再回退读 shared。完整 `info` 会扫描每个 chunk 的 map。多 TiB 卷用 `--size`，不要扫整张表。
+完整 `info` 会扫描每个 chunk 的 map，不宜高频轮询大卷。只查容量时用 `--size`，它只打印一行 virtual size；overlay 优先读 local 头部，local 不存在时再回退读 shared。
 
 ### diff
 
@@ -328,8 +341,11 @@ NBD：
 | `--device` | 内核自选空闲 `/dev/nbdN` | 指定设备 |
 | `--timeout` | 内核默认 | 内核超时秒数 |
 | `--blocksize` | 卷的块大小 | 内核逻辑块大小 |
-| `--readonly` | 可写 | 只读挂载 |
+| `--readonly` | 可写 | 通过 `NBD_FLAG_READ_ONLY` 将本次 NBD 挂载设为只读。不指定该选项也不会覆盖服务端的只读策略。 |
 | `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
+| `--io-queues` | 配置里的 `io-queues`（默认 4） | 每块设备 NBD 连接数（`1..=128`，运行时上限为 `min(在线 CPU 数, threads)`）。`--nr-io-queues` 相同 |
+
+旧版客户端可能在复用的 `/dev/nbdN` 上留下独立的块设备只读标记。升级 CLI 不会清除该标记。如果读写挂载后仍无法写入，请用 `blockdev --getro /dev/nbdN` 检查设备状态，确认只读策略后再处理。
 
 NVMe：
 
@@ -342,7 +358,7 @@ NVMe：
 | `--reconnect-delay` | 内核默认 | 写入 `reconnect_delay`（秒） |
 | `--ctrl-loss-tmo` | 内核默认 | 写入 `ctrl_loss_tmo`（秒，`-1` 不限） |
 | `--keep-alive-tmo` | 内核默认 | 写入 `keep_alive_tmo`（秒） |
-| `--io-queues` | 内核默认 | 写入 `nr_io_queues`。`--nr-io-queues` 相同 |
+| `--io-queues` | 配置里的 `io-queues`（默认 4） | 写入 `nr_io_queues`（`1..=128`，运行时上限为 `min(在线 CPU 数, threads)`）。`--nr-io-queues` 相同 |
 
 NVMe 直接通过内核 `/dev/nvme-fabrics` 和 `/sys/class/nvme` 连接与断开（需要加载 `nvme_tcp` / `nvme_fabrics` 内核模块，不依赖外部 `nvme-cli`）。NBD 的 `--device` 不能用在 NVMe 上。
 
@@ -355,7 +371,7 @@ ublk：
 | `--device` | 内核自选空闲 `/dev/ublkbN` | 指定 `/dev/ublkbN` 设备 |
 | `--readonly` | 可写 | 只读挂载 |
 | `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
-| `--io-queues` | 配置里的 `io-queues`（默认 8） | 硬件队列数 |
+| `--io-queues` | 配置里的 `io-queues`（默认 4） | 硬件队列数（`1..=128`，运行时上限为 `min(在线 CPU 数, threads)`）。`--nr-io-queues` 相同 |
 | `--queue-depth` | 配置里的 `queue-depth`（默认 16） | 每个硬件队列深度（`1..=1024`） |
 
 `attach` 不接受缓存参数。overlay 上如果配置了两个目录，`attach` 会先做一次 `prepare`（不提前打 `RECLAIMABLE`）。已有本地层沿用盘上的缓存设置；自动新建的本地层从共享基线模板复制两个字段。给 `attach` 传入 `--readonly --reclaimable` 会把 `READONLY | RECLAIMABLE` 推迟到守护进程持锁打开卷之后再通过控制套接字落盘，避免 `prepare` 到 `attach` 之间与后台 `reclaim` 线程发生竞态。
@@ -382,7 +398,11 @@ NBD 和 ublk 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 
 
 `cubestorcli flush --device PATH [--light]`
 
-对 `/dev` 下的块设备做 flush，NBD、ublk、NVMe 设备都可以。带 `--device` 时，`--light` 使用 `sync_file_range` 写回脏页而不是 `fsync`，避免把 cache flush 发到后端。
+对 `/dev` 下的 NBD、ublk 或 NVMe 块设备做 flush。快照前应先停止写入。`--light` 使用 `sync_file_range` 等待设备脏页写回；对识别出的 Cubestor 受管设备，再通过所属守护进程的 Unix 控制套接字发送 `CHECK_WRITE` 检查 `WRITE_ERROR_SEEN`。绑定变化、检查失败或写入出错时命令返回失败。
+
+升级时先更新守护进程，再更新 CLI。两者都支持新业务码时，才能通过 `VOLUME_WRITE_ERROR_SEEN` 区分卷标记和本次 I/O 失败。混用版本时，卷标记可能只返回 `IO_ERROR`；只识别旧成功回复的 CLI 在 Emergency 下还可能返回 `EPROTO`。
+
+正常状态下只检查一次，成功不代表数据已落盘，后端错误仍可能在返回后才暴露。如果首次检查时处于 Emergency，CLI 在原块设备文件描述符上执行一次 `fsync`，由数据面完成落盘。成功后，CLI 再次校验设备绑定，并向同一守护进程复查 `WRITE_ERROR_SEEN`。复查时仍处于 Emergency 不会重复落盘。非受管设备只执行设备脏页写回。`detach --light` 行为不变。
 
 不带 `--device` 时，只能对 NBD 用 `--listen` 加 `--name`，直接发 `NBD_CMD_FLUSH`。
 
@@ -392,7 +412,13 @@ NBD 和 ublk 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 
 
 直接读镜像文件写出。不连接 NBD、NVMe 或 ublk，也不读 `/dev` 设备。
 
-overlay 先读本地层的映射。没有映射时读共享基线。卷打开了跟随，并且这一块还没在本地改过时，读父卷对应的数据块。
+overlay 先读本地层的映射。没有映射时读共享基线。卷打开了跟随，并且这一块还没在本地改过时，读父卷对应的数据块。若打开父卷时已有 `WRITE_ERROR_SEEN` 标记，两种导出格式都会改读子卷自己的副本。
+
+`--format cubestor` 在导出前检查本机设备映射。只要发现该卷有可写的 NBD、NVMe/TCP 或 ublk 设备，就返回 `EBUSY`（`VOLUME_MAPPED`）。请先解除所有可写映射；只读映射可以保留。此检查不会阻止新的挂载，请在整个导出期间保持停写。
+
+`--format cubestor` 在加载各层映射表前和写入目标卷头前检查源文件的 `local_flags`。本地层或共享层带有已持久化的 [`WRITE_ERROR_SEEN`](#info) 时，返回 `EIO`（`VOLUME_WRITE_ERROR_SEEN`）。若选中的父卷在导出期间新增该标记，复查时也会报错，因为已导出的数据可能来自该父卷。文件检查无法发现仅存在于守护进程内存中的错误。
+
+默认的 `raw` 格式仍可用于抢救数据。裸文件不保留卷标记，导出成功不代表数据完整。
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
@@ -411,6 +437,12 @@ local 后端用 `local export`，或者配置成 local 之后直接 `export`。�
 `cubestorcli stats {--unix PATH | --listen ADDR:PORT}`
 
 读控制通道，不是数据面。省略地址时优先用配置里的 `control-socket`，否则使用当前前端默认的 `/run/cubestor/control/<ip>-<port>.ctl`。没开 `metrics` 时 I/O 计数是 0，但排队拒绝计数（`control_rejected`、`ublk_control_rejected`、`handshake_rejected`、`nvme_handshake_rejected`）仍会递增。
+
+`cubestorcli stats --source backend`（不加 `--export`）显示整个后端的空间状态，不能据此判断单卷是否发生写入错误。单卷错误请查 [`info`](#info)。
+
+- `local_space_emergency_active`：`1` 表示处于 Emergency。`local_space_emergency_threshold_bytes` 为实际阈值，`0` 表示关闭监测。
+- `local_total_bytes`、`local_available_bytes`：最近一次成功采样的总容量和可用空间。探测失败时保留旧值，关闭监测时不输出。
+- `local_prealloc_paused`、`local_cache_fill_paused`：`1` 分别表示暂停预分配、暂停新增缓存填充。后者对 overlay 有意义，退出 Emergency 后仍可能因级别 2 回收而保持 `1`。
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |

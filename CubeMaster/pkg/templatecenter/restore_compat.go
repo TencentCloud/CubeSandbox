@@ -86,20 +86,14 @@ func EvaluateSnapshotRestoreCompat(ctx context.Context, snapshotID, targetNode s
 	// A filesystem-only snapshot cold-boots without guest memory, so origin
 	// host facts are informational only.
 	fsOnly := snapshotmode.Normalize(info.Mode).IsFsOnly()
-
-	origin := parseFrozenHostFacts(info.OriginHostFactsJSON)
-	if origin == nil {
-		if !fsOnly {
-			result.Reason = RestoreCompatReasonOriginFingerprintUnknown
-			return result, nil
-		}
-		// Compare against empty facts: dimensions stay reported but not required.
-		origin = &nodemeta.HostFacts{}
-	}
-
-	target, ok := nodemeta.GetNodeHostFacts(ctx, targetNode)
-	if !ok || target == nil {
-		result.Reason = RestoreCompatReasonTargetNodeUnknown
+	dims, compatible, reason := evaluateHostFactRestoreCompat(
+		ctx,
+		info.OriginNodeID, info.OriginNodeIP, info.OriginHostFactsJSON, info.OriginMachineType,
+		targetNode, "",
+		!fsOnly,
+	)
+	if dims == nil {
+		result.Reason = reason
 		return result, nil
 	}
 
@@ -108,19 +102,44 @@ func EvaluateSnapshotRestoreCompat(ctx context.Context, snapshotID, targetNode s
 	if !versionsOK {
 		targetVersions = nil
 	}
+	result.Dimensions = append(dims, buildGuestDimensions(originGuestImage, originAgent, targetVersions)...)
+	result.Compatible = compatible
+	return result, nil
+}
 
-	originMT := nodemeta.ResolveSourceMachineType(info.OriginNodeID, info.OriginNodeIP, info.OriginMachineType)
-	targetMT := nodemeta.NodeMachineType(targetNode, "")
+// evaluateHostFactRestoreCompat runs the host-fact and target-taint
+// compatibility judgment shared by EvaluateSnapshotRestoreCompat and
+// cross-node rollback admission.
+func evaluateHostFactRestoreCompat(
+	ctx context.Context,
+	originNodeID, originNodeIP, originHostFactsJSON, originMachineType string,
+	targetNodeID, targetNodeIP string,
+	hostFactsRequired bool,
+) ([]RestoreCompatDimension, bool, string) {
+	origin := parseFrozenHostFacts(originHostFactsJSON)
+	if origin == nil {
+		if hostFactsRequired {
+			return nil, false, RestoreCompatReasonOriginFingerprintUnknown
+		}
+		// Compare against empty facts: dimensions stay reported but not required.
+		origin = &nodemeta.HostFacts{}
+	}
+
+	target, ok := nodemeta.GetNodeHostFacts(ctx, targetNodeID)
+	if !ok || target == nil {
+		return nil, false, RestoreCompatReasonTargetNodeUnknown
+	}
+
+	originMT := nodemeta.ResolveSourceMachineType(originNodeID, originNodeIP, originMachineType)
+	targetMT := nodemeta.NodeMachineType(targetNodeID, targetNodeIP)
 	dims := hostFactDimensionsFor(
 		origin, target,
-		effectiveOriginMachineTypeForTarget(info.OriginNodeID, targetNode, originMT, targetMT),
+		effectiveOriginMachineTypeForTarget(originNodeID, targetNodeID, originMT, targetMT),
 		targetMT,
-		!fsOnly,
+		hostFactsRequired,
 	)
-	dims = append(dims, buildGuestDimensions(originGuestImage, originAgent, targetVersions)...)
-	result.Dimensions = dims
-	result.Compatible = allRequiredDimensionsMatch(dims)
-	return result, nil
+	compatible := allRequiredDimensionsMatch(dims)
+	return dims, compatible, rejectionReason(dims, compatible)
 }
 
 // rejectionReason summarises why a node was rejected so a caller does not have to
@@ -254,12 +273,13 @@ func buildHostFactDimensionsWithMachineType(origin, target *nodemeta.HostFacts, 
 // frozen once at snapshot-create time, so an origin taint is stale (the host may
 // have been rebooted with a clean module since) and cannot be re-verified. Worse,
 // making it blocking is self-defeating: it would permanently mark the snapshot
-// incompatible with *every* node — including the origin itself, the only node
-// RollbackSandboxToSnapshot actually permits — over a flag captured in a single
-// heartbeat window. On fleets that legitimately run unsigned or out-of-tree
-// kvm.ko (custom/vendored kernels), O and E are the norm and would otherwise
-// yield a uniformly negative verdict. An origin-only taint is therefore reported
-// as an informational (non-blocking) dimension so operators still see it.
+// incompatible with *every* node — including clean peers and the origin itself,
+// which remains the only rollback target for local or non-ready snapshots —
+// over a flag captured in a single heartbeat window. On fleets that legitimately
+// run unsigned or out-of-tree kvm.ko (custom/vendored kernels), O and E are the
+// norm and would otherwise yield a uniformly negative verdict. An origin-only
+// taint is therefore reported as an informational (non-blocking) dimension so
+// operators still see it.
 //
 // The dimension is omitted only when neither side reported any module taint
 // signal, to avoid penalising pre-upgrade snapshots.

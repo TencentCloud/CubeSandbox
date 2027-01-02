@@ -24,7 +24,7 @@ This directory is used to build and deliver the single-machine one-click release
 
 ## Lifecycle prerequisites (control and compute hosts)
 
-CubeMaster handles lifecycle transitions, Cubelet observes node traffic, and Proxy sends wake requests directly to Master. There is no mode switch. Before installing or upgrading, select a Proxy image built for the same release using `CUBE_SANDBOX_CUBE_PROXY_IMAGE` (prefer a digest) on control hosts and provision the files below. Both systemd and pidfile starts require them; the installer does not generate shared fallback tokens.
+CubeMaster handles lifecycle transitions, Cubelet observes node traffic, and Proxy sends wake requests directly to Master. There is no mode switch. On control hosts, `cube-proxy` defaults to the release-matched image selected by `MIRROR`; optionally override it via `CUBE_SANDBOX_CUBE_PROXY_IMAGE` (prefer a digest for strict pinning). Provision the files below before installing or upgrading. Both systemd and pidfile starts require them; the installer does not generate shared fallback tokens.
 
 Keep Proxy registration and a reachable `CUBE_PROXY_ADMIN_URL`: Master calls `/admin/backend_cache/delete` after resume. Provision **the same `CUBE_PROXY_ADMIN_TOKEN`** in `cubemaster.env` and `cube-proxy.env`. For upgrades, migrate the previous `CUBE_ADMIN_TOKEN` there (or rotate both ends while drained) and remove it from shared environments. Restrict the admin listener to the trusted control plane.
 
@@ -189,6 +189,7 @@ One-click does not create an extra global `configs/` layer on the target machine
 
 - `configs/single-node/cubemaster.yaml` → `CubeMaster/conf.yaml`
   - `cubelet_conf.default_timeout_insec`: cluster default sandbox idle TTL when the client omits `timeout`; unset or `<= 0` means **no cluster-wide idle timeout** (shipped default `-1`). See [lifecycle — Operational Notes](../../docs/guide/lifecycle.md#cluster-default-idle-timeout-default_timeout_insec).
+  - `cubelet_conf.default_restart_policy`: cluster default restart policy when a create request omits `restartPolicy` (`OnFailure` / `Never` / `Always`); defaults to **`OnFailure`** when unset. See [lifecycle — Restart after exit](../../docs/guide/lifecycle.md#_4-restart-after-exit).
 - `Cubelet/config/` → `Cubelet/config/`
 - `Cubelet/dynamicconf/` → `Cubelet/dynamicconf/`
 - `CUBE_L7_MARK_{HTTP,HTTPS,MASK}` (env) → `/etc/cubeegress/l7-marks.conf` — the L7 egress skb->mark values shared by Cubelet's embedded network runtime eBPF dataplane (which stamps `skb->mark`) and the `cube-egress-iptables-init` TPROXY rules (which match it). Both read the same file, and both validate the values (`HTTP != HTTPS`, bits confined to the mask). See `env.example` for the shipped defaults and how to override them.
@@ -249,6 +250,49 @@ cd cube-sandbox-one-click-<version>
 cp env.example .env
 sudo ./install.sh
 ```
+
+### Upgrading and Component Config Files
+
+When upgrading an existing installation (`--mode=upgrade`, or `auto` when an
+existing install is detected), the installer handles configuration files in two
+ways:
+
+- **Preserved automatically**: `.one-click.env` (merged with any new keys in
+  `.env`), `Cubelet/dynamicconf/conf.yaml` (network and host settings), and
+  operator volume plugin configs.
+- **Replaced from the new release package**: `CubeMaster/conf.yaml`,
+  `CubeTemplateCenter/conf.yaml`, `Cubelet/config/config.toml`, and other
+  packaged templates such as `coredns/Corefile.template`. Hand edits in these
+  files are not merged automatically (except `extra_conf.enable_host_mount` in
+  `CubeMaster/conf.yaml`).
+
+Before replacing anything, the installer backs up the previous files to
+`/usr/local/services/cubetoolbox/.backup/upgrade-<timestamp>/`.
+
+For the three main component configs (`CubeMaster/conf.yaml`,
+`CubeTemplateCenter/conf.yaml`, and `Cubelet/config/config.toml`), the
+installer checks whether they changed since the previous install or upgrade:
+
+- **If local changes are detected**, the upgrade stops before modifying
+  services so customizations are not silently overwritten. Run the `diff`
+  command printed in the error message to review what changed, then re-run with
+  `ONE_CLICK_CONFIRM_CONFIG_RESET=1` to proceed:
+
+  ```bash
+  sudo env ONE_CLICK_CONFIRM_CONFIG_RESET=1 ./install.sh --mode=upgrade
+  ```
+
+  After upgrading, the backup directory includes `config-changes.diff` showing
+  your local edits so you can re-apply them (or copy a backed-up file back) and
+  restart the corresponding service.
+
+- **First upgrade from an older release**: because no previous snapshot exists
+  yet, the installer warns that it cannot detect manual edits, backs up the
+  existing files, and continues the upgrade.
+
+Other static templates (such as `coredns/Corefile.template`) are not checked
+for changes before replacement; if you customized them, re-apply your edits
+after upgrading.
 
 ### Online Install and Optional Components
 

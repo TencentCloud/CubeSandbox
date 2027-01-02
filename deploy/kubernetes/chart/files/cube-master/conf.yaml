@@ -45,6 +45,8 @@ cubelet_conf:
   create_timeout_insec: 600
   create_concurrent_limit: 100
   destroy_concurent_limit: 100
+  # Restart policy for creates that omit restartPolicy: OnFailure, Never or Always.
+  default_restart_policy: {{ include "cube.masterDefaultRestartPolicy" . | quote }}
   enable_exposed_port: true
   exposed_port_list:
     - "80"
@@ -127,3 +129,23 @@ volume_plugins:
     type: rpc
     socket_path: {{ include "cube.volumeJuicefsControllerEndpoint" . | quote }}
   {{- end }}
+  {{- $_ := include "cube.validateExtraVolumePlugins" . -}}
+  {{- $extraVolumePlugins := default list (default dict .Values.volumePlugins).extra -}}
+  {{- range $extraVolumePlugins }}
+  {{- if and (hasKey . "master") (kindIs "map" .master) }}
+  - name: {{ .name | quote }}
+    {{- if hasKey .master "socketPath" }}
+    type: "rpc"
+    socket_path: {{ .master.socketPath | quote }}
+    {{- else }}
+    type: "binary"
+    binary_path: {{ .master.binaryPath | quote }}
+    {{- end }}
+  {{- end }}
+  {{- end }}
+
+# Host directory mounts (disabled by default on fresh installs).
+extra_conf:
+  enable_host_mount: {{ include "cube.hostMountEnabled" . }}
+  allowed_host_mount_prefixes:
+    - {{ .Values.hostPaths.dataShared | quote }}

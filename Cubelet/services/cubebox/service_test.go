@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	volpluginv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 func TestListLooksUpIDBeforeSerializingStorage(t *testing.T) {
@@ -920,11 +922,24 @@ func TestSetShimIntentTTLIsReadableFromTheDestroyPath(t *testing.T) {
 }
 
 func TestSafePrintAndDebugRedactPrivateData(t *testing.T) {
+	host, audit, bearerFmt := "example.com", "metadata", "Bearer ${SECRET}"
+	netCfg := &cubeboxv1.CubeNetworkConfig{
+		Rules: []*cubeboxv1.EgressRule{{
+			Name:  "allow-example",
+			Match: &cubeboxv1.EgressRuleMatch{Host: &host},
+			Action: &cubeboxv1.EgressRuleAction{
+				Allow:  true,
+				Audit:  &audit,
+				Inject: []*cubeboxv1.EgressRuleInject{{Header: "X-GA-Secret", Secret: "egress-secret-token-9981", Format: &bearerFmt}},
+			},
+		}},
+	}
 	req := &cubeboxv1.RunCubeSandboxRequest{
 		Annotations: map[string]string{
 			cubeboxv1.AnnotationPluginVolumeSources:  `[{"name":"data","driver":"s3","private_data":"secret-pd"}]`,
 			cubeboxv1.AnnotationRuntimeVolumeHotplug: `{"volumeID":"data","containerPath":"/data","driver":"s3","privateData":"secret-hp"}`,
 		},
+		CubeNetworkConfig: netCfg,
 		Containers: []*cubeboxv1.ContainerConfig{
 			{
 				Name: "main",
@@ -936,20 +951,33 @@ func TestSafePrintAndDebugRedactPrivateData(t *testing.T) {
 	errLog := safePrint(req)
 	assert.NotContains(t, errLog, "secret-pd")
 	assert.NotContains(t, errLog, "secret-hp")
+	assert.NotContains(t, errLog, "egress-secret-token-9981")
 	assert.NotContains(t, errLog, "private_data")
 	assert.NotContains(t, errLog, "privateData")
 	assert.Contains(t, errLog, `\"driver\":\"s3\"`)
+	assert.Contains(t, errLog, "***REDACTED***")
+	assert.Contains(t, errLog, "X-GA-Secret")
 
 	dbgLog := safePrintDebug(req)
 	assert.NotContains(t, dbgLog, "secret-pd")
 	assert.NotContains(t, dbgLog, "secret-hp")
+	assert.NotContains(t, dbgLog, "egress-secret-token-9981")
 	assert.NotContains(t, dbgLog, "private_data")
 	assert.NotContains(t, dbgLog, "privateData")
 	assert.Contains(t, dbgLog, `\"driver\":\"s3\"`)
+	assert.Contains(t, dbgLog, "***REDACTED***")
 	assert.Contains(t, dbgLog, "FOO")
+
+	updLog := redactUpdateRequest(&cubeboxv1.UpdateCubeSandboxRequest{
+		SandboxID:         "sb-upd-1",
+		CubeNetworkConfig: proto.Clone(netCfg).(*cubeboxv1.CubeNetworkConfig),
+	})
+	assert.NotContains(t, updLog, "egress-secret-token-9981")
+	assert.Contains(t, updLog, "***REDACTED***")
 
 	assert.Contains(t, req.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
 	assert.Contains(t, req.Annotations[cubeboxv1.AnnotationRuntimeVolumeHotplug], "secret-hp")
+	assert.Equal(t, "egress-secret-token-9981", req.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 }
 
 func TestRedactRunReqForDebugAndDestroyRequest(t *testing.T) {
@@ -1081,4 +1109,34 @@ func TestLocalDestroyContainerFailureLogRedactsCubeBox(t *testing.T) {
 	assert.NotContains(t, logged, "original_request")
 	assert.Contains(t, sb.Metadata.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
 	assert.NotEmpty(t, sb.Metadata.OriginalRequest)
+}
+
+// TestSafePrintRedactsProtoSecretFields fails if a new string field containing
+// "secret" is added to RunCubeSandboxRequest without updating log redaction.
+func TestSafePrintRedactsProtoSecretFields(t *testing.T) {
+	var paths []string
+	var walk func(md protoreflect.MessageDescriptor, prefix string, seen map[protoreflect.FullName]bool)
+	walk = func(md protoreflect.MessageDescriptor, prefix string, seen map[protoreflect.FullName]bool) {
+		if seen[md.FullName()] {
+			return
+		}
+		seen[md.FullName()] = true
+		defer delete(seen, md.FullName())
+		for i := 0; i < md.Fields().Len(); i++ {
+			fd := md.Fields().Get(i)
+			p := string(fd.Name())
+			if prefix != "" {
+				p = prefix + "." + p
+			}
+			if fd.Kind() == protoreflect.StringKind && strings.Contains(strings.ToLower(string(fd.Name())), "secret") {
+				paths = append(paths, p)
+			}
+			if fd.Kind() == protoreflect.MessageKind && !fd.IsMap() {
+				walk(fd.Message(), p, seen)
+			}
+		}
+	}
+	walk((&cubeboxv1.RunCubeSandboxRequest{}).ProtoReflect().Descriptor(), "", map[protoreflect.FullName]bool{})
+	sort.Strings(paths)
+	assert.Equal(t, []string{"cube_network_config.rules.action.inject.secret"}, paths)
 }

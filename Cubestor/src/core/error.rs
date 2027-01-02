@@ -16,64 +16,71 @@
 use std::fmt;
 use std::io;
 
-/// Stable wire-level semantic error codes emitted by `cubestorcli --error-format=json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorCode {
-    ConfigNotFound,
-    ConfigInvalid,
-    InvalidArgument,
-    VolumeNotFound,
-    SourceNotFound,
-    VolumeAlreadyExists,
-    VolumeBusy,
-    VolumeMapped,
-    VolumeAlreadySynced,
-    VolumeCorrupt,
-    MetadataMismatch,
-    DeviceNotAttached,
-    DaemonUnavailable,
-    ReclaimBusy,
-    NotFound,
-    AlreadyExists,
-    Busy,
-    PermissionDenied,
-    ReadOnly,
-    NoSpace,
-    Unsupported,
-    Timeout,
-    IoError,
+// Keep control replies and CLI JSON on the same set of stable wire names.
+macro_rules! error_codes {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        /// Stable semantic error codes for control replies and `cubestorcli --error-format=json`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ErrorCode {
+            $($variant),+
+        }
+
+        impl ErrorCode {
+            #[inline]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+
+            /// A newer daemon may return a code this client does not know yet.
+            pub fn from_wire_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl ErrorCode {
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ConfigNotFound => "CONFIG_NOT_FOUND",
-            Self::ConfigInvalid => "CONFIG_INVALID",
-            Self::InvalidArgument => "INVALID_ARGUMENT",
-            Self::VolumeNotFound => "VOLUME_NOT_FOUND",
-            Self::SourceNotFound => "SOURCE_NOT_FOUND",
-            Self::VolumeAlreadyExists => "VOLUME_ALREADY_EXISTS",
-            Self::VolumeBusy => "VOLUME_BUSY",
-            Self::VolumeMapped => "VOLUME_MAPPED",
-            Self::VolumeAlreadySynced => "VOLUME_ALREADY_SYNCED",
-            Self::VolumeCorrupt => "VOLUME_CORRUPT",
-            Self::MetadataMismatch => "METADATA_MISMATCH",
-            Self::DeviceNotAttached => "DEVICE_NOT_ATTACHED",
-            Self::DaemonUnavailable => "DAEMON_UNAVAILABLE",
-            Self::ReclaimBusy => "RECLAIM_BUSY",
-            Self::NotFound => "NOT_FOUND",
-            Self::AlreadyExists => "ALREADY_EXISTS",
-            Self::Busy => "BUSY",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::ReadOnly => "READ_ONLY",
-            Self::NoSpace => "NO_SPACE",
-            Self::Unsupported => "UNSUPPORTED",
-            Self::Timeout => "TIMEOUT",
-            Self::IoError => "IO_ERROR",
-        }
+error_codes! {
+    ConfigNotFound => "CONFIG_NOT_FOUND",
+    ConfigInvalid => "CONFIG_INVALID",
+    InvalidArgument => "INVALID_ARGUMENT",
+    VolumeNotFound => "VOLUME_NOT_FOUND",
+    SourceNotFound => "SOURCE_NOT_FOUND",
+    VolumeAlreadyExists => "VOLUME_ALREADY_EXISTS",
+    VolumeBusy => "VOLUME_BUSY",
+    VolumeMapped => "VOLUME_MAPPED",
+    VolumeAlreadySynced => "VOLUME_ALREADY_SYNCED",
+    VolumeCorrupt => "VOLUME_CORRUPT",
+    VolumeWriteErrorSeen => "VOLUME_WRITE_ERROR_SEEN",
+    MetadataMismatch => "METADATA_MISMATCH",
+    DeviceNotAttached => "DEVICE_NOT_ATTACHED",
+    DaemonUnavailable => "DAEMON_UNAVAILABLE",
+    ReclaimBusy => "RECLAIM_BUSY",
+    NotFound => "NOT_FOUND",
+    AlreadyExists => "ALREADY_EXISTS",
+    Busy => "BUSY",
+    PermissionDenied => "PERMISSION_DENIED",
+    ReadOnly => "READ_ONLY",
+    NoSpace => "NO_SPACE",
+    Unsupported => "UNSUPPORTED",
+    Timeout => "TIMEOUT",
+    IoError => "IO_ERROR",
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ThrottleIoError(std::time::Duration);
+
+impl fmt::Display for ThrottleIoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "deferred retry in {} ms", self.0.as_millis())
     }
 }
+
+impl std::error::Error for ThrottleIoError {}
 
 #[derive(Debug, Clone)]
 pub struct Error {
@@ -112,6 +119,23 @@ impl Error {
         }
     }
 
+    /// Wrap a deferred-retry delay in an `io::Error` so `io::Result`-based
+    /// backend helpers (such as `SharedVolume`) can request a non-blocking
+    /// frontend retry without changing their trait signatures.
+    pub(crate) fn throttle_io(wait: std::time::Duration) -> io::Error {
+        io::Error::new(io::ErrorKind::WouldBlock, ThrottleIoError(wait))
+    }
+
+    #[inline]
+    pub(crate) fn throttle_wait_from_io(err: &io::Error) -> Option<std::time::Duration> {
+        if err.kind() != io::ErrorKind::WouldBlock {
+            return None;
+        }
+        err.get_ref()
+            .and_then(|inner| inner.downcast_ref::<ThrottleIoError>())
+            .map(|t| t.0)
+    }
+
     #[inline]
     pub fn is_throttle(&self) -> bool {
         self.throttle_ns != 0
@@ -136,6 +160,14 @@ impl Error {
         Self::new(libc::EIO, msg)
     }
 
+    /// A marker check rejected the volume, not an I/O failure of this operation.
+    pub fn volume_write_error_seen(volume: &str) -> Self {
+        Self::eio(format!(
+            "{volume}: previous write failure recorded (WRITE_ERROR_SEEN)"
+        ))
+        .with_code(ErrorCode::VolumeWriteErrorSeen)
+    }
+
     #[inline]
     pub fn erofs(msg: impl Into<String>) -> Self {
         Self::new(libc::EROFS, msg)
@@ -158,6 +190,9 @@ impl Error {
 
     #[inline]
     pub fn from_io(ctx: &str, err: io::Error) -> Self {
+        if let Some(wait) = Self::throttle_wait_from_io(&err) {
+            return Self::throttle(wait);
+        }
         let code = err.raw_os_error().unwrap_or(libc::EIO);
         Self::new(code, format!("{ctx}: {err}"))
     }
@@ -173,6 +208,9 @@ impl std::error::Error for Error {}
 
 impl From<io::Error> for Error {
     fn from(err: io::Error) -> Self {
+        if let Some(wait) = Self::throttle_wait_from_io(&err) {
+            return Self::throttle(wait);
+        }
         let code = err.raw_os_error().unwrap_or(libc::EIO);
         Self::new(code, err.to_string())
     }

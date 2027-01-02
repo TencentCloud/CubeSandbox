@@ -10,7 +10,8 @@ trap 'rm -rf "$tmp"' EXIT
 
 render() {
   helm template wiring "$chart" --set-string mysql.password=test \
-    --set-string mysql.rootPassword=test --set-string redis.password=test "$@"
+    --set-string mysql.rootPassword=test --set-string redis.password=test \
+    --set hostMount.enabled=false "$@"
 }
 reject() {
   needle=$1; shift

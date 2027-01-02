@@ -118,6 +118,12 @@ struct PauseSnapshotConfig {
     /// so older Cubelets keep the historical full dump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_type: Option<String>,
+
+    /// Keep the paused VM alive after the snapshot instead of deleting it.
+    /// Cubelet destroys it on pause success or resumes it on post-freeze
+    /// failure. Defaults to false for older Cubelets.
+    #[serde(default)]
+    pub keep_vm: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -185,7 +191,7 @@ async fn do_snapshot_resume(
     Ok(UpdateOutcome::default())
 }
 
-fn parse_pause_snapshot_type(raw: Option<&str>) -> SnapshotType {
+pub(crate) fn parse_pause_snapshot_type(raw: Option<&str>) -> SnapshotType {
     let s = raw.map(str::trim).unwrap_or("");
     if s.is_empty() {
         return SnapshotType::Full;
@@ -309,12 +315,17 @@ async fn do_pause_to_snapshot(
                 snapshot_type
             );
 
-            sb.pause_vm_to_snapshot(&destination_path, pause_cfg.memory_vol_url, snapshot_type)
-                .await
-                .map_err(|e| {
-                    errf!(log, "pause to snapshot failed: {}", e);
-                    e
-                })?;
+            sb.pause_vm_to_snapshot(
+                &destination_path,
+                pause_cfg.memory_vol_url,
+                snapshot_type,
+                pause_cfg.keep_vm,
+            )
+            .await
+            .map_err(|e| {
+                errf!(log, "pause to snapshot failed: {}", e);
+                e
+            })?;
 
             infof!(
                 log,
@@ -325,7 +336,7 @@ async fn do_pause_to_snapshot(
         .await
 }
 
-fn strip_file_url(url: &str) -> String {
+pub(crate) fn strip_file_url(url: &str) -> String {
     let trimmed = url.trim();
     if let Some(rest) = trimmed.strip_prefix("file://") {
         rest.to_string()

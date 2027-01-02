@@ -22,7 +22,7 @@
 use std::fs;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::backend::overlay::format::{unix_time, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
 use crate::backend::overlay::{
@@ -32,7 +32,10 @@ use crate::backend::overlay::{
     WriteBehindConfig, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_L_F_FOLLOW,
     CUBESTOR_OFF_PRIORITY, CUBESTOR_OFF_VIRTUAL_SIZE,
 };
-use crate::core::{Backend, Error, Result};
+use crate::backend::overlay::{
+    emergency::Monitor, reclaim::ReclaimSettings, CUBESTOR_L_F_WRITE_ERROR_SEEN,
+};
+use crate::core::{Backend, Error, Result, WriteCheck};
 use crate::io_util::{
     copy_file_at, fdatasync_fd, fstat_fd, fsync_dir, ftruncate_fd, lock_file_ex, lock_file_try,
     open_path, openat_fd, pread_full, punch_hole_or_zero, pwrite_full, read_header, unlinkat_name,
@@ -42,6 +45,7 @@ use crate::ratelimit::{RwLimit, StorageRateLimit};
 
 pub struct LocalBackend {
     state: Arc<CubestorState>,
+    emergency: Mutex<Option<Monitor>>,
 }
 
 impl LocalBackend {
@@ -82,7 +86,17 @@ impl LocalBackend {
         observe::info(format_args!("local backend dir {}", abs.display()));
         Ok(Self {
             state: Arc::new(state),
+            emergency: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn enable_emergency(
+        mut self,
+        threshold: Option<u64>,
+        reclaim: Option<&ReclaimSettings>,
+    ) -> Result<Self> {
+        self.emergency = Mutex::new(Monitor::start(Arc::clone(&self.state), threshold, reclaim)?);
+        Ok(self)
     }
 
     pub fn set_verify_policy(&self, policy: VerifyPolicy) {
@@ -128,7 +142,18 @@ impl Backend for LocalBackend {
         self.state.set_local_flags(export_name, flags)
     }
 
+    fn check_write(&self, name: &str) -> Result<WriteCheck> {
+        self.state.check_write(name)
+    }
+
+    fn append_space_stats(&self, out: &mut String) {
+        self.state.append_space_stats(out);
+    }
+
     fn shutdown(&self) {
+        if let Some(monitor) = crate::io_util::lock_unpoison(&self.emergency).take() {
+            monitor.stop();
+        }
         self.state.flush_all_and_drain();
     }
 }
@@ -211,40 +236,55 @@ pub fn create_with_cache(
         info.block_size,
         info.chunk_count,
     );
-    ftruncate_fd(fd.as_raw_fd(), end)
-        .map_err(|e| Error::from_io(&format!("ftruncate {name}"), e))?;
-    if info.data_verify() {
-        let mut crc_raw = vec![0u8; crc_bytes(info.chunk_blocks) as usize];
-        let zero_crc = crc32c_zero_page(info.block_size);
-        for word in crc_raw.chunks_exact_mut(4) {
-            store_crc32c(word, zero_crc);
+    let init = || -> Result<()> {
+        ftruncate_fd(fd.as_raw_fd(), end)
+            .map_err(|e| Error::from_io(&format!("ftruncate {name}"), e))?;
+        if info.data_verify() {
+            let mut crc_raw = vec![0u8; crc_bytes(info.chunk_blocks) as usize];
+            let zero_crc = crc32c_zero_page(info.block_size);
+            for word in crc_raw.chunks_exact_mut(4) {
+                store_crc32c(word, zero_crc);
+            }
+            for chunk in 0..info.chunk_count.max(1) {
+                let meta = chunk_meta_begin(
+                    info.chunk_meta_offset,
+                    info.chunk_meta_bytes,
+                    info.chunk_blocks,
+                    info.block_size,
+                    chunk,
+                );
+                pwrite_full(
+                    fd.as_raw_fd(),
+                    &crc_raw,
+                    chunk_crc_begin(meta, info.chunk_blocks, info.block_size),
+                )
+                .map_err(|e| Error::from_io(&format!("write CRC table {name}"), e))?;
+            }
         }
-        for chunk in 0..info.chunk_count.max(1) {
-            let meta = chunk_meta_begin(
-                info.chunk_meta_offset,
-                info.chunk_meta_bytes,
-                info.chunk_blocks,
-                info.block_size,
-                chunk,
-            );
-            pwrite_full(
-                fd.as_raw_fd(),
-                &crc_raw,
-                chunk_crc_begin(meta, info.chunk_blocks, info.block_size),
-            )
-            .map_err(|e| Error::from_io(&format!("write CRC table {name}"), e))?;
-        }
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store(&mut raw);
+        pwrite_full(fd.as_raw_fd(), &raw, 0)
+            .map_err(|e| Error::from_io(&format!("write {name}"), e))?;
+        let mut local = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store_local(&mut local);
+        pwrite_full(fd.as_raw_fd(), &local, info.local_header_begin)
+            .map_err(|e| Error::from_io(&format!("write local header {name}"), e))?;
+        fdatasync_fd(fd.as_raw_fd())
+            .map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))?;
+        Ok(())
+    };
+    if let Err(e) = init() {
+        drop(fd);
+        unlinkat_name(dfd.as_raw_fd(), name);
+        let _ = fsync_dir(dir);
+        return Err(e);
     }
-    let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
-    info.store(&mut raw);
-    pwrite_full(fd.as_raw_fd(), &raw, 0)
-        .map_err(|e| Error::from_io(&format!("write {name}"), e))?;
-    let mut local = [0u8; CUBESTOR_HEADER_SIZE];
-    info.store_local(&mut local);
-    pwrite_full(fd.as_raw_fd(), &local, info.local_header_begin)
-        .map_err(|e| Error::from_io(&format!("write local header {name}"), e))?;
-    fdatasync_fd(fd.as_raw_fd()).map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))?;
-    fsync_dir(dir).map_err(|e| Error::from_io("fsync dir", e))?;
+    drop(fd);
+    fsync_dir(dir).map_err(|e| {
+        unlinkat_name(dfd.as_raw_fd(), name);
+        let _ = fsync_dir(dir);
+        Error::from_io("fsync dir", e)
+    })?;
     Ok(())
 }
 
@@ -364,6 +404,12 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_CLONE_COPY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Clone a local image with optional overrides for its cache settings and read-only policy flag.
 pub fn clone_with_cache(
     dir: &Path,
@@ -390,7 +436,14 @@ pub fn clone_with_cache(
                 err
             }
         })?;
-    let src_info = read_header(src_fd.as_raw_fd())?;
+    let check_source = || {
+        let info = read_header(src_fd.as_raw_fd())?;
+        if info.local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN != 0 {
+            return Err(Error::volume_write_error_seen(src));
+        }
+        Ok(info)
+    };
+    let src_info = check_source()?;
     cache.validate_block_size(src_info.block_size, src_info.global_cache_policy)?;
     let st =
         fstat_fd(src_fd.as_raw_fd()).map_err(|e| Error::from_io(&format!("fstat {src}"), e))?;
@@ -429,6 +482,11 @@ pub fn clone_with_cache(
             cleanup(dfd.as_raw_fd());
             return Err(Error::from_io(&format!("copy {src} to {dst}"), e));
         }
+    }
+
+    #[cfg(test)]
+    if let Some(after_copy) = AFTER_CLONE_COPY.take() {
+        after_copy();
     }
 
     let mut info = src_info;
@@ -497,6 +555,12 @@ pub fn clone_with_cache(
     if let Err(e) = fdatasync_fd(dst_fd.as_raw_fd()) {
         cleanup(dfd.as_raw_fd());
         return Err(Error::from_io(&format!("fdatasync {dst}"), e));
+    }
+    // A delayed writeback error can arrive after the parent's header was
+    // copied. Recheck the same inode before releasing the destination lock.
+    if let Err(e) = check_source() {
+        cleanup(dfd.as_raw_fd());
+        return Err(e);
     }
     drop(dst_fd);
     fsync_dir(dir).map_err(|e| {

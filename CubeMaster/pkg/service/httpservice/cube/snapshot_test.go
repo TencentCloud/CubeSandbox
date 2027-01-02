@@ -491,17 +491,47 @@ func TestGetSnapshotListSupportsFiltersAndPagination(t *testing.T) {
 	}
 }
 
+func TestGetSnapshotIncludeRequestSanitizesCredentials(t *testing.T) {
+	origGetSnapshotInfoFn := getSnapshotInfoFn
+	t.Cleanup(func() {
+		getSnapshotInfoFn = origGetSnapshotInfoFn
+	})
+	storedReq := sampleCredentialBearingCreateRequest("tpl-snap")
+	getSnapshotInfoFn = func(ctx context.Context, snapshotID string, includeRequest bool) (*templatecenter.SnapshotInfo, error) {
+		assert.Equal(t, "snap-1", snapshotID)
+		assert.True(t, includeRequest)
+		return &templatecenter.SnapshotInfo{
+			SnapshotID:    snapshotID,
+			Status:        "READY",
+			CreateRequest: storedReq,
+		}, nil
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/cube/snapshot/snap-1?include_request=true&request_id=req-snap", nil)
+	rt := &CubeLog.RequestTrace{}
+	resp := getSnapshot(req, rt, "snap-1")
+
+	got, ok := resp.(*snapshotResponse)
+	require.True(t, ok, "unexpected response type %T", resp)
+	assert.Equal(t, int(errorcode.ErrorCode_Success), got.Ret.RetCode)
+	require.NotNil(t, got.Snapshot)
+	require.NotNil(t, got.Snapshot.CreateRequest)
+	assert.Equal(t, "tpl-snap", got.Snapshot.CreateRequest.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
+	assertCreateRequestCredentialsRedacted(t, got.Snapshot.CreateRequest, storedReq)
+}
+
 func TestSnapshotResourceHidesInternalNetworkQosAnnotation(t *testing.T) {
 	annotations := map[string]string{
 		constants.CubeAnnotationsNetWork:              `{"Qos":{"BandWidth":{"Size":1250000,"RefillTime":100}}}`,
 		constants.CubeAnnotationAppSnapshotTemplateID: "tpl-1",
 	}
-	resource := snapshotResourceFromInfo(&templatecenter.SnapshotInfo{
+	resource, err := snapshotResourceFromInfo(&templatecenter.SnapshotInfo{
 		SnapshotID: "snap-1",
 		CreateRequest: &types.CreateCubeSandboxReq{
 			Annotations: annotations,
 		},
 	})
+	assert.NoError(t, err)
 
 	if assert.NotNil(t, resource.CreateRequest) {
 		assert.NotContains(t, resource.CreateRequest.Annotations, constants.CubeAnnotationsNetWork)
@@ -1640,6 +1670,32 @@ func TestBindSnapshotCreateReplicaRejectsFsOnlyRootfsResize(t *testing.T) {
 	_, plan, err = bindSnapshotCreateReplicaWithPlan(context.Background(), "snap-fsonly", defaultReq, templateReq, false)
 	require.NoError(t, err)
 	assert.False(t, plan.NeedsResize())
+}
+
+func TestFromSnapshotPlacementUploadingScope(t *testing.T) {
+	src := &templatecenter.RestoreSource{
+		Backend:      constants.SnapshotBackendCubestor,
+		RemoteStatus: constants.RemoteStatusInProgress,
+		OriginNodeID: "node-a",
+		OriginNodeIP: "10.0.0.1",
+	}
+	for _, mode := range []snapshotmode.Mode{snapshotmode.Full, snapshotmode.FsOnly} {
+		t.Run(mode.String(), func(t *testing.T) {
+			src.Mode = mode
+			req := &types.CreateCubeSandboxReq{DistributionScope: []string{"node-b"}}
+			got, err := fromSnapshotPlacement(context.Background(), "snap-1", req, src, "cubebox", nil, false)
+			require.ErrorIs(t, err, restoreplace.ErrScopeUnsatisfiable)
+			require.Nil(t, got)
+
+			for _, scope := range [][]string{nil, {"node-a"}, {"10.0.0.1"}, {"node-b", "node-a"}} {
+				req.DistributionScope = scope
+				got, err := fromSnapshotPlacement(context.Background(), "snap-1", req, src, "cubebox", nil, false)
+				require.NoError(t, err)
+				require.Equal(t, "node-a", got.NodeID)
+				require.False(t, got.CrossNode)
+			}
+		})
+	}
 }
 
 func TestFromSnapshotPlacementUsesFrozenSourceMachineType(t *testing.T) {

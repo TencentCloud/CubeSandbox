@@ -432,7 +432,7 @@ ADDRESSING_STYLE=path
 
 **腾讯云 COS 写大文件需要分片权限。** 文件达到 `multipart_size`（默认 10 MB）后，s3fs 会从单次 PUT 切换为分片上传。只授予 `GetObject`/`HeadObject`/`PutObject`/`DeleteObject` 的租户策略因此会在较大写入时失败：实测 20 MiB 写入返回 `EPERM`，s3fs 日志显示 `POST ?uploads` 被 403 `AccessDenied` 拒绝。请在同一前缀上补授 `cos:InitiateMultipartUpload`、`cos:UploadPart`、`cos:CompleteMultipartUpload` 和 `cos:AbortMultipartUpload`。补齐这四项后，同样的 20 MiB 写入可经单分片分片上传完成，桶内对象与本地内容逐字节一致。若策略无法扩展，可用 `S3FS_EXTRA_OPTS=-omultipart_size=512` 让低于该值的文件继续走单次 PUT（已用 20 MiB 写入验证），代价是超大文件的重试粒度变粗。
 
-Attach 会在节点本地 metadata 中返回动态 passwd 路径。Detach 会将该提示与配置推导的卷路径核对，并且只删除推导出的固定路径。挂载失败后，只有确认没有活动挂载时才清理凭证文件；若挂载仍活动或状态未知，则保留该文件。
+Attach 会在节点本地 metadata 中返回动态 passwd 路径。Detach 会将该提示与配置推导的卷路径核对，并且只删除推导出的固定路径。挂载失败后，插件会先卸载本次留下的异常挂载，确认没有挂载后再清理凭证文件；若无法确认，则保留该文件。
 
 `ADDRESSING_STYLE` 取 `auto`、`path` 或 `virtual`，引用文件显式设置时覆盖全局模式。引用文件只接受密钥、endpoint、region 和寻址模式；`S3FS_EXTRA_OPTS` 统一在全局配置，引用文件中的非空值会被拒绝。引用选择 virtual 或 auto 时，会在挂载前移除继承的 path-style 选项。
 

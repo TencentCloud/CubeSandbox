@@ -61,6 +61,8 @@ If the template is missing, built from a different image, or does not include th
 
 When a create request names neither `templateId` nor a snapshot, AgentHub picks the template in this order:
 
+> This automatic selection applies only to direct API requests that omit both `templateId` and a snapshot. The WebUI create dialog requires an explicit registered or published template and always sends `templateId`, so the **Recommended** flag does not affect WebUI creation.
+
 1. The template marked **Recommended** on the AgentHub page (the **Recommend** action on a template). If several are marked, the most recently registered of them.
 2. Otherwise, the most recently registered template.
 3. Otherwise, the built-in identifier `wecom-ds-openclaw`, which CubeMaster resolves as a template alias. It only resolves on an install where a template carries that alias; a standard install does not create one.
@@ -81,16 +83,22 @@ Any one of the following fixes it:
 - **API.** Register an existing template with `POST /api/v1/agenthub/templates/market`. Only `templateId` is required, for example `{"templateId": "<tpl-id>", "name": "OpenClaw"}`. The endpoint does not check that the template exists in CubeSandbox, so a mistyped ID is accepted and, as the newest registration, becomes the default.
 
   A template ID that was registered and then removed cannot be registered again, through this endpoint or **Enable Assistant**. The request is rejected with HTTP 409. Use a different template, or publish one from an assistant.
+
 - **Publish from an assistant.** On an existing assistant, **Publish assistant template** publishes one of its snapshots as a template (`POST /api/v1/agenthub/instances/{agentID}/publish-template`).
 - **Per request.** Pass `templateId` explicitly; the registry is then not consulted.
 
-Registering from the Template Store does not mark the template **Recommended**. Use the **Recommend** action if a specific template should stay the default after newer ones are registered.
+For API requests that omit `templateId`, registering from the Template Store does not mark the template **Recommended**. Use the **Recommend** action if a specific template should stay the default after newer ones are registered.
 
 ### "the agent template selected by default could not be resolved"
 
 If a template is registered but CubeMaster can no longer resolve it — it was deleted from CubeSandbox, the registration names a template ID that does not exist, or the snapshot behind a published template is gone — creation fails with HTTP `409`. Retrying does not help: the same template is selected again until the registry changes. It is the default described above — the template marked **Recommended**, or the most recently registered one if none is — so the AgentHub page and `GET /api/v1/agenthub/templates` show which one it is. Mark a working template **Recommended**, or pass `templateId`. You can also remove the broken registration (`DELETE /api/v1/agenthub/templates/{templateID}`), but its template ID then cannot be registered again (see above). CubeOps logs the identifier it sent together with CubeMaster's original error, which does not always name it.
 
 Only a not-found is rewritten this way. Other failures to use the selected template — for example one that exists but has no ready replica on a healthy node — surface as HTTP `502` with CubeMaster's message, which names the template AgentHub picked. Check that template in CubeSandbox, or pass `templateId`.
+
+## Persistence modes
+
+- **Full Snapshot (default):** stores assistant state in the sandbox rootfs and works out of the box without host-mount.
+- **File Sharing:** stores OpenClaw state on the host via host-mount. Because host-mount is disabled by default on fresh installs, enable `extra_conf.enable_host_mount: true` (Helm: `hostMount.enabled=true`) on CubeMaster before using this mode. On Kubernetes, CubeOps also needs shared access to `/data/shared` with compute nodes.
 
 ## Environment Variables
 

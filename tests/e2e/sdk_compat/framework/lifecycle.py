@@ -8,6 +8,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any
 
+import httpx
 from adapters import (
     connect_adapter,
     create_adapter_with_capacity_retry,
@@ -15,6 +16,7 @@ from adapters import (
 )
 from adapters.api_adapter import ApiClient
 from adapters.base import SandboxAdapter
+
 from framework.cleanup import safe_kill
 from framework.config import SdkE2EConfig
 from framework.models import state_from_raw
@@ -103,6 +105,85 @@ def wait_until_data_plane_ready(
     raise AssertionError(
         f"timed out waiting for data-plane ready within {timeout}s "
         f"(last={last_error})"
+    )
+
+
+_TRANSIENT_DATA_PLANE_MARKERS = (
+    "http 502",
+    "http 503",
+    "http 504",
+    "unavailable",
+    "connection refused",
+    "connect stream ended with a partial message",
+    "process stream ended without endevent",
+)
+# Keep per-probe timeouts safely above 1ms so cubesandbox._commands never
+# truncates Connect-Timeout-Ms to 0 or normalizes <= 0 to an infinite timeout.
+MIN_DATA_PLANE_PROBE_TIMEOUT = 0.1
+
+
+def is_transient_data_plane_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` indicates a transient envd/proxy startup error."""
+    if isinstance(exc, httpx.TransportError):
+        return True
+    if isinstance(exc, RuntimeError):
+        message = str(exc).lower()
+        return any(marker in message for marker in _TRANSIENT_DATA_PLANE_MARKERS)
+    return False
+
+
+def wait_until_sandbox_data_plane_ready(
+    sandbox: Any,
+    *,
+    timeout: float = 60.0,
+    command_timeout: float = 10.0,
+) -> None:
+    """Wait until a raw ``cubesandbox.Sandbox`` answers a trivial command.
+
+    Retries transient ``httpx.TransportError`` and gateway/startup
+    ``RuntimeError`` responses with capped exponential backoff while clamping
+    every attempt timeout to the remaining budget. Non-transient errors
+    (for example HTTP 400/401/403/404) are re-raised immediately.
+    """
+    if command_timeout <= 0:
+        raise ValueError("command_timeout must be > 0")
+    deadline = time.monotonic() + timeout
+    interval = 0.25
+    last_error = "not attempted"
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining < MIN_DATA_PLANE_PROBE_TIMEOUT:
+            break
+        attempt_timeout = max(
+            MIN_DATA_PLANE_PROBE_TIMEOUT,
+            min(float(command_timeout), remaining),
+        )
+        try:
+            result = sandbox.commands.run("true", timeout=attempt_timeout)
+            if getattr(result, "exit_code", None) == 0:
+                return
+            last_error = (
+                f"exit_code={getattr(result, 'exit_code', None)} "
+                f"stdout={getattr(result, 'stdout', '')!r} "
+                f"stderr={getattr(result, 'stderr', '')!r}"
+            )
+        except (httpx.TransportError, RuntimeError) as exc:
+            if not is_transient_data_plane_error(exc):
+                raise
+            last_error = f"{type(exc).__name__}: {exc}"
+
+        remaining_after = deadline - time.monotonic()
+        if remaining_after <= MIN_DATA_PLANE_PROBE_TIMEOUT:
+            break
+        sleep_for = min(interval, remaining_after - MIN_DATA_PLANE_PROBE_TIMEOUT)
+        time.sleep(sleep_for)
+        interval = min(interval * 2, 4.0)
+
+    sandbox_id = getattr(sandbox, "sandbox_id", None) or "<unknown>"
+    raise AssertionError(
+        f"sandbox {sandbox_id} data plane did not become ready within "
+        f"{timeout}s (last={last_error})"
     )
 
 

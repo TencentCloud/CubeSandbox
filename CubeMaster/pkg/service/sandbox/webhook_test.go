@@ -30,6 +30,8 @@ import (
 	ec "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"testing"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 func lifecycleSpec() *types.CreateCubeSandboxReq {
@@ -130,7 +132,7 @@ func patchPauseDependencies(t *testing.T, failure, backend string) *gomonkey.Pat
 	p := gomonkey.NewPatches()
 	t.Cleanup(p.Reset)
 	p.ApplyFunc(localcache.GetNodesByIp, func(string) (*node.Node, bool) { return nil, false })
-	p.ApplyFunc(clearStalePauseBindingIfRunning, func(context.Context, string, string, string) {})
+	p.ApplyFunc(clearStaleReadyPauseBindingIfRunning, func(context.Context, *pausesnap.Record, string) {})
 	var stored *types.CreateCubeSandboxReq
 	p.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
 		s := lifecycleSpec()
@@ -139,6 +141,7 @@ func patchPauseDependencies(t *testing.T, failure, backend string) *gomonkey.Pat
 		return s, nil
 	})
 	if failure != "real-store" {
+		p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) { return nil, pausesnap.ErrNotFound })
 		p.ApplyFunc(pausesnap.Begin, func(context.Context, string, string, string, string, string) (string, error) { return "snap", nil })
 		p.ApplyFunc(pausesnap.MarkFailed, func(context.Context, string, string, string) {})
 		p.ApplyFunc(pausesnap.Complete, func(context.Context, string, string, string, string, string, []string) error {
@@ -455,10 +458,83 @@ func TestPauseTimeoutHealingDoesNotPublish(t *testing.T) {
 	patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
 		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{Id: "sb", Containers: []*cubebox.Container{{Id: "sb", State: cubebox.ContainerState_CONTAINER_PAUSED}}}}}, nil
 	})
-	healed, err := recoverTimedOutPauseForResume(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, rec, "127.0.0.1")
+	healed, err := reconcilePendingPause(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, rec, "127.0.0.1")
 	require.NoError(t, err)
 	require.Equal(t, "READY", healed.Status)
 	require.Empty(t, p.Events(), "healing a timed-out pause is not a new successful pause")
+}
+
+func TestPauseRetryReconcilePublishesPausedOnce(t *testing.T) {
+	db := webhooktest.SnapshotDB(t)
+	pausesnap.Init(db)
+	defer pausesnap.Init(nil)
+	p := lifecycleBuffer(t)
+	failUpdates := true
+	failPostCompleteRead := false
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:pause-retry-webhook", func(tx *gorm.DB) {
+		if failUpdates && tx.Statement.Table == constants.PauseSnapshotTableName {
+			tx.AddError(errors.New("Error 1053: Server shutdown in progress"))
+		}
+	}))
+	require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:pause-retry-after-complete", func(tx *gorm.DB) {
+		if !failUpdates && tx.Error == nil && tx.Statement.Table == constants.PauseSnapshotTableName {
+			failPostCompleteRead = true
+		}
+	}))
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:pause-retry-no-reload", func(tx *gorm.DB) {
+		if failPostCompleteRead && tx.Statement.Table == constants.PauseSnapshotTableName {
+			tx.AddError(errors.New("transient read failure after complete"))
+		}
+	}))
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(localcache.GetNodesByIp, func(string) (*node.Node, bool) { return nil, false })
+	patches.ApplyFunc(localcache.GetNode, func(id string) (*node.Node, bool) {
+		return &node.Node{InsID: id, IP: "127.0.0.1", Healthy: true}, true
+	})
+	patches.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
+		s := lifecycleSpec()
+		s.Backend = "xfs"
+		return s, nil
+	})
+	patches.ApplyFunc(releasePausedSandboxRoute, func(context.Context, string, string, string) {})
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+	updateCalls := 0
+	var snapID string
+	patches.ApplyFunc(cubelet.UpdateWithTimeout, func(_ context.Context, _ string, req *cubebox.UpdateCubeSandboxRequest, _ time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+		updateCalls++
+		snapID = req.Annotations[constants.CubeAnnotationPauseSnapshotID]
+		return &cubebox.UpdateCubeSandboxResponse{Ret: &ec.Ret{RetCode: ec.ErrorCode_Success}}, nil
+	})
+	patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+		return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+			Id:         "sb",
+			Labels:     map[string]string{constants.CubeAnnotationPauseSnapshotID: snapID},
+			Containers: []*cubebox.Container{{Id: "sb", State: cubebox.ContainerState_CONTAINER_PAUSED}},
+		}}}, nil
+	})
+
+	req := &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}
+	first := pauseSandbox(context.Background(), req, "node", "127.0.0.1")
+	require.Equal(t, int(errorcode.ErrorCode_DBError), first.Ret.RetCode)
+	require.Empty(t, p.Events(), "DB failure on first pause must not publish paused")
+	rec, err := pausesnap.GetBySandbox(context.Background(), "sb")
+	require.NoError(t, err)
+	require.Equal(t, pausesnap.StatusCreating, rec.Status)
+
+	failUpdates = false
+	second := pauseSandbox(context.Background(), req, "node", "127.0.0.1")
+	require.Equal(t, int(errorcode.ErrorCode_Success), second.Ret.RetCode)
+	require.Equal(t, 1, updateCalls, "retrying pause must reconcile without a second Update RPC")
+	readLifecycleEvent(t, p, webhook.TypePaused)
+	failPostCompleteRead = false
+	rec, err = pausesnap.GetBySandbox(context.Background(), "sb")
+	require.NoError(t, err)
+	require.Equal(t, pausesnap.StatusReady, rec.Status)
+
+	third := pauseSandbox(context.Background(), req, "node", "127.0.0.1")
+	require.NotEqual(t, int(errorcode.ErrorCode_Success), third.Ret.RetCode)
+	require.Empty(t, p.Events(), "duplicate pause after READY must not re-publish paused")
 }
 
 func TestDisabledRuntimeSkipsLifecycleProducerPreparation(t *testing.T) {

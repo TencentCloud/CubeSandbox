@@ -128,9 +128,11 @@ type ConnectOptions struct {
 // either SDK works unchanged. CreateOptions keeps the flag as a sibling of
 // Network because E2B's create draws the same line.
 //
-// The whole struct is the desired state, not a patch: a zero-valued field is
-// cleared rather than left as it was. AllowInternetAccess is presence-based —
-// nil is not the same as pointing at true.
+// The whole struct is the desired state, not a patch: a zero-valued egress field
+// is cleared rather than left as it was. AllowInternetAccess is presence-based —
+// nil is not the same as pointing at true. The embedded NetworkOptions fields
+// AllowPublicTraffic and MaskRequestHost are create-only and ignored here;
+// their create-time values stay unchanged.
 type UpdateNetworkOptions struct {
 	NetworkOptions
 	// AllowInternetAccess gates traffic outside the allow list; nil leaves the
@@ -224,6 +226,10 @@ type Result struct {
 	JavaScript   string         `json:"javascript,omitempty"`
 	IsMainResult bool           `json:"is_main_result,omitempty"`
 	Extra        map[string]any `json:"extra,omitempty"`
+	// Data and Chart preserve the raw JSON values independently of JSONData.
+	// Missing fields are nil. An explicit JSON null contains the bytes "null".
+	Data  json.RawMessage `json:"data,omitempty"`
+	Chart json.RawMessage `json:"chart,omitempty"`
 }
 
 // UnmarshalJSON reads application/json output from "json", the key the code
@@ -256,7 +262,9 @@ type Execution struct {
 }
 
 type OutputMessage struct {
-	Text      string
+	Text string
+	// Timestamp preserves the server's string value or the original text of a
+	// JSON number. Missing, null, or unsupported values yield an empty string.
 	Timestamp string
 	IsStderr  bool
 }

@@ -29,12 +29,17 @@ pub const ARTIFACT_FILE_NAME: &str = "capabilities.json";
 pub const CAP_UPDATE_SNAPSHOT_CAPTURE: &str = "update.snapshot_capture";
 /// `SnapshotCapture` with `snapshot_mode=fs-only`: rootfs only, guest still running.
 pub const CAP_UPDATE_SNAPSHOT_CAPTURE_FS_ONLY: &str = "update.snapshot_capture.fs_only";
+/// ShimExt `SnapshotPause` / `Snapshot` / `SnapshotResume`: fork-based snapshot RPCs.
+pub const CAP_EXT_SNAPSHOT_FORK: &str = "ext.snapshot_fork";
 /// `CheckPauseAllowed`: open-exec preflight, without freezing.
 pub const CAP_UPDATE_CHECK_PAUSE_ALLOWED: &str = "update.check_pause_allowed";
 /// `RollbackSnapshot`: in-place restore to a previously taken snapshot.
 pub const CAP_UPDATE_ROLLBACK_SNAPSHOT: &str = "update.rollback_snapshot";
 /// `PauseToSnapshot`: pause into a Cubelet-provided destination.
 pub const CAP_UPDATE_PAUSE_TO_SNAPSHOT: &str = "update.pause_to_snapshot";
+/// `PauseToSnapshot` with `keep_vm=true`: leave the VM paused and alive until
+/// Cubelet deletes (success) or resumes it (post-freeze failure).
+pub const CAP_UPDATE_PAUSE_TO_SNAPSHOT_KEEP_VM: &str = "update.pause_to_snapshot.keep_vm";
 /// Failures carry a stable `code: message` prefix.
 pub const CAP_ERRORS_CODED: &str = "errors.coded";
 /// Hotplug one virtiofs volume into a running sandbox.
@@ -48,6 +53,8 @@ pub const CAP_ROOTFS_RESIZE: &str = "rootfs.resize";
 pub const ERR_UNKNOWN_ACTION: &str = "shim_error_unknown_action";
 /// Pause (or rollback) refused because exec sessions are still open.
 pub const ERR_PAUSE_BUSY: &str = "shim_error_pause_busy";
+/// PauseToSnapshot failed after freezing and rolled the guest back to running.
+pub const ERR_PAUSE_ROLLED_BACK: &str = "shim_error_pause_rolled_back";
 /// Hotplug request fields are not usable.
 pub const ERR_HOTPLUG_INVALID_ARGUMENT: &str = "shim_error_hotplug_invalid_argument";
 /// The sandbox is not running, so it cannot take a hotplug.
@@ -74,9 +81,11 @@ pub const MSG_PAUSE_BUSY: &str = "sandbox pause forbidding, terminate exec tasks
 pub const STATIC_CAPABILITIES: &[(&str, u32)] = &[
     (CAP_UPDATE_SNAPSHOT_CAPTURE, 1),
     (CAP_UPDATE_SNAPSHOT_CAPTURE_FS_ONLY, 1),
+    (CAP_EXT_SNAPSHOT_FORK, 1),
     (CAP_UPDATE_CHECK_PAUSE_ALLOWED, 1),
     (CAP_UPDATE_ROLLBACK_SNAPSHOT, 1),
     (CAP_UPDATE_PAUSE_TO_SNAPSHOT, 1),
+    (CAP_UPDATE_PAUSE_TO_SNAPSHOT_KEEP_VM, 1),
     (CAP_ERRORS_CODED, 1),
     (CAP_EXT_HOTPLUG_VIRTIOFS, 1),
     (CAP_ROOTFS_RESIZE, 1),
@@ -102,10 +111,16 @@ pub const UPDATE_ACTIONS: &[(&str, &str)] = &[
 
 /// Capabilities that refine an action rather than naming one: a shim can
 /// implement `SnapshotCapture` without implementing `fs-only`.
-pub const UPDATE_ACTION_REFINEMENTS: &[(&str, &str)] = &[(
-    CAP_UPDATE_SNAPSHOT_CAPTURE_FS_ONLY,
-    CAP_UPDATE_SNAPSHOT_CAPTURE,
-)];
+pub const UPDATE_ACTION_REFINEMENTS: &[(&str, &str)] = &[
+    (
+        CAP_UPDATE_SNAPSHOT_CAPTURE_FS_ONLY,
+        CAP_UPDATE_SNAPSHOT_CAPTURE,
+    ),
+    (
+        CAP_UPDATE_PAUSE_TO_SNAPSHOT_KEEP_VM,
+        CAP_UPDATE_PAUSE_TO_SNAPSHOT,
+    ),
+];
 
 // ── document ─────────────────────────────────────────────────────────────────
 
@@ -155,6 +170,12 @@ pub fn coded_unknown_action(action: &str) -> String {
 /// The coded prefix plus the pre-capability pause message, unchanged.
 pub fn coded_pause_busy() -> String {
     format!("{ERR_PAUSE_BUSY}: {MSG_PAUSE_BUSY}")
+}
+
+/// A keep-vm PauseToSnapshot failed after freezing the guest and resumed the
+/// VM before returning. The sandbox is still running and Pause is retryable.
+pub fn coded_pause_rolled_back(message: impl std::fmt::Display) -> String {
+    format!("{ERR_PAUSE_ROLLED_BACK}: {message}")
 }
 
 /// True when `message` carries the coded pause-busy prefix.
@@ -229,6 +250,7 @@ mod tests {
             assert!(!name.is_empty() && name.is_ascii(), "{name} must be ascii");
         }
         assert_eq!(declared(CAP_ROOTFS_RESIZE), Some(1));
+        assert_eq!(declared(CAP_EXT_SNAPSHOT_FORK), Some(1));
     }
 
     #[test]

@@ -543,7 +543,7 @@ pub struct NewSandbox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 
-    /// Never, OnFailure or Always. Omitted means Never.
+    /// Never, OnFailure or Always. Omitted defaults to OnFailure.
     #[serde(
         rename = "restartPolicy",
         alias = "restart_policy",
@@ -561,7 +561,8 @@ pub struct NewSandbox {
     )]
     pub restart_backoff: Option<RestartBackoff>,
 
-    /// Runtime health check applied to the sandbox. Times are seconds.
+    /// Optional runtime health check applied to the sandbox. Times are seconds.
+    /// Omitted means no liveness probe.
     #[serde(
         rename = "livenessProbe",
         alias = "liveness_probe",
@@ -1324,8 +1325,9 @@ fn default_log_limit() -> i32 {
 
 /// Request body for PUT /sandboxes/{id}/network.
 ///
-/// The body is the complete desired egress policy, not a patch: any field left
-/// out clears what the sandbox currently has.
+/// The body is the complete desired egress policy, not a patch: any egress
+/// field left out clears what the sandbox currently has (see the create-only
+/// inbound exception below).
 ///
 /// The policy fields sit at the top level rather than under `network`, matching
 /// E2B's update endpoint so a client written against either SDK reaches the same
@@ -1344,6 +1346,11 @@ fn default_log_limit() -> i32 {
 /// Failing the request is the only outcome that cannot be mistaken for success.
 /// E2B's own update body carries only `allowOut`, `denyOut`, `rules` and
 /// `allowInternetAccess`, all accepted here, so strictness costs no compatibility.
+/// The two CubeSandbox extensions below are accepted for compatibility with
+/// existing clients, but their values are ignored: inbound access is create-only
+/// and the stored spec keeps its create-time values. `maskRequestHost` is still
+/// validated on update, so an invalid value returns 400. A body carrying only
+/// these extensions is an empty egress policy and clears the egress rules.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSandboxNetworkRequest {
@@ -1476,8 +1483,37 @@ fn validate_connect_timeout_value(timeout: i32) -> Result<(), validator::Validat
 /// Request body for POST /sandboxes/{id}/refreshes
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct RefreshRequest {
-    #[validate(range(min = 0, max = 3600))]
+    #[validate(custom(function = "validate_refresh_duration"))]
+    #[schema(minimum = 1)]
     pub duration: Option<i32>,
+}
+
+/// Refresh extends the idle window by `duration` seconds, so the value must be
+/// positive. Zero means "extend by nothing", which CubeMaster rejects with
+/// `MasterParamsError`, so rejecting it here only saves the round trip and
+/// still answers 400.
+///
+/// An omitted duration is not covered: `custom` validators are wrapped in
+/// `if let Some(..)`, so `None` never reaches this function. The handler turns
+/// it into 0 and CubeMaster rejects that instead, so the caller gets the same
+/// 400 one hop later. Rejecting `None` at the edge would need a `required`
+/// rule, which would also change what an omitted duration means - left alone
+/// deliberately.
+///
+/// There is deliberately no upper bound. CubeMaster accepts any positive
+/// duration - `Refresh` only checks `Duration <= 0` - and `SetTimeoutRequest`,
+/// which CubeMaster documents as semantically identical, has no upper bound
+/// either. An earlier `range(min = 0, max = 3600)` annotation was never
+/// enforced because this handler did not validate at all; turning it on as-is
+/// would have started rejecting durations that used to succeed.
+fn validate_refresh_duration(duration: i32) -> Result<(), validator::ValidationError> {
+    if duration > 0 {
+        Ok(())
+    } else {
+        Err(validator::ValidationError::new(
+            "refresh_duration_must_be_positive",
+        ))
+    }
 }
 
 // ─── Sandbox — list query ──────────────────────────────────────────────────
@@ -1511,7 +1547,20 @@ pub struct ListSandboxesV2Query {
     /// `pausing` is a Cube-native state: asking for it returns `pausing`; otherwise a pausing sandbox reads `paused`.
     /// Defaults to running and paused sandboxes; any unrecognised or empty value is a 400.
     pub state: Option<String>,
+    /// Sort direction by start time (`startedAt`) across the full filtered set before pagination: `asc` or `desc`.
+    /// Omitting `order` (or passing an empty value) preserves the legacy `sandboxID`-ascending order. Any other value is a 400.
+    pub order: Option<String>,
+    /// RFC 3339 timestamp; keeps sandboxes started at or after this instant (`startedAt >= startedAfter`).
+    /// An empty value is treated as omitted; malformed timestamps return 400.
+    #[serde(rename = "startedAfter", alias = "started_after")]
+    pub started_after: Option<String>,
+    /// Filter sandboxes by template ID or template alias (exact match).
+    /// Sandboxes created without a template alias have no `alias` field and can only be matched by `templateID`.
+    /// An empty value is treated as omitted.
+    pub template: Option<String>,
     /// Continuation cursor from the previous response's `x-next-token` header.
+    /// Must be replayed with the same `order` and filter parameters (`state`, `metadata`, `template`, `startedAfter`);
+    /// a mismatched `order` returns 400 and changing filters mid-pagination can cause duplicates or skipped items.
     #[serde(rename = "nextToken")]
     pub next_token: Option<String>,
     #[serde(default = "default_page_limit")]
@@ -1755,6 +1804,24 @@ mod tests {
         let (internet, net) = update_parts("{}").expect("valid body");
         assert!(internet.is_none());
         assert!(net.is_none());
+    }
+
+    #[test]
+    fn update_network_still_accepts_create_only_inbound_extensions() {
+        // Compatibility: existing CubeSandbox clients may still send these
+        // fields. They must deserialize rather than fail deny_unknown_fields;
+        // CubeMaster ignores the values and keeps the create-time spec.
+        let (_, net) = update_parts(
+            r#"{"denyOut": ["203.0.113.7/32"], "allowPublicTraffic": false, "maskRequestHost": "localhost:${PORT}"}"#,
+        )
+        .expect("create-only extensions remain accepted");
+        let net = net.expect("policy");
+        assert_eq!(net.allow_public_traffic, Some(false));
+        assert_eq!(net.mask_request_host.as_deref(), Some("localhost:${PORT}"));
+        assert_eq!(
+            net.deny_out.as_deref(),
+            Some(&["203.0.113.7/32".to_string()][..])
+        );
     }
 
     #[test]

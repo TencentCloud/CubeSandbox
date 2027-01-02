@@ -365,6 +365,15 @@ def _verify_memory_daemon(sb: Sandbox, expected_pid: int, *, timeout: int = 30) 
     assert out.strip() == "ok", f"daemon checksum verification failed: {out!r}"
 
 
+def _resize_fixture_identity(worker: str | None = None) -> tuple[str, dict[str, str]]:
+    """Return a worker-scoped build name and env tag for module fixture isolation."""
+    worker = worker or os.environ.get("PYTEST_XDIST_WORKER") or "serial"
+    return (
+        f"e2e-resize-{worker}-{uuid.uuid4().hex[:8]}",
+        {"SDK_E2E_RESIZE_FIXTURE_WORKER": worker},
+    )
+
+
 @pytest.fixture(scope="module")
 def resize_template_id(request, sdk_e2e_config):
     """Build (or reuse) a single 2C/1G -> 8C/4G template for the module."""
@@ -381,7 +390,11 @@ def resize_template_id(request, sdk_e2e_config):
         return
 
     image = os.environ.get("CUBE_TEMPLATE_E2E_IMAGE") or DEFAULT_IMAGE
-    name = f"e2e-resize-{uuid.uuid4().hex[:8]}"
+    # A module-scoped fixture is instantiated once per xdist worker. Tag both
+    # the template name and container env with the worker ID so each worker's
+    # template definition and request stay distinct and traceable while keeping
+    # module reuse within that worker (and sharing the base rootfs artifact).
+    name, worker_env = _resize_fixture_identity()
     created_id = None
     try:
         with template_build_slot(label="dynamic_resize_template"):
@@ -400,6 +413,7 @@ def resize_template_id(request, sdk_e2e_config):
                     memory_mb=BOOT_MEMORY_MB,
                     max_cpu_count=MAX_CPU_MCORES,
                     max_memory_mb=MAX_MEMORY_MB,
+                    envs=worker_env,
                     config=cfg,
                 )
             except ApiError as exc:

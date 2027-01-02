@@ -4,6 +4,7 @@
 //
 pub use net_util::MacAddr;
 
+use block_util::ImageType;
 use serde::{Deserialize, Serialize};
 use std::{net::Ipv4Addr, path::PathBuf};
 use virtio_devices::fs::BackendFsConfig;
@@ -241,6 +242,8 @@ pub struct DiskConfig {
     pub disable_io_uring: bool,
     #[serde(default)]
     pub pci_segment: u16,
+    #[serde(default)]
+    pub image_type: ImageType,
 }
 
 pub const DEFAULT_DISK_NUM_QUEUES: usize = 1;
@@ -270,6 +273,7 @@ impl Default for DiskConfig {
             disable_io_uring: false,
             rate_limiter_config: None,
             pci_segment: 0,
+            image_type: ImageType::Unknown,
         }
     }
 }

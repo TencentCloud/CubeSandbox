@@ -7,6 +7,8 @@ This guide explains how to deploy CubeSandbox in a **hybrid topology**: the **co
 ::: tip Why Choose Hybrid Deployment?
 - **Cloud-native control plane operations**: `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, and `cube-webui` run on Kubernetes, giving you multi-replica high availability, rolling upgrades, self-healing, observability, and standard Ingress / LoadBalancer integration out of the box.
 - **Zero Kubernetes coupling on the data plane**: Compute nodes run directly on physical machines or VMs without deploying privileged `cube-node` StatefulSets into Kubernetes. This avoids `hostNetwork` conflicts with CNI plugins (such as Cilium eBPF) or Pod Security Admission policies, and protects running sandboxes from kubelet eviction or Pod recreation.
+
+If you prefer simpler label-based deployment, see the [Production Deployment Selection Guide](./deployment-selection.md) and [Kubernetes Deployment](./kubernetes/).
 :::
 
 ::: warning Production Security Notice
@@ -48,7 +50,7 @@ Each physical machine or VM serving as a compute node must satisfy:
 - **Hardware specs**: Minimum **4 vCPU, 8 GiB RAM**, >= 50 GB system disk; for production, **16 vCPU, 32 GiB+ RAM** with a dedicated data disk is recommended.
 - **Filesystem (mandatory)**: `/data/cubelet` **must** be on an **XFS** filesystem (`df -T /data/cubelet` reports `xfs`). Otherwise `install-compute.sh` fails fast during preflight. For production, format and mount a dedicated data disk as XFS at `/data/cubelet`.
 - **Container runtime (mandatory)**: **Docker** installed and running (**Snap Docker is not supported** and rejected by preflight). Even though compute nodes run MicroVMs rather than Docker containers for sandboxes, `cube-egress` runs as a host-network Docker container.
-- **Kernel, cgroup & privileges**: Linux kernel **>= 5.4** (`uname -r`), cgroup v2 must have the `cpu` controller enabled (or use cgroup v1), and installation requires **root** privileges.
+- **Kernel, cgroup & privileges**: Linux kernel **>= 5.4** (`uname -r`), cgroup v2 must have the `cpu` controller enabled (or use cgroup v1), and installation requires **root** privileges. CubeEgress requires the compute-node kernel to be **>= 5.4.259**. See [Egress Proxy · Host kernel](./security-proxy.md#host-kernel).
 - **Version parity**: Use the **same release version** of the one-click bundle (`cube-sandbox-one-click-<version>-<arch>.tar.gz`) as the Helm Chart component images.
 
 ### 2.3 Network Connectivity & Port Matrix
@@ -1143,6 +1145,7 @@ sudo ./install-compute.sh --mode=upgrade --yes
 ```
 
 - Before modifying anything, the installer snapshots your previous config to `/usr/local/services/cubetoolbox/.backup/upgrade-<timestamp>/`.
+- `Cubelet/config/config.toml` is replaced from the new package rather than merged. If it was modified after installation, the upgrade pauses to avoid silently overwriting it; review the printed `diff` command, re-run with `ONE_CLICK_CONFIRM_CONFIG_RESET=1` to proceed, then re-apply any custom edits from `config-changes.diff` in the backup directory. See [one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#upgrading-and-component-config-files).
 
 3. **Verify the upgraded node** (on the host):
 
@@ -1307,7 +1310,7 @@ When to use: **New and old versions are incompatible, the cluster is small (e.g.
 2. **Nodes where observability Collector was added separately**: Add `ONE_CLICK_ENABLE_OBSERVABILITY=1` and your metrics/logs endpoints to `.env` before upgrading, or the installer will see the default `0` and uninstall `cube-sandbox-otelcol.service`.
 3. **Do not rely on command-line env vars alone for PVM nodes**: Persist `CUBE_PVM_ENABLE=1` in `.env` (or keep it in `.one-click.env`) so it is not overridden by `.env` defaults.
 4. **Run `tpl redo` before `node unisolate`**: Unisolating a node without pre-warmed templates can cause scheduling misses under `template_locality` or first-create timeouts.
-5. **Safe config recovery**: Every `--mode=upgrade` run saves a full config backup and `env-diff.txt` under `/usr/local/services/cubetoolbox/.backup/upgrade-<timestamp>/`.
+5. **Safe config recovery**: Every `--mode=upgrade` run saves a config snapshot, `env-diff.txt`, and `config-changes.diff` (for local `Cubelet/config/config.toml` edits) under `/usr/local/services/cubetoolbox/.backup/upgrade-<timestamp>/`, so you can review or restore customizations after upgrading.
 
 ---
 

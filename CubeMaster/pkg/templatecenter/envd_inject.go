@@ -8,11 +8,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
-	"path/filepath"
+	"path"
+	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/guestfs"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 )
@@ -21,6 +25,18 @@ const (
 	envdInjectionFileMode = 0o755
 	envdInjectionDirMode  = 0o755
 )
+
+// ErrEnvdInjectImage marks an envd injection failure caused by the image rootfs
+// layout (leaf symlink or non-regular file at the inject path, non-directory
+// parent component, symlink loop, or path resolving to /). Rebuilding the same
+// image cannot succeed.
+var ErrEnvdInjectImage = errors.New("envd-inject: image rootfs layout")
+
+// IsEnvdInjectImageError reports whether err from InjectEnvdPayloadIntoRootfs
+// depends only on the image content.
+func IsEnvdInjectImageError(err error) bool {
+	return errors.Is(err, ErrEnvdInjectImage) || guestfs.IsImageLayoutError(err)
+}
 
 func ShouldInjectEnvdIntoTemplate(req *types.CreateTemplateFromImageReq) bool {
 	if req == nil || req.ContainerOverrides == nil || req.ContainerOverrides.Annotations == nil {
@@ -71,18 +87,64 @@ func InjectEnvdPayloadIntoRootfs(ctx context.Context, rootfsDir string, payload 
 	return injectEnvdPayloadIntoRootfs(ctx, rootfsDir, payload)
 }
 
+func wrapEnvdImageErr(op string, err error) error {
+	if guestfs.IsImageLayoutError(err) {
+		return fmt.Errorf("%w: %s: %w", ErrEnvdInjectImage, op, err)
+	}
+	return fmt.Errorf("envd-inject: %s: %w", op, err)
+}
+
 func injectEnvdPayloadIntoRootfs(ctx context.Context, rootfsDir string, payload *EnvdInjectionPayload) (string, error) {
 	if payload == nil {
 		return "", nil
 	}
-	dstDir := filepath.Join(rootfsDir, filepath.Dir(constants.CubeEnvdInImagePath))
-	if err := os.MkdirAll(dstDir, envdInjectionDirMode); err != nil {
-		return "", fmt.Errorf("envd-inject: mkdir %q: %w", dstDir, err)
+	if rootfsDir == "" {
+		return "", fmt.Errorf("envd-inject: rootfsDir is empty")
 	}
-	dstPath := filepath.Join(rootfsDir, constants.CubeEnvdInImagePath)
-	if err := os.WriteFile(dstPath, payload.Data, envdInjectionFileMode); err != nil {
-		_ = os.Remove(dstPath)
-		return "", fmt.Errorf("envd-inject: write %q: %w", dstPath, err)
+	root, err := guestfs.Open(rootfsDir)
+	if err != nil {
+		return "", fmt.Errorf("envd-inject: open rootfs %q: %w", rootfsDir, err)
+	}
+	defer root.Close()
+
+	rel := strings.TrimPrefix(constants.CubeEnvdInImagePath, "/")
+	parent, leaf := path.Split(rel)
+	parent = strings.TrimSuffix(parent, "/")
+
+	resolvedParent := ""
+	if parent != "" {
+		var parentInfo fs.FileInfo
+		resolvedParent, parentInfo, err = root.Resolve(parent)
+		if err != nil {
+			return "", wrapEnvdImageErr("resolve parent", err)
+		}
+		if parentInfo != nil && !parentInfo.IsDir() {
+			return "", fmt.Errorf("%w: %q is not a directory", ErrEnvdInjectImage, resolvedParent)
+		}
+		if parentInfo == nil {
+			if err := root.MkdirAll(resolvedParent, envdInjectionDirMode); err != nil {
+				return "", wrapEnvdImageErr(fmt.Sprintf("mkdir %q", resolvedParent), err)
+			}
+		}
+	}
+
+	dst := leaf
+	if resolvedParent != "" {
+		dst = resolvedParent + "/" + leaf
+	}
+	if info, statErr := root.Lstat(dst); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: refusing symlink at %s", ErrEnvdInjectImage, constants.CubeEnvdInImagePath)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("%w: %s is not a regular file", ErrEnvdInjectImage, constants.CubeEnvdInImagePath)
+		}
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		return "", wrapEnvdImageErr(fmt.Sprintf("stat %q", dst), statErr)
+	}
+
+	if err := root.WriteFileAtomic(dst, "envd-inject", payload.Data, envdInjectionFileMode); err != nil {
+		return "", wrapEnvdImageErr(fmt.Sprintf("write %q", dst), err)
 	}
 	log.G(ctx).Infof("envd-inject: wrote uploaded envd -> rootfs%s sha256=%s", constants.CubeEnvdInImagePath, payload.SHA256)
 	return payload.SHA256, nil

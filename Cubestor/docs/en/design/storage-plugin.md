@@ -8,7 +8,7 @@ The local layer is always a local file. The shared baseline can be backed by thr
 
 Volume format, block-map semantics, publish ordering, and reclaim policy stay inside Cubestor itself so they never diverge across implementations. The shared store layer moves bytes by offset and handles create, remove, resize, sync, and locking while Cubestor parses volume headers, virtual sizes, and maps.
 
-Related docs: [volume-format.md](volume-format.md), [overlay-backend.md](overlay-backend.md), [control-plane.md](control-plane.md), [data-plane.md](data-plane.md), [reclaim-and-fallback.md](reclaim-and-fallback.md), [configuration.md](../operations/configuration.md).
+Related docs: [volume-format.md](volume-format.md), [overlay-backend.md](overlay-backend.md), [control-plane.md](control-plane.md), [data-plane.md](data-plane.md), [reclaim](reclaim.md), [configuration.md](../operations/configuration.md).
 
 ## Three implementations
 
@@ -41,7 +41,7 @@ Data operations are fixed at ABI v1. One plugin is loaded per process. Version a
 A plugin must implement:
 
 - Initialization from a config string and teardown on unload (re-initializing before unload returns `EBUSY`).
-- Capability reporting (whether fallback writes to the shared baseline are permitted under local disk pressure).
+- Capability reporting (`capabilities` in ABI v1). No capability is required to keep device writes local.
 - Volume enumeration (`list_volumes`); Cubestor does not scan the plugin config string as a directory.
 - Opening and closing volumes by name (read-only or read-write).
 - Full `read_at` / `write_at` by byte offset.
@@ -79,7 +79,7 @@ Create staging names under the reserved `.import.` prefix, omit them from listin
 
 Directory and `.so` backends lock the underlying file; gRPC locks the file on the server side for the duration of the operation.
 
-Data-path reads, writes, cache fills, and fallback writes do not take the shared volume lock. Expected lifecycle: one writer publishes the baseline, then many nodes read it.
+Device reads, local writes, and cache fills do not take the shared volume lock. Only the control plane writes to shared storage: one writer publishes the baseline, then many nodes read it.
 
 Among CLI commands, `info`, `check`, `list`, `diff`, `export`, `prepare`, and `reclaim` do not take the shared exclusive lock. `create`, `clone`, offline `sync`, and `delete` acquire it per volume. When the local file is already locked by a running daemon, `sync` runs online without locking the shared volume (the daemon itself blocks reclaim).
 

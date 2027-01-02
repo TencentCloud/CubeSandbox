@@ -122,7 +122,7 @@ var (
 	defaultPoolTriggerIntervalInMs = 1000
 	defaultWarningPercent          = 100
 	defaultFormatSize              = "1Gi"
-	defaultCmdTimeout              = 3 * time.Second
+	defaultCmdTimeout              = 30 * time.Second
 
 	unifiedStorageSize        = resource.MustParse(defaultFormatSize)
 	otherFormatSize           = "othersv2"
@@ -278,6 +278,36 @@ func (l *local) resolveDynamicVolumePaths(ctx context.Context, info *StorageInfo
 			return fmt.Errorf("resolve %s volume %s: empty device path", backend, volume.VolumeName)
 		}
 		volume.FilePath = path
+	}
+	return nil
+}
+
+// ensureRetainedVolumes rebuilds ephemeral kernel mounts (plugin volumes and
+// host_dir_volumes) when a sandbox restarts with retained storage.
+func (l *local) ensureRetainedVolumes(ctx context.Context, opts *workflow.CreateContext, info *StorageInfo) error {
+	if info == nil || (len(info.PluginVolumeBackendInfos) == 0 && !hasHostDirVolumes(opts.ReqInfo)) {
+		return nil
+	}
+	sandboxID := opts.SandboxID
+	if sandboxID == "" {
+		sandboxID = info.SandboxID
+	}
+	staleFuseBinds, err := resetSandboxHostDirBinds(sandboxID)
+	if err != nil {
+		return fmt.Errorf("reset hostdir binds for %s: %w", sandboxID, err)
+	}
+	pvDirty, err := l.ensureRetainedPluginVolumes(ctx, opts, info, staleFuseBinds)
+	if err != nil {
+		return err
+	}
+	hdDirty, err := l.ensureRetainedHostDirVolumes(ctx, opts, info)
+	if err != nil {
+		return err
+	}
+	if pvDirty || hdDirty {
+		if err := l.writeBackendFileInfo(ctx, sandboxID, info); err != nil {
+			return fmt.Errorf("persist refreshed volume info for %s: %w", sandboxID, err)
+		}
 	}
 	return nil
 }
@@ -788,9 +818,14 @@ func (l *local) Init(ctx context.Context, opts *workflow.InitInfo) error {
 			switch {
 			case err == nil:
 				// InitHost resets the node to zero live sandboxes; do not consult
-				// cubeboxAPI so pre-reset rows can never create ghost memory refs.
+				// cubeboxAPI so pre-reset rows can never create ghost refs.
 				// Any surviving tmpfs attachments still load and drain via TTL.
 				if err := l.initCubestorMemoryFor(cubestor, false); err != nil {
+					_ = cubestor.Close(context.Background())
+					l.cubestorManager = nil
+					return err
+				}
+				if err := l.initCubestorImageFor(cubestor, false); err != nil {
 					_ = cubestor.Close(context.Background())
 					l.cubestorManager = nil
 					return err
@@ -922,6 +957,12 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (retEr
 		// before cube.disk is emitted. An empty path becomes a virtio-block of ""
 		// and the VM fails to boot.
 		if err := l.resolveDynamicVolumePaths(ctx, info); err != nil {
+			return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "restart storage %s: %v", opts.SandboxID, err)
+		}
+		// Host mounts (FUSE/NFS/bind) are ephemeral kernel state: rebuild them
+		// idempotently so a host reboot or dead FUSE daemon never boots a VM
+		// against an empty virtiofs bind directory.
+		if err := l.ensureRetainedVolumes(ctx, opts, info); err != nil {
 			return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "restart storage %s: %v", opts.SandboxID, err)
 		}
 		opts.StorageInfo = info
@@ -1779,6 +1820,7 @@ func (l *local) Destroy(ctx context.Context, opts *workflow.DestroyContext) (err
 	}
 	if hybrid, ok := l.cubestorManager.(*HybridStore); ok {
 		hybrid.releaseSandboxMemory(opts.SandboxID, "")
+		hybrid.releaseSandboxImage(opts.SandboxID)
 	}
 	if workflow.RetainFor(opts).Storage {
 		// The guest crashed without unmounting. Repair the retained ext4 and

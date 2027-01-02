@@ -11,6 +11,7 @@
 #[macro_use]
 extern crate log;
 
+mod aligned_operation;
 pub mod async_io;
 pub mod fixed_vhd_async;
 pub mod fixed_vhd_sync;
@@ -23,14 +24,15 @@ pub mod vhdx_sync;
 use crate::async_io::{AsyncIo, AsyncIoError, AsyncIoResult};
 use io_uring::{opcode, IoUring, Probe};
 use serde::{Deserialize, Serialize};
-use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cmp;
 use std::convert::TryInto;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
 use std::os::linux::fs::MetadataExt;
 use std::path::Path;
 use std::result;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::MutexGuard;
 use thiserror::Error;
@@ -189,14 +191,7 @@ fn sector<B: Bitmap + 'static>(
     mem.read_obj(addr).map_err(Error::GuestMemory)
 }
 
-#[derive(Debug)]
-pub struct AlignedOperation {
-    origin_ptr: u64,
-    aligned_ptr: u64,
-    size: usize,
-    data_offset: usize,
-    layout: Layout,
-}
+pub use crate::aligned_operation::AlignedOperation;
 
 #[derive(Debug)]
 pub struct Request {
@@ -395,33 +390,23 @@ impl Request {
             // created with the correct alignment, and a copy from/to the
             // origin buffer is performed, depending on the type of operation.
             let iov_base = if (origin_ptr.as_ptr() as u64) % SECTOR_SIZE != 0 {
-                let layout =
-                    Layout::from_size_align(*data_len as usize, SECTOR_SIZE as usize).unwrap();
-                // Safe because layout has non-zero size
-                let aligned_ptr = unsafe { alloc_zeroed(layout) };
-                if aligned_ptr.is_null() {
-                    return Err(ExecuteError::TemporaryBufferAllocation(
-                        io::Error::last_os_error(),
-                    ));
-                }
+                let mut aligned_op = AlignedOperation::new(
+                    *data_addr,
+                    *data_len as usize,
+                    data_offset,
+                    SECTOR_SIZE as usize,
+                )
+                .map_err(ExecuteError::TemporaryBufferAllocation)?;
 
                 // We need to perform the copy beforehand in case we're writing
                 // data out.
                 if request_type == RequestType::Out {
-                    // Safe because destination buffer has been allocated with
-                    // the proper size.
-                    unsafe { std::ptr::copy(origin_ptr.as_ptr(), aligned_ptr, *data_len as usize) };
+                    mem.read_slice(aligned_op.as_bytes_mut(), *data_addr)
+                        .map_err(ExecuteError::Read)?;
                 }
 
-                // Store both origin and aligned pointers for complete_async()
-                // to process them.
-                self.aligned_operations.push(AlignedOperation {
-                    origin_ptr: origin_ptr.as_ptr() as u64,
-                    aligned_ptr: aligned_ptr as u64,
-                    size: *data_len as usize,
-                    data_offset,
-                    layout,
-                });
+                let aligned_ptr = aligned_op.as_mut_ptr();
+                self.aligned_operations.push(aligned_op);
 
                 aligned_ptr as *mut libc::c_void
             } else {
@@ -478,34 +463,24 @@ impl Request {
         Ok(true)
     }
 
-    pub fn complete_async(&mut self, completed_data_bytes: usize) -> result::Result<(), Error> {
-        for aligned_operation in self.aligned_operations.drain(..) {
+    pub fn complete_async<B: Bitmap + 'static>(
+        &mut self,
+        mem: &vm_memory::GuestMemoryMmap<B>,
+        completed_data_bytes: usize,
+    ) -> result::Result<(), Error> {
+        for aligned_op in self.aligned_operations.drain(..) {
             // We need to perform the copy after the data has been read inside
             // the aligned buffer in case we're reading data in. A short read
             // only initialized the completed prefix, so do not copy beyond it.
             if self.request_type == RequestType::In {
                 let completed = completed_data_bytes
-                    .saturating_sub(aligned_operation.data_offset)
-                    .min(aligned_operation.size);
-                // Safe because both buffers are valid for `completed` bytes.
-                unsafe {
-                    std::ptr::copy(
-                        aligned_operation.aligned_ptr as *const u8,
-                        aligned_operation.origin_ptr as *mut u8,
-                        completed,
-                    )
-                };
+                    .saturating_sub(aligned_op.data_offset())
+                    .min(aligned_op.size());
+                if completed > 0 {
+                    mem.write_slice(&aligned_op.as_bytes()[..completed], aligned_op.data_addr())
+                        .map_err(Error::GuestMemory)?;
+                }
             }
-
-            // Free the temporary aligned buffer.
-            // Safe because aligned_ptr was allocated by alloc_zeroed with the same
-            // layout
-            unsafe {
-                dealloc(
-                    aligned_operation.aligned_ptr as *mut u8,
-                    aligned_operation.layout,
-                )
-            };
         }
 
         Ok(())
@@ -739,11 +714,46 @@ where
     fn file(&mut self) -> MutexGuard<F>;
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ImageType {
     FixedVhd,
     Qcow2,
     Raw,
     Vhdx,
+    #[default]
+    Unknown,
+}
+
+impl fmt::Display for ImageType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ImageType::FixedVhd => write!(f, "vhd"),
+            ImageType::Qcow2 => write!(f, "qcow2"),
+            ImageType::Raw => write!(f, "raw"),
+            ImageType::Vhdx => write!(f, "vhdx"),
+            ImageType::Unknown => write!(f, "unknown"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ImageTypeParseError {
+    InvalidValue(String),
+}
+
+impl FromStr for ImageType {
+    type Err = ImageTypeParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "vhd" | "fixedvhd" => Ok(ImageType::FixedVhd),
+            "qcow2" => Ok(ImageType::Qcow2),
+            "raw" => Ok(ImageType::Raw),
+            "vhdx" => Ok(ImageType::Vhdx),
+            "unknown" => Ok(ImageType::Unknown),
+            _ => Err(ImageTypeParseError::InvalidValue(s.to_string())),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -983,30 +993,22 @@ mod tests {
     #[test]
     fn complete_async_copies_only_completed_short_read_prefix() {
         use super::{AlignedOperation, Request, RequestType, SECTOR_SIZE};
-        use std::alloc::{alloc_zeroed, Layout};
-        use vm_memory::GuestAddress;
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
         // Two bounce buffers laid out consecutively in the request's data
         // stream (data_offset 0 and `size`).
         let size = SECTOR_SIZE as usize;
-        let layout = Layout::from_size_align(size, SECTOR_SIZE as usize).unwrap();
+        let mem: GuestMemoryMmap<()> =
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), size * 2)]).unwrap();
+        let addr0 = GuestAddress(0);
+        let addr1 = GuestAddress(size as u64);
 
         // Aligned (host bounce) buffers pre-filled with a stale sentinel to
         // model uninitialized host memory that must not leak into the guest.
-        // SAFETY: layout has non-zero size; both buffers are freed by
-        // complete_async() via dealloc with the same layout.
-        let aligned0 = unsafe { alloc_zeroed(layout) };
-        let aligned1 = unsafe { alloc_zeroed(layout) };
-        assert!(!aligned0.is_null() && !aligned1.is_null());
-        // SAFETY: both allocations are valid for `size` bytes.
-        unsafe {
-            std::ptr::write_bytes(aligned0, 0xab, size);
-            std::ptr::write_bytes(aligned1, 0xcd, size);
-        }
-
-        // Guest-visible destination buffers, initially zeroed.
-        let mut origin0 = vec![0u8; size];
-        let mut origin1 = vec![0u8; size];
+        let mut aligned0 = AlignedOperation::new(addr0, size, 0, SECTOR_SIZE as usize).unwrap();
+        let mut aligned1 = AlignedOperation::new(addr1, size, size, SECTOR_SIZE as usize).unwrap();
+        aligned0.as_bytes_mut().fill(0xab);
+        aligned1.as_bytes_mut().fill(0xcd);
 
         let mut request = Request {
             request_type: RequestType::In,
@@ -1014,27 +1016,17 @@ mod tests {
             data_descriptors: Vec::new(),
             status_addr: GuestAddress(0),
             writeback: true,
-            aligned_operations: vec![
-                AlignedOperation {
-                    origin_ptr: origin0.as_mut_ptr() as u64,
-                    aligned_ptr: aligned0 as u64,
-                    size,
-                    data_offset: 0,
-                    layout,
-                },
-                AlignedOperation {
-                    origin_ptr: origin1.as_mut_ptr() as u64,
-                    aligned_ptr: aligned1 as u64,
-                    size,
-                    data_offset: size,
-                    layout,
-                },
-            ],
+            aligned_operations: vec![aligned0, aligned1],
         };
 
         // Short read: the first buffer plus only 8 bytes of the second one
         // were actually read from the backend.
-        request.complete_async(size + 8).unwrap();
+        request.complete_async(&mem, size + 8).unwrap();
+
+        let mut origin0 = vec![0u8; size];
+        let mut origin1 = vec![0u8; size];
+        mem.read_slice(&mut origin0, addr0).unwrap();
+        mem.read_slice(&mut origin1, addr1).unwrap();
 
         // First buffer fully copied back.
         assert!(origin0.iter().all(|&b| b == 0xab));
@@ -1042,6 +1034,85 @@ mod tests {
         // stays zero so stale host bytes are never exposed to the guest.
         assert!(origin1[..8].iter().all(|&b| b == 0xcd));
         assert!(origin1[8..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn execute_async_unaligned_out_copies_via_bounce_buffer() {
+        use super::{AsyncIo, AsyncIoResult, Request, RequestType, SECTOR_SIZE};
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+        struct RecordingWriteAsyncIo {
+            notifier: EventFd,
+            captured: Vec<u8>,
+            iov_aligned: bool,
+        }
+
+        impl AsyncIo for RecordingWriteAsyncIo {
+            fn notifier(&self) -> &EventFd {
+                &self.notifier
+            }
+            fn read_vectored(
+                &mut self,
+                _offset: libc::off_t,
+                _iovecs: Vec<libc::iovec>,
+                _user_data: u64,
+            ) -> AsyncIoResult<()> {
+                unreachable!()
+            }
+            fn write_vectored(
+                &mut self,
+                _offset: libc::off_t,
+                iovecs: Vec<libc::iovec>,
+                _user_data: u64,
+            ) -> AsyncIoResult<()> {
+                assert_eq!(iovecs.len(), 1);
+                self.iov_aligned = (iovecs[0].iov_base as u64) % SECTOR_SIZE == 0;
+                // SAFETY: iovecs[0] points to the live AlignedOperation bounce buffer.
+                let slice = unsafe {
+                    std::slice::from_raw_parts(iovecs[0].iov_base as *const u8, iovecs[0].iov_len)
+                };
+                self.captured.extend_from_slice(slice);
+                Ok(())
+            }
+            fn fsync(&mut self, _user_data: Option<u64>) -> AsyncIoResult<()> {
+                unreachable!()
+            }
+            fn complete(&mut self) -> Vec<(u64, i32)> {
+                Vec::new()
+            }
+        }
+
+        let size = SECTOR_SIZE as usize;
+        let mem: GuestMemoryMmap<()> =
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), size * 2)]).unwrap();
+        // Deliberately unaligned guest address (not a multiple of SECTOR_SIZE).
+        let unaligned_addr = GuestAddress(13);
+        let payload = vec![0x5au8; size];
+        mem.write_slice(&payload, unaligned_addr).unwrap();
+
+        let mut disk = RecordingWriteAsyncIo {
+            notifier: EventFd::new(0).unwrap(),
+            captured: Vec::new(),
+            iov_aligned: false,
+        };
+        let mut request = Request {
+            request_type: RequestType::Out,
+            sector: 0,
+            data_descriptors: vec![(unaligned_addr, size as u32)],
+            status_addr: GuestAddress(0),
+            writeback: true,
+            aligned_operations: Vec::new(),
+        };
+
+        assert!(request
+            .execute_async(&mem, 16, &mut disk, b"serial", 1)
+            .unwrap());
+        assert!(disk.iov_aligned);
+        assert_eq!(disk.captured, payload);
+        assert_eq!(request.aligned_operations.len(), 1);
+
+        request.complete_async(&mem, size).unwrap();
+        assert!(request.aligned_operations.is_empty());
     }
 }
 

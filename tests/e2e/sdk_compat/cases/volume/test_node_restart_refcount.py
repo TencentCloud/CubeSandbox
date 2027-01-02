@@ -45,6 +45,7 @@ pytestmark = [
     pytest.mark.sdk_compat,
     pytest.mark.volume,
     pytest.mark.p2,
+    pytest.mark.exclusive_global_state,
     pytest.mark.requires_capability(VOLUME_PLUGIN),
 ]
 
@@ -64,9 +65,6 @@ STATE_BOOT_ID_PATH = os.path.join(
 def node(sdk_backend, sdk_e2e_config):
     if os.environ.get("SDK_E2E_NODE_RESTART", "").lower() not in ("1", "true", "yes"):
         pytest.skip("set SDK_E2E_NODE_RESTART=true to run cases that restart Cubelet")
-    if int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1")) > 1:
-        # Restarting Cubelet breaks whatever the other workers are running.
-        pytest.skip("node restart cases restart Cubelet; run them with -n 0 or -n 1")
     if sdk_backend != "cubesandbox":
         pytest.skip(
             f"node restart cases run on the cubesandbox backend, got {sdk_backend!r}"

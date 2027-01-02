@@ -29,9 +29,9 @@ use super::protocol::{negotiate_newstyle_with_max_io, set_socket_timeout};
 use crate::core::{Backend, Error, Frontend, Result};
 use crate::frontend::default_worker_threads;
 use crate::io_util::{
-    classify_accept_error, listen_backlog_for_queue, poll_readable_until, raise_listen_backlog,
-    should_log_rate_limited, wait_accept_backoff, AcceptErrorAction, BoundedQueue,
-    ACCEPT_QUEUE_CAPACITY, ACCEPT_WORKERS_MAX, ACCEPT_WORKERS_MIN,
+    classify_accept_error, listen_backlog_for_queue, poll_readable_until, poll_writable_until,
+    raise_listen_backlog, should_log_rate_limited, wait_accept_backoff, AcceptErrorAction,
+    BoundedQueue, ACCEPT_QUEUE_CAPACITY, ACCEPT_WORKERS_MAX, ACCEPT_WORKERS_MIN,
 };
 use crate::observe;
 
@@ -188,6 +188,7 @@ impl NbdServer {
 
     fn shutdown_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.backend.begin_shutdown();
         if let Some(wake) = self.wake_write.take() {
             let one: u8 = 1;
             // SAFETY: `wake` is a valid open pipe fd and `&one` points to 1 readable byte.
@@ -335,7 +336,35 @@ impl Read for StoppableStream<'_> {
 
 impl Write for StoppableStream<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.write(buf)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let fd = self.inner.as_raw_fd();
+        loop {
+            if !poll_writable_until(fd, self.deadline, self.stop)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "handshake timed out or server stopping",
+                ));
+            }
+            // SAFETY: `fd` is a valid open TCP socket and `buf` points to `buf.len()` readable bytes.
+            let rc = unsafe {
+                libc::send(
+                    fd,
+                    buf.as_ptr() as *const libc::c_void,
+                    buf.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if rc >= 0 {
+                return Ok(rc as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
+                continue;
+            }
+            return Err(err);
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -386,7 +415,7 @@ fn serve_stream(
             }
         }
         Ok(None) => {}
-        Err(err) => observe::info(format_args!("handshake failed: {err}")),
+        Err(err) => observe::handshake_failed("nbd", &err),
     }
 }
 
@@ -878,5 +907,118 @@ mod tests {
         }
         drop(server);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shutdown_aborts_handshake_blocked_on_write_quickly() {
+        use std::sync::{Condvar, Mutex};
+
+        struct LargeListBackend {
+            exports: Vec<String>,
+            listed: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl Backend for LargeListBackend {
+            fn name(&self) -> &'static str {
+                "large-list-mock"
+            }
+
+            fn list_exports(&self) -> Result<Vec<String>> {
+                let (lock, cv) = &*self.listed;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+                Ok(self.exports.clone())
+            }
+
+            fn open(
+                &self,
+                name: &str,
+                _force_readonly: bool,
+            ) -> Result<Arc<dyn crate::core::Session>> {
+                Err(Error::new(libc::ENOENT, format!("export {name} not found")))
+            }
+
+            fn shutdown(&self) {}
+        }
+
+        // Generate ~4 MiB of export entries so NBD_OPT_LIST fills the TCP send buffer
+        // when the peer stops reading.
+        let exports: Vec<String> = (0..2048)
+            .map(|i| format!("vol-{i:04}-{}", "x".repeat(2000)))
+            .collect();
+        let listed = Arc::new((Mutex::new(false), Condvar::new()));
+        let backend = Arc::new(LargeListBackend {
+            exports,
+            listed: Arc::clone(&listed),
+        });
+        let server = NbdServer::start(
+            NbdConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(1),
+                conn_batch: 1,
+                readonly: false,
+                max_io_size: None,
+            },
+            backend,
+        )
+        .unwrap();
+        let addr = server.listen_addr();
+
+        let mut sock = std::net::TcpStream::connect(addr).unwrap();
+        let small_rcvbuf: libc::c_int = 4096;
+        // SAFETY: `&small_rcvbuf` is a valid `c_int` with matching `socklen_t`.
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &small_rcvbuf as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+
+        let mut hdr = [0u8; 18];
+        read_exact(&mut sock, &mut hdr);
+        assert_eq!(u64::from_be_bytes(hdr[0..8].try_into().unwrap()), NBD_MAGIC);
+
+        let flags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+        sock.write_all(&flags.to_be_bytes()).unwrap();
+        let mut opt = [0u8; 16];
+        opt[0..8].copy_from_slice(&NBD_NEW_VERSION.to_be_bytes());
+        opt[8..12].copy_from_slice(&NBD_OPT_LIST.to_be_bytes());
+        sock.write_all(&opt).unwrap();
+
+        // Wait until the handshake worker has entered NBD_OPT_LIST and begun writing
+        // to the socket, then stop reading so the TCP send buffer fills up.
+        let (lock, cv) = &*listed;
+        let guard = lock.lock().unwrap();
+        let (guard, timeout) = cv
+            .wait_timeout_while(guard, Duration::from_secs(5), |done| !*done)
+            .unwrap();
+        assert!(!timeout.timed_out(), "server did not enter list_exports");
+        drop(guard);
+
+        // Wait until unread reply bytes appear on the client socket, confirming the
+        // server is actively writing the large NBD_OPT_LIST response.
+        let wait_start = Instant::now();
+        let mut unread: libc::c_int = 0;
+        while wait_start.elapsed() < Duration::from_secs(5) {
+            // SAFETY: `&mut unread` is a valid `c_int` pointer for `FIONREAD`.
+            let rc = unsafe { libc::ioctl(sock.as_raw_fd(), libc::FIONREAD, &mut unread) };
+            if rc == 0 && unread > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(unread > 0, "expected server to begin writing list response");
+
+        let shutdown_start = Instant::now();
+        server.shutdown();
+        let elapsed = shutdown_start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "shutdown took {elapsed:?}, expected well below {HANDSHAKE_TIMEOUT_SECS}s"
+        );
+        drop(sock);
     }
 }

@@ -195,12 +195,17 @@ test_assert_safe_install_prefix() {
   ( assert_safe_install_prefix "${empty}" ) >/dev/null 2>&1 \
     || fail "assert_safe_install_prefix should accept an empty prefix"
 
-  # A prefix holding only '.backup' is accepted (the wipe preserves .backup,
-  # e.g. after an interrupted upgrade) when .backup is a real directory.
+  # A prefix holding only retained dirs is accepted (the wipe preserves
+  # .backup and .config-baseline, e.g. after an interrupted upgrade) when they
+  # are real directories.
   local onlybak="${TMP_DIR}/onlybak"
   mkdir -p "${onlybak}/.backup"
   ( assert_safe_install_prefix "${onlybak}" ) >/dev/null 2>&1 \
     || fail "assert_safe_install_prefix should accept a prefix holding only .backup"
+  local onlybase="${TMP_DIR}/onlybase"
+  mkdir -p "${onlybase}/.config-baseline"
+  ( assert_safe_install_prefix "${onlybase}" ) >/dev/null 2>&1 \
+    || fail "assert_safe_install_prefix should accept a prefix holding only .config-baseline"
 
   local symlink_target="${TMP_DIR}/symlink-target"
   mkdir -p "${symlink_target}"
@@ -245,12 +250,13 @@ test_assert_safe_install_prefix() {
 
 test_wipe_custom_install_prefix_contents() {
   local prefix="${TMP_DIR}/wipe-prefix"
-  mkdir -p "${prefix}/.backup/keep" "${prefix}/Cubelet" "${prefix}/foreign"
+  mkdir -p "${prefix}/.backup/keep" "${prefix}/.config-baseline/keep" "${prefix}/Cubelet" "${prefix}/foreign"
   : > "${prefix}/.one-click.env"
   : > "${prefix}/foreign/file.txt"
 
   wipe_custom_install_prefix_contents "${prefix}"
   [[ -d "${prefix}/.backup" ]] || fail "wipe should preserve .backup"
+  [[ -d "${prefix}/.config-baseline" ]] || fail "wipe should preserve .config-baseline"
   [[ ! -e "${prefix}/Cubelet" ]] || fail "wipe should remove Cubelet"
   [[ ! -e "${prefix}/foreign" ]] || fail "wipe should remove foreign top-level entries inside a marker-bearing prefix"
   [[ ! -e "${prefix}/.one-click.env" ]] || fail "wipe should remove runtime env"

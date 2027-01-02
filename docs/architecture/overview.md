@@ -107,7 +107,7 @@ Per-host transparent **L7 egress proxy** (OpenResty + Lua) that intercepts every
 - **Credential injection** — append `Authorization` headers so secrets never enter the sandbox.
 - **Access auditing** — every decision logged to per-host JSONL audit logs.
 
-The sandbox trusts a CubeEgress-issued root CA (baked into the template), enabling transparent TLS inspection.
+The sandbox trusts a CubeEgress-issued root CA (baked into the template), enabling transparent TLS inspection. CubeEgress requires the compute-node Linux kernel to be **5.4.259 or later**. See [Egress Proxy · Host kernel](../guide/security-proxy.md#host-kernel).
 
 ### WebUI
 

@@ -11,5 +11,9 @@ name = "cubestor_shared_fs_so"
 path = "src/lib.rs"
 crate-type = ["cdylib"]
 
+[features]
+default = ["rename-v1"]
+rename-v1 = []
+
 [dependencies]
 libc = "0.2"

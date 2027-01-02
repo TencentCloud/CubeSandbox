@@ -636,9 +636,10 @@ func (w *Watcher) readLoop() {
 	defer func() { _ = w.closeBody() }()
 
 	for {
-		flags, payload, err := readConnectEnvelope(w.body)
+		flags, payload, err := readConnectEnvelopeWithPayloadEOF(w.body, io.ErrUnexpectedEOF)
 		if err != nil {
-			if err != io.EOF && err != io.ErrUnexpectedEOF {
+			// Close and parent cancellation can interrupt a read mid-frame.
+			if err != io.EOF && w.ctx.Err() != context.Canceled {
 				w.sendErr(err)
 			}
 			return

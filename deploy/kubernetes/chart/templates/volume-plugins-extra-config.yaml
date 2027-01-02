@@ -1,0 +1,12 @@
+{{- if eq (include "cube.extraVolumePluginsNodeEnabled" .) "true" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cube.extraVolumePluginsConfigMapName" . }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cube-node
+data:
+  extra-volume-plugins.yaml: |
+    {{- include "cube.extraVolumePluginsNodeYAML" . | nindent 4 }}
+{{- end }}

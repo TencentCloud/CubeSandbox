@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -22,15 +23,17 @@ import (
 )
 
 const (
-	// routeEventsFieldSandboxID is required; origin is optional for rolling
-	// upgrades.
-	routeEventsFieldSandboxID = "sandbox_id"
-	routeEventsFieldOrigin    = "origin"
-	routeEventsFieldEventType = "event_type"
-	routeEventsFieldNodeID    = "node_id"
-	routeEventsFieldNodeIP    = "node_ip"
+	// Sandbox route events use sandbox_id; node_deleted uses node_id/node_ip;
+	// template_cache_invalidate uses template_id. origin is optional.
+	routeEventsFieldSandboxID  = "sandbox_id"
+	routeEventsFieldOrigin     = "origin"
+	routeEventsFieldEventType  = "event_type"
+	routeEventsFieldNodeID     = "node_id"
+	routeEventsFieldNodeIP     = "node_ip"
+	routeEventsFieldTemplateID = "template_id"
 
-	routeEventTypeNodeDeleted = "node_deleted"
+	routeEventTypeNodeDeleted        = "node_deleted"
+	routeEventTypeTemplateInvalidate = "template_cache_invalidate"
 
 	// routeEventsMaxLen bounds stream growth on Redis.
 	routeEventsMaxLen = 100000
@@ -66,13 +69,39 @@ var (
 	}
 )
 
+// templateCacheInvalidatedHandler is registered by templatecenter to drop
+// local template caches after a peer invalidates a template or snapshot.
+var templateCacheInvalidatedHandler atomic.Pointer[func(string)]
+
+// RegisterTemplateCacheInvalidated installs the template cache invalidation
+// callback and returns a reset function restoring the previous handler.
+func RegisterTemplateCacheInvalidated(fn func(string)) func() {
+	var next *func(string)
+	if fn != nil {
+		f := fn
+		next = &f
+	}
+	prev := templateCacheInvalidatedHandler.Swap(next)
+	return func() { templateCacheInvalidatedHandler.Store(prev) }
+}
+
+func handleTemplateCacheInvalidated(templateID string) bool {
+	fn := templateCacheInvalidatedHandler.Load()
+	if fn == nil {
+		return false
+	}
+	(*fn)(templateID)
+	return true
+}
+
 // routeEvent is one invalidation hint.
 type routeEvent struct {
-	SandboxID string
-	Origin    string
-	EventType string
-	NodeID    string
-	NodeIP    string
+	SandboxID  string
+	TemplateID string
+	Origin     string
+	EventType  string
+	NodeID     string
+	NodeIP     string
 }
 
 // routeEventQueue coalesces bursts by dropping when full.
@@ -117,6 +146,27 @@ func PublishNodeDeleted(ctx context.Context, nodeID, nodeIP string) {
 	}
 }
 
+// PublishTemplateCacheInvalidate queues a best-effort hint telling peer
+// replicas to drop cached template metadata. Callers invalidate locally.
+func PublishTemplateCacheInvalidate(ctx context.Context, templateID string) {
+	templateID = strings.TrimSpace(templateID)
+	if templateID == "" {
+		return
+	}
+	select {
+	case routeEventQueue <- routeEvent{
+		EventType:  routeEventTypeTemplateInvalidate,
+		TemplateID: templateID,
+		Origin:     routeEventReplicaID,
+	}:
+	default:
+		recordRouteEventPublish("queue_full")
+		if dropped, ok := takeRouteEventDropLog(time.Now()); ok {
+			log.G(ctx).Errorf("sandbox route event queue full, dropped %d hints, latest template=%s", dropped, templateID)
+		}
+	}
+}
+
 // takeRouteEventDropLog counts one drop and reports the batch to log, at most
 // once per routeEventDropLogEvery.
 func takeRouteEventDropLog(now time.Time) (int64, bool) {
@@ -140,7 +190,8 @@ func (l *local) runSandboxRouteEventsPublisher(ctx context.Context) {
 			recov.WithRecover(func() {
 				if err := publishSandboxRouteEventOnce(ctx, ev); err != nil {
 					recordRouteEventPublish("error")
-					log.G(ctx).Errorf("route event publish failed, sandbox=%s node=%s: %v", ev.SandboxID, ev.NodeID, err)
+					log.G(ctx).Errorf("route event publish failed, event_type=%s sandbox=%s node=%s template=%s: %v",
+						ev.EventType, ev.SandboxID, ev.NodeID, ev.TemplateID, err)
 					return
 				}
 				recordRouteEventPublish("ok")
@@ -157,7 +208,8 @@ func publishSandboxRouteEventOnce(ctx context.Context, ev routeEvent) error {
 		rediskey.SandboxRouteEvents(),
 		"MAXLEN", "~", strconv.Itoa(routeEventsMaxLen), "*",
 	}
-	if ev.EventType == routeEventTypeNodeDeleted {
+	switch ev.EventType {
+	case routeEventTypeNodeDeleted:
 		args = append(args,
 			routeEventsFieldEventType, ev.EventType,
 			routeEventsFieldNodeID, ev.NodeID,
@@ -165,7 +217,12 @@ func publishSandboxRouteEventOnce(ctx context.Context, ev routeEvent) error {
 		if ev.NodeIP != "" {
 			args = append(args, routeEventsFieldNodeIP, ev.NodeIP)
 		}
-	} else {
+	case routeEventTypeTemplateInvalidate:
+		args = append(args,
+			routeEventsFieldEventType, ev.EventType,
+			routeEventsFieldTemplateID, ev.TemplateID,
+		)
+	default:
 		args = append(args, routeEventsFieldSandboxID, ev.SandboxID)
 	}
 	if ev.Origin != "" {
@@ -241,6 +298,23 @@ func consumeSandboxRouteEvents(ctx context.Context, cursor *string) {
 
 // applySandboxRouteEvent applies one hint locally.
 func applySandboxRouteEvent(ev routeEvent) {
+	if ev.EventType == routeEventTypeTemplateInvalidate {
+		if ev.TemplateID == "" {
+			recordRouteEventConsume("invalid")
+			return
+		}
+		if ev.Origin == routeEventReplicaID {
+			recordRouteEventConsume("self_skipped")
+			return
+		}
+		if !handleTemplateCacheInvalidated(ev.TemplateID) {
+			recordRouteEventConsume("ignored")
+			return
+		}
+		log.G(context.Background()).Infof("template cache invalidated, template=%s origin=%s", ev.TemplateID, ev.Origin)
+		recordRouteEventConsume("applied")
+		return
+	}
 	if ev.EventType == routeEventTypeNodeDeleted {
 		if ev.NodeID == "" {
 			recordRouteEventConsume("invalid")
@@ -303,13 +377,23 @@ func readSandboxRouteEvents(cursor string, block time.Duration) ([]routeEvent, s
 			}
 			// Advance past a malformed entry so it cannot wedge the loop.
 			next = id
-			if fields[routeEventsFieldEventType] == routeEventTypeNodeDeleted {
+			switch fields[routeEventsFieldEventType] {
+			case routeEventTypeNodeDeleted:
 				if nodeID := fields[routeEventsFieldNodeID]; nodeID != "" {
 					events = append(events, routeEvent{
 						EventType: routeEventTypeNodeDeleted,
 						NodeID:    nodeID,
 						NodeIP:    fields[routeEventsFieldNodeIP],
 						Origin:    fields[routeEventsFieldOrigin],
+					})
+				}
+				continue
+			case routeEventTypeTemplateInvalidate:
+				if templateID := fields[routeEventsFieldTemplateID]; templateID != "" {
+					events = append(events, routeEvent{
+						EventType:  routeEventTypeTemplateInvalidate,
+						TemplateID: templateID,
+						Origin:     fields[routeEventsFieldOrigin],
 					})
 				}
 				continue

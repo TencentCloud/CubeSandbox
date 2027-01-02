@@ -17,37 +17,34 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
-// guestArtifactIdentity is what a snapshot records about the guest runtime it
-// was captured from. It is deliberately path-free: the same identity must be
-// resolvable on any node.
+// guestArtifactIdentity is what a cold boot resolves from a snapshot's
+// recorded guest runtime. It is deliberately path-free so the same identity is
+// resolvable on any node. The guest kernel is omitted: a cold boot restores no
+// memory and uses the target host's active kernel instead.
 type guestArtifactIdentity struct {
-	Kernel string
-	Image  string
-	Agent  string
+	Image string
+	Agent string
 }
 
-// resolveColdBootGuestArtifacts maps a snapshot's guest runtime identity to
-// paths that exist on this node.
+// resolveColdBootGuestArtifacts maps a snapshot's guest image and agent
+// identities to paths that exist on this node, and selects this host's active
+// kernel for the fresh VM.
 //
-// A filesystem-only snapshot keeps no memory, so the target node must boot its
-// own kernel/image/agent. The origin node's absolute paths (in config.json)
-// are never used; they are meaningless here.
+// A filesystem-only or rootfs-only cold boot keeps no memory, so the origin
+// node's absolute paths (in config.json) and kernel digest (BM/PVM variant) are
+// never used; the target node boots its own active kernel like an ordinary
+// create.
 func (e *cubeboxInstancePlugin) resolveColdBootGuestArtifacts(
 	localTemplate *templatetypes.LocalRunTemplate,
 	snapshotSpecDir string,
 ) (kernelPath, imagePath, agentPath string, err error) {
-	identity := guestArtifactIdentityFromTemplate(localTemplate)
-	identity.fillMissing(snapshotSpecDir)
-
-	kernelPath, err = e.resolveGuestArtifact(
-		templatetypes.CubeComponentCubeKernel,
-		identity.Kernel,
-		resolveTemplateComponentPath(localTemplate, templatetypes.CubeComponentCubeKernel),
-		e.artifactPaths.SharedKernelPath,
-	)
+	kernelPath, err = e.resolveColdBootKernelPath()
 	if err != nil {
 		return "", "", "", err
 	}
+	identity := guestArtifactIdentityFromTemplate(localTemplate)
+	identity.fillMissing(snapshotSpecDir)
+
 	imagePath, err = e.resolveGuestArtifact(
 		templatetypes.CubeComponentCubeImage,
 		identity.Image,
@@ -67,6 +64,15 @@ func (e *cubeboxInstancePlugin) resolveColdBootGuestArtifacts(
 		return "", "", "", err
 	}
 	return kernelPath, imagePath, agentPath, nil
+}
+
+func (e *cubeboxInstancePlugin) resolveColdBootKernelPath() (string, error) {
+	kernelPath := strings.TrimSpace(e.resolveSharedKernelPath())
+	if kernelPath == "" || !regularFileExists(kernelPath) {
+		return "", fmt.Errorf("%s: no usable active %s artifact at %q",
+			snapshotmode.ErrFilesystemOnlyGuestRuntime, templatetypes.CubeComponentCubeKernel, kernelPath)
+	}
+	return kernelPath, nil
 }
 
 func (e *cubeboxInstancePlugin) resolveGuestArtifact(
@@ -132,9 +138,8 @@ func guestArtifactIdentityFromTemplate(localTemplate *templatetypes.LocalRunTemp
 		return strings.TrimSpace(entry.Component.Version)
 	}
 	return guestArtifactIdentity{
-		Kernel: version(templatetypes.CubeComponentCubeKernel),
-		Image:  version(templatetypes.CubeComponentCubeImage),
-		Agent:  version(templatetypes.CubeComponentCubeAgent),
+		Image: version(templatetypes.CubeComponentCubeImage),
+		Agent: version(templatetypes.CubeComponentCubeAgent),
 	}
 }
 
@@ -142,15 +147,12 @@ func guestArtifactIdentityFromTemplate(localTemplate *templatetypes.LocalRunTemp
 // run template did not carry. The file is written by the shim at capture time
 // and holds the same "<dir>/version" strings.
 func (i *guestArtifactIdentity) fillMissing(snapshotSpecDir string) {
-	if i.Kernel != "" && i.Image != "" && i.Agent != "" {
+	if i.Image != "" && i.Agent != "" {
 		return
 	}
 	metadata, err := readSnapshotMetadata(snapshotSpecDir)
 	if err != nil {
 		return
-	}
-	if i.Kernel == "" {
-		i.Kernel = strings.TrimSpace(metadata.KernelVersion)
 	}
 	if i.Image == "" {
 		i.Image = strings.TrimSpace(metadata.ImageVersion)

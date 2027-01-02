@@ -501,14 +501,9 @@ local_bytes="$(du -sb "${local_dir}" 2>/dev/null | cut -f1 || true)"
 if [[ "${local_bytes}" =~ ^[0-9]+$ ]]; then
   echo "  Data:            $(numfmt --to=iec --suffix=B "${local_bytes}" 2>/dev/null || echo "${local_bytes} bytes")"
 fi
-# reclaim / shared-fallback live in cubestor.conf, which cubestord owns; read
-# the effective values instead of guessing so the report matches runtime. A key
-# absent from the file means cubestord's own default applies (reclaim=1), which
-# is what happens when .one-click.env leaves CUBE_CUBESTOR_RECLAIM unset.
+# Read the effective reclaim level from cubestor.conf.
 conf_reclaim="$(sed -n 's/^[[:space:]]*reclaim[[:space:]]*=[[:space:]]*//p' "${cubestor_conf}" 2>/dev/null | head -1)"
-conf_fallback_low="$(sed -n 's/^[[:space:]]*shared-fallback-low[[:space:]]*=[[:space:]]*//p' "${cubestor_conf}" 2>/dev/null | head -1)"
-echo "  Reclaim level:   ${conf_reclaim:-1 (cubestord default)}"
-echo "  Escape writes:   shared-fallback-low=${conf_fallback_low:-2048 MiB (default)}"
+echo "  Reclaim level:   ${conf_reclaim:-2 (cubestord default)}"
 echo "  Local quota:     $(cubestor_quota_describe "${local_dir}")"
 echo "  Read cache:      ${CUBE_CUBESTOR_CACHE_DIR:-/data/cubelet/cubestor-jfs-cache}"
 cache_bytes="$(du -sb "${CUBE_CUBESTOR_CACHE_DIR:-/data/cubelet/cubestor-jfs-cache}" 2>/dev/null | cut -f1 || true)"

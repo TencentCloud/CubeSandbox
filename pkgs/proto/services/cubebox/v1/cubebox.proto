@@ -544,6 +544,14 @@ message HostDirSource {
   string name = 1;
   // Absolute path of the directory on the host to share.
   string host_path = 2;
+  // Broadest allowed host-mount prefix containing host_path (set by CubeMaster
+  // from extra_conf.allowed_host_mount_prefixes). Cubelet anchors symlink
+  // validation at this operator-configured root so symlinks inside the prefix
+  // are rejected while symlinked prefix ancestors remain allowed.
+  // Optional for rolling upgrades: an older CubeMaster leaves it empty and
+  // Cubelet falls back to anchoring at "/"; an older Cubelet ignores this
+  // unknown field and keeps mounting host_path.
+  string allowed_root = 3;
 }
 
 // HostDirVolumeSources contains a list of host directory volumes to share into

@@ -465,6 +465,9 @@ func (c *createSandboxContext) bindTemplateReplicaComponentVersions() {
 		return
 	}
 	if ok {
+		if strings.EqualFold(strings.TrimSpace(annotations[constants.CubeAnnotationRestoreRootfsOnly]), "true") {
+			versions.Kernel = ""
+		}
 		applyReplicaComponentVersions(annotations, versions)
 	}
 }
@@ -580,7 +583,9 @@ func (c *createSandboxContext) callCubelet() bool {
 		switch {
 		case err != nil:
 			rpcSpan.End(err)
-			if status, ok := ret.FromError(err); ok {
+			if result.releasedBeforeDispatch {
+				c.setMasterRsp(int(errorcode.ErrorCode_ReqCubeAPIFailed), "plugin volume Create not dispatched")
+			} else if status, ok := ret.FromError(err); ok {
 				c.setMasterRsp(int(status.Code()), status.Message())
 			} else {
 				c.setMasterRsp(int(errorcode.ErrorCode_ReqCubeAPIFailed), "plugin volume Create outcome unknown")

@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
@@ -206,6 +207,14 @@ func attachVolumeOnNode(ctx context.Context, req *types.AttachVolumeRequest, hos
 			cubeboxv1.AnnotationRuntimeVolumeHotplug: string(payload),
 		},
 	}, attachVolumeRPCTimeout)
+	if err != nil {
+		if localStatus, isLocal := ret.FromError(err); isLocal && localStatus.Code() == errorcode.ErrorCode_ConnHostFailed {
+			if settleErr := release(nil, false); settleErr != nil {
+				return settleErr
+			}
+			return &types.Ret{RetCode: int(errorcode.ErrorCode_ReqCubeAPIFailed), RetMsg: localStatus.Message()}
+		}
+	}
 	var (
 		ext        map[string][]byte
 		success    bool

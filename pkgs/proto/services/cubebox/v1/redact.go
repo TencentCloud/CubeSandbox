@@ -48,3 +48,23 @@ func RedactPluginVolumeAnnotations(annotations map[string]string) {
 		}
 	}
 }
+
+// RedactCubeNetworkConfig masks EgressRule.action.inject[].secret values in
+// place so callers logging a cloned request or stored sandbox never emit
+// plaintext egress credentials while preserving non-sensitive rule metadata
+// (rule name, match, header, format) for troubleshooting.
+func RedactCubeNetworkConfig(cfg *CubeNetworkConfig) {
+	if cfg == nil {
+		return
+	}
+	for _, rule := range cfg.GetRules() {
+		if rule == nil || rule.GetAction() == nil {
+			continue
+		}
+		for _, inj := range rule.GetAction().GetInject() {
+			if inj != nil && inj.Secret != "" {
+				inj.Secret = "***REDACTED***"
+			}
+		}
+	}
+}

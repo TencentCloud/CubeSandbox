@@ -496,6 +496,25 @@ http {
 {{- end -}}
 
 {{/*
+Cluster default restart policy rendered into CubeMaster's cubelet_conf.
+Empty or unset falls back to OnFailure, matching CubeMaster's default.
+*/}}
+{{- define "cube.masterDefaultRestartPolicy" -}}
+{{- $raw := dig "defaultRestartPolicy" "" (default dict ((.Values.controlPlane).master)) -}}
+{{- $policy := "" -}}
+{{- if not (kindIs "invalid" $raw) -}}
+{{- $policy = trim (toString $raw) -}}
+{{- end -}}
+{{- if eq $policy "" -}}
+{{- $policy = "OnFailure" -}}
+{{- end -}}
+{{- if not (has $policy (list "OnFailure" "Never" "Always")) -}}
+{{- fail (printf "controlPlane.master.defaultRestartPolicy must be OnFailure, Never, or Always (got %q)" $policy) -}}
+{{- end -}}
+{{- $policy -}}
+{{- end -}}
+
+{{/*
 Rendered CubeMaster conf. The master Deployment checksums it so config edits roll Pods.
 */}}
 {{- define "cube.masterConf" -}}
@@ -697,6 +716,115 @@ host-backed, persistent directory.
 {{- printf "%s.%s.svc.%s:%s" (include "cube.volumeJuicefsControllerFullname" .) .Release.Namespace (include "cube.clusterDomain" .) (include "cube.volumeJuicefsControllerPort" .) -}}
 {{- end -}}
 
+{{- define "cube.extraVolumePluginsConfigMapName" -}}
+{{- printf "%s-volume-plugins-extra" (include "cube.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "cube.extraVolumePluginsNodeEnabled" -}}
+{{- $_ := include "cube.validateExtraVolumePlugins" . -}}
+{{- $vp := default dict .Values.volumePlugins -}}
+{{- $extra := default list $vp.extra -}}
+{{- if and .Values.cubeNode.enabled (gt (len $extra) 0) -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{- define "cube.validateExtraVolumePlugins" -}}
+{{- $rawVP := .Values.volumePlugins -}}
+{{- if and (not (kindIs "invalid" $rawVP)) (not (kindIs "map" $rawVP)) -}}
+{{- fail "volumePlugins must be a map" -}}
+{{- end -}}
+{{- $vp := default dict $rawVP -}}
+{{- $rawExtra := $vp.extra -}}
+{{- if and (not (kindIs "invalid" $rawExtra)) (not (kindIs "slice" $rawExtra)) -}}
+{{- fail "volumePlugins.extra must be a list" -}}
+{{- end -}}
+{{- $extra := default list $rawExtra -}}
+{{- $masterEnabled := and .Values.controlPlane.enabled .Values.controlPlane.master.enabled -}}
+{{- $nodeEnabled := .Values.cubeNode.enabled -}}
+{{- $reserved := dict "s3" true "cos" true "juicefs" true -}}
+{{- $seen := dict -}}
+{{- range $i, $plugin := $extra -}}
+{{- $entry := printf "volumePlugins.extra[%d]" $i -}}
+{{- if not (kindIs "map" $plugin) -}}
+{{- fail (printf "%s must be a map" $entry) -}}
+{{- end -}}
+{{- range $k, $_ := $plugin -}}
+{{- if eq $k "type" -}}
+{{- fail (printf "%s.type is not supported; set socketPath (rpc) or binaryPath (binary) under master and node instead" $entry) -}}
+{{- else if not (has $k (list "name" "master" "node")) -}}
+{{- fail (printf "%s.%s is not a supported field (allowed: name, master, node)" $entry $k) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (and (kindIs "string" $plugin.name) (regexMatch "^[A-Za-z0-9_-]+$" $plugin.name)) -}}
+{{- fail (printf "%s.name must match [A-Za-z0-9_-]+" $entry) -}}
+{{- end -}}
+{{- $entry = printf "%s (%s)" $entry $plugin.name -}}
+{{- if hasKey $reserved $plugin.name -}}
+{{- fail (printf "%s uses a reserved volume plugin name" $entry) -}}
+{{- end -}}
+{{- if hasKey $seen $plugin.name -}}
+{{- fail (printf "%s uses a duplicate volume plugin name" $entry) -}}
+{{- end -}}
+{{- $_ := set $seen $plugin.name true -}}
+{{- range $roleSpec := list (dict "name" "master" "required" $masterEnabled) (dict "name" "node" "required" $nodeEnabled) -}}
+{{- $role := $roleSpec.name -}}
+{{- $present := hasKey $plugin $role -}}
+{{- $cfg := index $plugin $role -}}
+{{- if and $roleSpec.required (or (not $present) (kindIs "invalid" $cfg)) -}}
+{{- fail (printf "%s.%s is required when %s is enabled" $entry $role (ternary "controlPlane.master" "cubeNode" (eq $role "master"))) -}}
+{{- end -}}
+{{- if and $present (not (kindIs "invalid" $cfg)) -}}
+{{- if not (kindIs "map" $cfg) -}}
+{{- fail (printf "%s.%s must be a map with socketPath or binaryPath" $entry $role) -}}
+{{- end -}}
+{{- $allowedKeys := list "socketPath" "binaryPath" -}}
+{{- range $k, $_ := $cfg -}}
+{{- if not (has $k $allowedKeys) -}}
+{{- fail (printf "%s.%s.%s is not a supported field (allowed: %s)" $entry $role $k (join ", " $allowedKeys)) -}}
+{{- end -}}
+{{- end -}}
+{{- $hasSocket := hasKey $cfg "socketPath" -}}
+{{- $hasBinary := hasKey $cfg "binaryPath" -}}
+{{- if and $hasSocket $hasBinary -}}
+{{- fail (printf "%s.%s cannot set both socketPath and binaryPath" $entry $role) -}}
+{{- end -}}
+{{- if and (not $hasSocket) (not $hasBinary) -}}
+{{- fail (printf "%s.%s must set either socketPath or binaryPath" $entry $role) -}}
+{{- end -}}
+{{- $pathField := ternary "socketPath" "binaryPath" $hasSocket -}}
+{{- $path := index $cfg $pathField -}}
+{{- if not (and (kindIs "string" $path) $path (not (regexMatch `[[:cntrl:]]|^ | $` $path))) -}}
+{{- fail (printf "%s.%s.%s must be a nonempty string without control characters or surrounding spaces" $entry $role $pathField) -}}
+{{- end -}}
+{{- if and $hasSocket (regexMatch `^[A-Za-z][A-Za-z0-9+.-]*://$` $path) -}}
+{{- fail (printf "%s.%s.socketPath must include an address after the scheme" $entry $role) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range .Values.cubeNode.env -}}
+{{- if eq .name "CUBE_EXTRA_VOLUME_PLUGINS_FILE" -}}
+{{- fail "cubeNode.env must not override CUBE_EXTRA_VOLUME_PLUGINS_FILE; use volumePlugins.extra" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.extraVolumePluginsNodeYAML" -}}
+{{- $vp := default dict .Values.volumePlugins -}}
+volume_plugins:
+{{- range (default list $vp.extra) -}}
+{{- if and (hasKey . "node") (kindIs "map" .node) }}
+  - name: {{ .name | quote }}
+    {{- if hasKey .node "socketPath" }}
+    type: "rpc"
+    socket_path: {{ .node.socketPath | quote }}
+    {{- else }}
+    type: "binary"
+    binary_path: {{ .node.binaryPath | quote }}
+    {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Chart MinIO is explicit: minio.enabled. Only deploys MinIO. */}}
 {{- define "cube.minioBuiltinEnabled" -}}
 {{- $minio := default dict .Values.minio -}}
@@ -754,6 +882,62 @@ strings, so invalid shapes fail rendering instead of inverting the value.
 {{- if hasKey $console "enabled" -}}{{- $enabled = $console.enabled -}}{{- end -}}
 {{- if not (kindIs "bool" $enabled) -}}{{- fail "controlPlane.logs.console.enabled must be a boolean" -}}{{- end -}}
 {{- ternary "true" "false" $enabled -}}
+{{- end -}}
+
+{{/*
+Extract extra_conf.enable_host_mount from conf.yaml as "true" or "false".
+Explicit booleans are preserved; an explicit null/empty value stays "false"
+(matching runtime default); missing extra_conf or a missing key represents a
+pre-switch release where host-mount was enabled, so it materializes to "true".
+*/}}
+{{- define "cube.hostMountValueFromConf" -}}
+{{- $conf := index . "conf" -}}
+{{- $doc := fromYaml $conf -}}
+{{- if hasKey $doc "Error" -}}
+  {{- fail (printf "cannot parse live cube-master-config conf.yaml: %s" (index $doc "Error")) -}}
+{{- end -}}
+{{- $extra := index $doc "extra_conf" -}}
+{{- if kindIs "invalid" $extra -}}
+  true
+{{- else if not (kindIs "map" $extra) -}}
+  {{- fail "live cube-master-config extra_conf must be a mapping" -}}
+{{- else if hasKey $extra "enable_host_mount" -}}
+  {{- $selected := index $extra "enable_host_mount" -}}
+  {{- if kindIs "invalid" $selected -}}
+    false
+  {{- else if kindIs "bool" $selected -}}
+    {{- ternary "true" "false" $selected -}}
+  {{- else -}}
+    {{- fail "live cube-master-config extra_conf.enable_host_mount must be a boolean" -}}
+  {{- end -}}
+{{- else -}}
+  true
+{{- end -}}
+{{- end -}}
+
+{{/*
+Resolve enable_host_mount: explicit hostMount.enabled wins; upgrades preserve
+the live Secret value when unset; fresh installs default to "false".
+*/}}
+{{- define "cube.hostMountEnabled" -}}
+{{- $hm := .Values.hostMount -}}
+{{- if kindIs "invalid" $hm -}}{{- $hm = dict -}}{{- end -}}
+{{- if not (kindIs "map" $hm) -}}{{- fail "hostMount must be a map" -}}{{- end -}}
+{{- if hasKey $hm "enabled" -}}
+  {{- $enabled := $hm.enabled -}}
+  {{- if not (kindIs "bool" $enabled) -}}{{- fail "hostMount.enabled must be a boolean" -}}{{- end -}}
+  {{- ternary "true" "false" $enabled -}}
+{{- else if .Release.IsUpgrade -}}
+  {{- $live := lookup "v1" "Secret" .Release.Namespace (include "cube.masterConfigSecretName" .) -}}
+  {{- if and $live (hasKey ($live.data | default dict) "conf.yaml") -}}
+    {{- $conf := b64dec (index $live.data "conf.yaml") -}}
+    {{- include "cube.hostMountValueFromConf" (dict "conf" $conf) -}}
+  {{- else -}}
+    {{- fail "hostMount.enabled is unset and the live cube-master-config Secret cannot be read to preserve host-mount on upgrade; set hostMount.enabled explicitly (true or false), or use helm upgrade --dry-run=server for a live preview" -}}
+  {{- end -}}
+{{- else -}}
+  false
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -1845,7 +2029,9 @@ would dial the new frontend while cubestord was still listening on the old one. 
 {{- $fePort := include "cube.cubestorFrontendPort" . -}}
 # Generated by CubeSandbox Helm chart. Shared by cubestord and cubestorcli.
 [common]
-threads = {{ $dm.threads | default 16 }}
+{{- if and (hasKey $dm "threads") (not (kindIs "invalid" $dm.threads)) (ne (toString $dm.threads) "") }}
+threads = {{ $dm.threads | int }}
+{{- end }}
 pidfile = /run/cubestor/cubestord.pid
 log-level = {{ $dm.logLevel | default "info" }}
 {{- if ne $logDir "" }}
@@ -1862,11 +2048,7 @@ type = {{ $feType }}
 {{- if ne $fePort "" }}
 listen = 127.0.0.1:{{ $fePort }}
 {{- end }}
-{{- if eq $feType "nvme" }}
 io-queues = {{ $fe.ioQueues | default 4 }}
-{{- else if and (eq $feType "ublk") (hasKey $fe "ioQueues") (not (kindIs "invalid" $fe.ioQueues)) (ne (toString $fe.ioQueues) "") }}
-io-queues = {{ $fe.ioQueues }}
-{{- end }}
 
 [backend]
 type = overlay
@@ -1884,12 +2066,6 @@ reclaim-high = {{ $dm.reclaimHighMB }}
 {{- end }}
 {{- if and (hasKey $dm "reclaimInterval") (not (kindIs "invalid" $dm.reclaimInterval)) (ne (toString $dm.reclaimInterval) "") }}
 reclaim-interval = {{ $dm.reclaimInterval }}
-{{- end }}
-{{- if and (hasKey $dm "sharedFallbackLow") (not (kindIs "invalid" $dm.sharedFallbackLow)) (ne (toString $dm.sharedFallbackLow) "") }}
-shared-fallback-low = {{ $dm.sharedFallbackLow }}
-{{- end }}
-{{- if and (hasKey $dm "sharedFallbackHigh") (not (kindIs "invalid" $dm.sharedFallbackHigh)) (ne (toString $dm.sharedFallbackHigh) "") }}
-shared-fallback-high = {{ $dm.sharedFallbackHigh }}
 {{- end }}
 {{- if ne (toString ($dm.sharedCache | default "")) "" }}
 shared-cache = {{ $dm.sharedCache }}
@@ -1944,7 +2120,7 @@ cannot smuggle out-of-range values past Helm into Cubelet startup. */}}
 {{- $fe := default dict ((.Values.cubeCubestor).frontend) -}}
 {{- $feType := ($fe.type) | default "nvme" -}}
 {{- $feIoQueues := $fe.ioQueues -}}
-{{- if and (ne $feType "ublk") (or (kindIs "invalid" $feIoQueues) (eq (toString $feIoQueues) "")) -}}
+{{- if or (kindIs "invalid" $feIoQueues) (eq (toString $feIoQueues) "") -}}
 {{- $feIoQueues = 4 -}}
 {{- end -}}
 {{- $hashFrontend := dict

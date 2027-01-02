@@ -120,6 +120,8 @@ pub enum Error {
     QueueAddUsed(virtio_queue::Error),
     #[error("Failed creating an iterator over the queue: {0}")]
     QueueIterator(virtio_queue::Error),
+    #[error("Duplicated head index in the queue")]
+    QueueDuplicatedHeadIndex,
     #[error("Failed to update request status: {0}")]
     RequestStatus(GuestMemoryError),
     #[error("Can't execute an unsupported request")]
@@ -168,6 +170,13 @@ struct BlockEpollHandler {
 }
 
 impl BlockEpollHandler {
+    // A spec-compliant driver never reuses a virtqueue head_index while the
+    // corresponding chain is still available (virtio 1.x §2.7.13.4).
+    // Double check the guest driver is behaving.
+    fn is_head_in_flight(request_list: &HashMap<u16, Request>, head: u16) -> bool {
+        request_list.contains_key(&head)
+    }
+
     fn process_queue_submit(&mut self) -> Result<()> {
         let queue = &mut self.queue;
 
@@ -175,6 +184,12 @@ impl BlockEpollHandler {
         let mut limit_by_ops = Wrapping(0);
 
         while let Some(mut desc_chain) = queue.pop_descriptor_chain(self.mem.memory()) {
+            let head = desc_chain.head_index();
+            if Self::is_head_in_flight(&self.request_list, head) {
+                warn!("Guest reused virtio-blk head_index {head} while the chain was used");
+                return Err(Error::QueueDuplicatedHeadIndex);
+            }
+
             let mut request = match Request::parse(&mut desc_chain, self.access_platform.as_ref()) {
                 Ok(request) => request,
                 Err(e) => {
@@ -278,14 +293,12 @@ impl BlockEpollHandler {
                 Err(
                     e @ (block_util::ExecuteError::BadRequest(_)
                     | block_util::ExecuteError::GetHostAddress(_)
+                    | block_util::ExecuteError::Read(_)
                     | block_util::ExecuteError::Write(_)
                     | block_util::ExecuteError::Unsupported(_)
                     | block_util::ExecuteError::TemporaryBufferAllocation(_)),
                 ) => {
                     error!("Rejected block request: {:?}", e);
-                    request
-                        .complete_async(0)
-                        .map_err(Error::RequestCompleting)?;
                     desc_chain
                         .memory()
                         .write_obj(e.status() as u8, request.status_addr)
@@ -378,7 +391,7 @@ impl BlockEpollHandler {
                 .remove(&desc_index)
                 .ok_or(Error::MissingEntryRequestList)?;
             request
-                .complete_async(result.max(0) as usize)
+                .complete_async(&mem, result.max(0) as usize)
                 .map_err(Error::RequestCompleting)?;
 
             let expected_data_bytes = request
@@ -1273,5 +1286,27 @@ mod tests {
         block.resume().unwrap();
         assert_eq!(intr.config_triggers.load(Ordering::SeqCst), 1);
         assert!(!block.pending_config_change.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_is_head_in_flight_detects_duplicate_head() {
+        let mut request_list = HashMap::new();
+        assert!(!BlockEpollHandler::is_head_in_flight(&request_list, 3));
+
+        let req = Request {
+            request_type: RequestType::In,
+            sector: 0,
+            data_descriptors: Vec::new(),
+            status_addr: vm_memory::GuestAddress(0),
+            writeback: true,
+            aligned_operations: Vec::new(),
+        };
+        request_list.insert(3, req);
+
+        assert!(BlockEpollHandler::is_head_in_flight(&request_list, 3));
+        assert!(!BlockEpollHandler::is_head_in_flight(&request_list, 4));
+
+        request_list.remove(&3);
+        assert!(!BlockEpollHandler::is_head_in_flight(&request_list, 3));
     }
 }

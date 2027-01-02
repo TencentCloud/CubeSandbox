@@ -241,6 +241,33 @@ volume_plugins:
 
 修改配置后重启 CubeMaster 与各计算节点的 Cubelet 使注册生效。
 
+#### Kubernetes Helm 注册
+
+在 Kubernetes（Helm）部署模式下，无需手工修改上述 `conf.yaml` 与 `config.toml`，直接通过 Helm values 中的 `volumePlugins.extra` 注册第三方驱动。额外驱动会追加在内置驱动之后（默认驱动仍为 `s3`），且 `master` 与 `node` 各自通过 `socketPath`（gRPC）或 `binaryPath`（可执行文件）独立选择传输方式：
+
+```yaml
+volumePlugins:
+  extra:
+    # 混合模式：控制面 RPC Service + 节点侧 binary（与内置 juicefs 架构一致）
+    - name: myfs
+      master:
+        socketPath: myfs-controller.myfs.svc:9200
+      node:
+        binaryPath: /data/cube-shared/plugins/myfs-node
+
+    # 双端 RPC：控制面 TCP Service + 节点侧 Unix socket
+    - name: cos-custom
+      master:
+        socketPath: cos-custom-controller.storage.svc:9200
+      node:
+        socketPath: /data/cube-shared/run/cos-custom/node.sock
+```
+
+- `name` 须唯一且匹配 `[A-Za-z0-9_-]+`；`s3`、`cos`、`juicefs` 为保留名。
+- 控制面与计算面分离发布时，`master` 仅在启用 `controlPlane.master` 时必填，`node` 仅在启用 `cubeNode` 时必填。
+- 修改 `volumePlugins.extra` 会自动滚动 CubeMaster 与计算节点 Pod；设回 `extra: []` 会在下次滚动时清空额外注册（移除驱动前请先卸载并删除对应卷）。
+- 插件工作负载与凭证由用户独立部署管理：控制面 RPC 指向可达的 TCP Service（控制面 binary 需使用包含可执行文件的自定义 `images.master`）；节点侧 socket 或二进制须放在 Cubelet 可见的宿主机路径下（如 `/data/cube-shared`），且 `Attach` 返回的 `host_path` 须位于 `volume_plugin_base_dir`（默认 `/data/cube-shared/volume`）内。
+
 ### 3.4 Volume 性能调优
 
 在计算节点修改 Cubelet 的 `config.toml`，重启 Cubelet 后生效。默认配置如下：

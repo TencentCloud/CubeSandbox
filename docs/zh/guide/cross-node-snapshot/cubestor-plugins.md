@@ -41,10 +41,6 @@ local-dir = /data/cubelet/storage/cubestor/local
 shared-plugin = /usr/lib/cubestor/libcubestor_shared_fs_so.so
 shared-plugin-config = <透传给插件 init() 的配置文本或路径>
 follow = true
-
-# 若插件未在 capabilities 中声明 CAP_FALLBACK，需显式关闭逃生写
-shared-fallback-low = 0
-shared-fallback-high = 0
 ```
 
 ### gRPC 后端
@@ -60,6 +56,5 @@ follow = true
 ## 注意事项
 
 1. **ABI 兼容**：共享插件的接口与参考实现仍在积极开发中。
-2. **逃生写开关**：插件未声明 `CAP_FALLBACK` 时，必须把 `shared-fallback-low` 与 `shared-fallback-high` 显式设为 `0`。
-3. **与 one-click 集成**：`cubestor-mount.sh` 启动时会挂载 JuiceFS 并覆写 `cubestor.conf` 为 `shared-dir` 模式。使用自定义后端时需自行维护 `cubestor.conf` 与 `cubestord` 启动方式。
-4. **元数据目录**：Cubelet 的模板/快照元数据目录仍需在各节点间共享可见，这部分不由插件负责。
+2. **与 one-click 集成**：`cubestor-mount.sh` 启动时会挂载 JuiceFS 并覆写 `cubestor.conf` 为 `shared-dir` 模式。使用自定义后端时需自行维护 `cubestor.conf` 与 `cubestord` 启动方式。
+3. **元数据目录**：Cubelet 的模板/快照元数据目录仍需在各节点间共享可见，这部分不由插件负责。

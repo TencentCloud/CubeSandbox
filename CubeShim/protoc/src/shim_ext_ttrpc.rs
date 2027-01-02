@@ -38,6 +38,31 @@ impl ShimExtServiceClient {
         let mut cres = super::shim_ext::HotplugVirtioFsResponse::new();
         ::ttrpc::async_client_request!(self, ctx, req, "cube.shim.ext.v1.ShimExtService", "HotplugVirtioFs", cres);
     }
+
+    pub async fn snapshot_pause(&self, ctx: ttrpc::context::Context, req: &super::shim_ext::SnapshotPauseRequest) -> ::ttrpc::Result<super::shim_ext::SnapshotPauseResponse> {
+        let mut cres = super::shim_ext::SnapshotPauseResponse::new();
+        ::ttrpc::async_client_request!(self, ctx, req, "cube.shim.ext.v1.ShimExtService", "SnapshotPause", cres);
+    }
+
+    pub async fn snapshot(&self, ctx: ttrpc::context::Context, req: &super::shim_ext::SnapshotRequest) -> ::ttrpc::Result<super::shim_ext::SnapshotResponse> {
+        let mut cres = super::shim_ext::SnapshotResponse::new();
+        ::ttrpc::async_client_request!(self, ctx, req, "cube.shim.ext.v1.ShimExtService", "Snapshot", cres);
+    }
+
+    pub async fn snapshot_resume(&self, ctx: ttrpc::context::Context, req: &super::shim_ext::SnapshotResumeRequest) -> ::ttrpc::Result<super::shim_ext::SnapshotResumeResponse> {
+        let mut cres = super::shim_ext::SnapshotResumeResponse::new();
+        ::ttrpc::async_client_request!(self, ctx, req, "cube.shim.ext.v1.ShimExtService", "SnapshotResume", cres);
+    }
+
+    pub async fn snapshot_renew(&self, ctx: ttrpc::context::Context, req: &super::shim_ext::SnapshotRenewRequest) -> ::ttrpc::Result<super::shim_ext::SnapshotRenewResponse> {
+        let mut cres = super::shim_ext::SnapshotRenewResponse::new();
+        ::ttrpc::async_client_request!(self, ctx, req, "cube.shim.ext.v1.ShimExtService", "SnapshotRenew", cres);
+    }
+
+    pub async fn pause_snapshot_resume(&self, ctx: ttrpc::context::Context, req: &super::shim_ext::PauseSnapshotResumeRequest) -> ::ttrpc::Result<super::shim_ext::PauseSnapshotResumeResponse> {
+        let mut cres = super::shim_ext::PauseSnapshotResumeResponse::new();
+        ::ttrpc::async_client_request!(self, ctx, req, "cube.shim.ext.v1.ShimExtService", "PauseSnapshotResume", cres);
+    }
 }
 
 struct HotplugVirtioFsMethod {
@@ -51,10 +76,80 @@ impl ::ttrpc::r#async::MethodHandler for HotplugVirtioFsMethod {
     }
 }
 
+struct SnapshotPauseMethod {
+    service: Arc<std::boxed::Box<dyn ShimExtService + Send + Sync>>,
+}
+
+#[async_trait]
+impl ::ttrpc::r#async::MethodHandler for SnapshotPauseMethod {
+    async fn handler(&self, ctx: ::ttrpc::r#async::TtrpcContext, req: ::ttrpc::Request) -> ::ttrpc::Result<(u32, Vec<u8>)> {
+        ::ttrpc::async_request_handler!(self, ctx, req, shim_ext, SnapshotPauseRequest, snapshot_pause);
+    }
+}
+
+struct SnapshotMethod {
+    service: Arc<std::boxed::Box<dyn ShimExtService + Send + Sync>>,
+}
+
+#[async_trait]
+impl ::ttrpc::r#async::MethodHandler for SnapshotMethod {
+    async fn handler(&self, ctx: ::ttrpc::r#async::TtrpcContext, req: ::ttrpc::Request) -> ::ttrpc::Result<(u32, Vec<u8>)> {
+        ::ttrpc::async_request_handler!(self, ctx, req, shim_ext, SnapshotRequest, snapshot);
+    }
+}
+
+struct SnapshotResumeMethod {
+    service: Arc<std::boxed::Box<dyn ShimExtService + Send + Sync>>,
+}
+
+#[async_trait]
+impl ::ttrpc::r#async::MethodHandler for SnapshotResumeMethod {
+    async fn handler(&self, ctx: ::ttrpc::r#async::TtrpcContext, req: ::ttrpc::Request) -> ::ttrpc::Result<(u32, Vec<u8>)> {
+        ::ttrpc::async_request_handler!(self, ctx, req, shim_ext, SnapshotResumeRequest, snapshot_resume);
+    }
+}
+
+struct SnapshotRenewMethod {
+    service: Arc<std::boxed::Box<dyn ShimExtService + Send + Sync>>,
+}
+
+#[async_trait]
+impl ::ttrpc::r#async::MethodHandler for SnapshotRenewMethod {
+    async fn handler(&self, ctx: ::ttrpc::r#async::TtrpcContext, req: ::ttrpc::Request) -> ::ttrpc::Result<(u32, Vec<u8>)> {
+        ::ttrpc::async_request_handler!(self, ctx, req, shim_ext, SnapshotRenewRequest, snapshot_renew);
+    }
+}
+
+struct PauseSnapshotResumeMethod {
+    service: Arc<std::boxed::Box<dyn ShimExtService + Send + Sync>>,
+}
+
+#[async_trait]
+impl ::ttrpc::r#async::MethodHandler for PauseSnapshotResumeMethod {
+    async fn handler(&self, ctx: ::ttrpc::r#async::TtrpcContext, req: ::ttrpc::Request) -> ::ttrpc::Result<(u32, Vec<u8>)> {
+        ::ttrpc::async_request_handler!(self, ctx, req, shim_ext, PauseSnapshotResumeRequest, pause_snapshot_resume);
+    }
+}
+
 #[async_trait]
 pub trait ShimExtService: Sync {
     async fn hotplug_virtio_fs(&self, _ctx: &::ttrpc::r#async::TtrpcContext, _req: super::shim_ext::HotplugVirtioFsRequest) -> ::ttrpc::Result<super::shim_ext::HotplugVirtioFsResponse> {
         Err(::ttrpc::Error::RpcStatus(::ttrpc::get_status(::ttrpc::Code::NOT_FOUND, "/cube.shim.ext.v1.ShimExtService/HotplugVirtioFs is not supported".to_string())))
+    }
+    async fn snapshot_pause(&self, _ctx: &::ttrpc::r#async::TtrpcContext, _req: super::shim_ext::SnapshotPauseRequest) -> ::ttrpc::Result<super::shim_ext::SnapshotPauseResponse> {
+        Err(::ttrpc::Error::RpcStatus(::ttrpc::get_status(::ttrpc::Code::NOT_FOUND, "/cube.shim.ext.v1.ShimExtService/SnapshotPause is not supported".to_string())))
+    }
+    async fn snapshot(&self, _ctx: &::ttrpc::r#async::TtrpcContext, _req: super::shim_ext::SnapshotRequest) -> ::ttrpc::Result<super::shim_ext::SnapshotResponse> {
+        Err(::ttrpc::Error::RpcStatus(::ttrpc::get_status(::ttrpc::Code::NOT_FOUND, "/cube.shim.ext.v1.ShimExtService/Snapshot is not supported".to_string())))
+    }
+    async fn snapshot_resume(&self, _ctx: &::ttrpc::r#async::TtrpcContext, _req: super::shim_ext::SnapshotResumeRequest) -> ::ttrpc::Result<super::shim_ext::SnapshotResumeResponse> {
+        Err(::ttrpc::Error::RpcStatus(::ttrpc::get_status(::ttrpc::Code::NOT_FOUND, "/cube.shim.ext.v1.ShimExtService/SnapshotResume is not supported".to_string())))
+    }
+    async fn snapshot_renew(&self, _ctx: &::ttrpc::r#async::TtrpcContext, _req: super::shim_ext::SnapshotRenewRequest) -> ::ttrpc::Result<super::shim_ext::SnapshotRenewResponse> {
+        Err(::ttrpc::Error::RpcStatus(::ttrpc::get_status(::ttrpc::Code::NOT_FOUND, "/cube.shim.ext.v1.ShimExtService/SnapshotRenew is not supported".to_string())))
+    }
+    async fn pause_snapshot_resume(&self, _ctx: &::ttrpc::r#async::TtrpcContext, _req: super::shim_ext::PauseSnapshotResumeRequest) -> ::ttrpc::Result<super::shim_ext::PauseSnapshotResumeResponse> {
+        Err(::ttrpc::Error::RpcStatus(::ttrpc::get_status(::ttrpc::Code::NOT_FOUND, "/cube.shim.ext.v1.ShimExtService/PauseSnapshotResume is not supported".to_string())))
     }
 }
 
@@ -63,6 +158,21 @@ pub fn create_shim_ext_service(service: Arc<std::boxed::Box<dyn ShimExtService +
 
     methods.insert("/cube.shim.ext.v1.ShimExtService/HotplugVirtioFs".to_string(),
                     std::boxed::Box::new(HotplugVirtioFsMethod{service: service.clone()}) as std::boxed::Box<dyn ::ttrpc::r#async::MethodHandler + Send + Sync>);
+
+    methods.insert("/cube.shim.ext.v1.ShimExtService/SnapshotPause".to_string(),
+                    std::boxed::Box::new(SnapshotPauseMethod{service: service.clone()}) as std::boxed::Box<dyn ::ttrpc::r#async::MethodHandler + Send + Sync>);
+
+    methods.insert("/cube.shim.ext.v1.ShimExtService/Snapshot".to_string(),
+                    std::boxed::Box::new(SnapshotMethod{service: service.clone()}) as std::boxed::Box<dyn ::ttrpc::r#async::MethodHandler + Send + Sync>);
+
+    methods.insert("/cube.shim.ext.v1.ShimExtService/SnapshotResume".to_string(),
+                    std::boxed::Box::new(SnapshotResumeMethod{service: service.clone()}) as std::boxed::Box<dyn ::ttrpc::r#async::MethodHandler + Send + Sync>);
+
+    methods.insert("/cube.shim.ext.v1.ShimExtService/SnapshotRenew".to_string(),
+                    std::boxed::Box::new(SnapshotRenewMethod{service: service.clone()}) as std::boxed::Box<dyn ::ttrpc::r#async::MethodHandler + Send + Sync>);
+
+    methods.insert("/cube.shim.ext.v1.ShimExtService/PauseSnapshotResume".to_string(),
+                    std::boxed::Box::new(PauseSnapshotResumeMethod{service: service.clone()}) as std::boxed::Box<dyn ::ttrpc::r#async::MethodHandler + Send + Sync>);
 
     methods
 }

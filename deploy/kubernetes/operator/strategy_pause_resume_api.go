@@ -44,11 +44,12 @@ type nodeDeleteCheck struct {
 }
 
 type upgradeSandbox struct {
-	ID           string `json:"sandbox_id"`
-	Status       int    `json:"status"`
-	Backend      string `json:"backend"`
-	PauseStatus  string `json:"pause_status"`
-	RemoteStatus string `json:"remote_status"`
+	ID              string `json:"sandbox_id"`
+	Status          int    `json:"status"`
+	Backend         string `json:"backend"`
+	PauseSnapshotID string `json:"pause_snapshot_id"`
+	PauseStatus     string `json:"pause_status"`
+	RemoteStatus    string `json:"remote_status"`
 }
 
 type upgradeAPI struct {
@@ -179,10 +180,21 @@ func (api upgradeAPI) inventory(ctx context.Context, node string) ([]upgradeSand
 }
 
 func (api upgradeAPI) updateSandbox(ctx context.Context, action, id string) error {
+	return api.sendSandboxUpdate(ctx, action, id, "")
+}
+
+func (api upgradeAPI) reconcilePause(ctx context.Context, id, expectedSnapshotID string) error {
+	return api.sendSandboxUpdate(ctx, "pause", id, expectedSnapshotID)
+}
+
+func (api upgradeAPI) sendSandboxUpdate(ctx context.Context, action, id, expectedSnapshotID string) error {
 	var result struct {
 		Ret *masterStatus `json:"ret"`
 	}
 	request := map[string]string{"requestID": rand.Text(), "sandbox_id": id, "action": action}
+	if expectedSnapshotID != "" {
+		request["expected_pause_snapshot_id"] = expectedSnapshotID
+	}
 	if err := api.request(ctx, http.MethodPost, api.master+"/cube/sandbox/update", request, &result); err != nil {
 		return err
 	}

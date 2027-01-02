@@ -150,6 +150,9 @@ func (m *Manager) Attach(ctx context.Context, req *AttachRequest) (*AttachResult
 		}
 		acquired = !ar.AlreadyHeld
 		req.RefCount = ar.Before // 0 = mount needed
+		if req.ForceHostMount {
+			req.RefCount = 0
+		}
 	}
 
 	res, pluginErr := p.Attach(ctx, req)

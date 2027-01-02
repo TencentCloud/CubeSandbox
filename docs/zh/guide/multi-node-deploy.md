@@ -39,6 +39,7 @@
 
 - **物理机或裸金属服务器**（不支持嵌套虚拟化）
 - **Linux 内核版本 ≥ 5.4**（`uname -r`）
+- **CubeEgress**：计算节点 Linux 内核 **≥ 5.4.259**。见[出网安全代理 · 宿主机内核](./security-proxy.md#宿主机内核)。
 - **x86_64** 或 **aarch64**（ARM64）架构，**已启用 KVM**（`ls /dev/kvm`）
 - **Docker** 已安装并运行
 - 所有集群节点（包括控制节点和所有计算节点）均已启用**时间同步**，可使用 `chrony`、`ntpd`、`systemd-timesyncd`、PTP 或其他合适的时间同步方案

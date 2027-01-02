@@ -6,16 +6,24 @@ package templatecenter
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func TestAliasStoreMySQL(t *testing.T) {
@@ -76,6 +84,15 @@ func runAliasStoreCases(t *testing.T, db *gorm.DB) {
 	t.Run("SetTemplateAliasIdempotentReclaim", func(t *testing.T) {
 		testSetTemplateAliasIdempotentReclaim(t, db)
 	})
+	t.Run("AliasNoopKeepsCaches", func(t *testing.T) {
+		testAliasNoopKeepsCaches(t, db)
+	})
+	t.Run("PublishStatusSemanticChanges", func(t *testing.T) {
+		testPublishStatusSemanticChanges(t, db)
+	})
+	t.Run("PublishRetryEndsWithoutChanges", func(t *testing.T) {
+		testPublishRetryEndsWithoutChanges(t, db)
+	})
 	t.Run("ClearAliasSyncsCreateRedoLeavesCommit", func(t *testing.T) {
 		testClearAliasSyncsCreateRedoLeavesCommit(t, db)
 	})
@@ -87,6 +104,18 @@ func runAliasStoreCases(t *testing.T, db *gorm.DB) {
 	})
 	t.Run("SetAliasTransferFromDeletingHolderInvalidatesBothQueryCaches", func(t *testing.T) {
 		testSetAliasTransferFromDeletingHolderInvalidatesBothQueryCaches(t, db)
+	})
+	t.Run("SetAliasTransferUsesCurrentHolder", func(t *testing.T) {
+		testSetAliasTransferUsesCurrentHolder(t, db, false)
+	})
+	t.Run("SetAliasTransferCurrentHolderSyncFailureRollsBack", func(t *testing.T) {
+		testSetAliasTransferUsesCurrentHolder(t, db, true)
+	})
+	t.Run("SetAliasLocksHolderUntilCommit", func(t *testing.T) {
+		testSetAliasLocksHolderUntilCommit(t, db)
+	})
+	t.Run("ClaimAliasDoesNotReleaseConcurrentHolder", func(t *testing.T) {
+		testClaimAliasDoesNotReleaseConcurrentHolder(t, db)
 	})
 	t.Run("PublishStatusTransferInvalidatesBothQueryCaches", func(t *testing.T) {
 		testPublishStatusTransferInvalidatesBothQueryCaches(t, db)
@@ -444,9 +473,11 @@ func testSetAliasSyncFailureRollsBackDisplayName(t *testing.T, db *gorm.DB) {
 		RequestJSON: "not-json",
 	})
 	cleanupTemplatesAndJobs(t, db, []string{tplID}, []string{jobID})
+	published := captureAliasInvalidations(t, nil)
 
 	err := SetTemplateAlias(context.Background(), tplID, alias)
 	require.Error(t, err)
+	assert.Empty(t, published(), "rolled-back writes must not publish")
 
 	def, err := GetDefinition(context.Background(), tplID)
 	require.NoError(t, err)
@@ -460,16 +491,27 @@ func testSetAliasSyncFailureRollsBackDisplayName(t *testing.T, db *gorm.DB) {
 func testOperatorClaimRejectsNonReadyTarget(t *testing.T, db *gorm.DB) {
 	suf := aliasCaseSuffix()
 	tplID := "tpl-pending-" + suf
+	holderID := "tpl-pending-holder-" + suf
 	alias := "alias-pending-" + suf
 	insertTemplate(t, db, tplID, StatusPending, "")
-	cleanupTemplatesAndJobs(t, db, []string{tplID}, nil)
+	insertReadyTemplate(t, db, holderID, alias)
+	cleanupTemplatesAndJobs(t, db, []string{tplID, holderID}, nil)
 
 	err := SetTemplateAlias(context.Background(), tplID, alias)
+	require.ErrorIs(t, err, ErrTemplateNotReady)
+	err = db.Transaction(func(tx *gorm.DB) error {
+		displaced, err := claimTemplateAliasTx(tx, tplID, alias)
+		assert.Empty(t, displaced)
+		return err
+	})
 	require.ErrorIs(t, err, ErrTemplateNotReady)
 
 	def, err := GetDefinition(context.Background(), tplID)
 	require.NoError(t, err)
 	assert.Empty(t, def.DisplayName, "non-READY operator claim must not write display_name")
+	holder, err := GetDefinition(context.Background(), holderID)
+	require.NoError(t, err)
+	assert.Equal(t, alias, holder.DisplayName, "failed direct claim must roll back the holder release")
 }
 
 func testSetTemplateAliasIdempotentReclaim(t *testing.T, db *gorm.DB) {
@@ -478,8 +520,15 @@ func testSetTemplateAliasIdempotentReclaim(t *testing.T, db *gorm.DB) {
 	alias := "alias-set-reclaim-" + suf
 	insertReadyTemplate(t, db, tplID, alias)
 	cleanupTemplatesAndJobs(t, db, []string{tplID}, nil)
+	published := captureAliasInvalidations(t, nil)
 
 	require.NoError(t, SetTemplateAlias(context.Background(), tplID, alias))
+	assert.Empty(t, published())
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		displaced, err := claimTemplateAliasTx(tx, tplID, alias)
+		assert.Empty(t, displaced, "idempotent reclaim must not report a displaced holder")
+		return err
+	}))
 	def, err := GetDefinition(context.Background(), tplID)
 	require.NoError(t, err)
 	assert.Equal(t, alias, def.DisplayName)
@@ -528,11 +577,260 @@ func testClearAliasSyncsCreateRedoLeavesCommit(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, commitJSON, loadJob(commitID).RequestJSON, "COMMIT RequestJSON must be byte-identical after clear")
 }
 
+func testAliasNoopKeepsCaches(t *testing.T, db *gorm.DB) {
+	for _, tc := range []struct {
+		name                           string
+		clear, locked, repair, badJSON bool
+	}{
+		{name: "SameAlias"},
+		{name: "JobOnlyRepair", repair: true},
+		{name: "BadJSONRollback", repair: true, badJSON: true},
+		{name: "AlreadyEmptyClear", clear: true, repair: true},
+		{name: "AlreadyEmptyLockedClear", clear: true, locked: true, repair: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			suf := aliasCaseSuffix()
+			id, alias := "tpl-noop-"+suf, "alias-noop-"+suf
+			if tc.clear {
+				alias = ""
+			}
+			insertReadyTemplate(t, db, id, alias)
+			payload := `{"alias":"` + alias + `","source_image_ref":"img"}`
+			if tc.repair {
+				payload = `{"alias":"stale","source_image_ref":"img"}`
+			}
+			jobs := []models.TemplateImageJob{
+				{JobID: "create-" + suf, TemplateID: id, RequestID: "create-" + suf, Operation: JobOperationCreate, Status: JobStatusReady, AttemptNo: 1, RequestJSON: payload},
+				{JobID: "redo-" + suf, TemplateID: id, RequestID: "redo-" + suf, Operation: JobOperationRedo, Status: JobStatusReady, AttemptNo: 2, RequestJSON: payload},
+			}
+			if tc.badJSON {
+				jobs[0].RequestJSON = "not-json"
+			}
+			for i := range jobs {
+				insertImageJob(t, db, &jobs[i])
+			}
+			cleanupTemplatesAndJobs(t, db, []string{id}, []string{jobs[0].JobID, jobs[1].JobID})
+			t.Cleanup(func() { invalidateTemplateCaches(id) })
+			primeTemplateQueryCaches(id)
+			published := captureAliasInvalidations(t, nil)
+			mutate := SetTemplateAlias
+			if tc.locked {
+				mutate = setTemplateAliasLocked
+			}
+			err := mutate(context.Background(), id, alias)
+			if tc.badJSON {
+				require.ErrorContains(t, err, jobs[0].JobID)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Empty(t, published())
+			requireTemplateQueryCachesHit(t, id)
+			def, err := GetDefinition(context.Background(), id)
+			require.NoError(t, err)
+			assert.Equal(t, alias, def.DisplayName)
+			for _, before := range jobs {
+				var after models.TemplateImageJob
+				require.NoError(t, db.Where("job_id = ?", before.JobID).First(&after).Error)
+				if tc.repair && !tc.clear && !tc.badJSON {
+					assert.JSONEq(t, `{"alias":"`+alias+`","source_image_ref":"img"}`, after.RequestJSON)
+				} else {
+					assert.Equal(t, before.RequestJSON, after.RequestJSON)
+				}
+			}
+		})
+	}
+}
+
+func testPublishStatusSemanticChanges(t *testing.T, db *gorm.DB) {
+	for _, tc := range []struct {
+		name, mode, beforeStatus, beforeError, status, lastError string
+	}{
+		{"SelfHolderNoop", "self", StatusReady, "same", StatusReady, "same"},
+		{"SelfHolderHistoricalWhitespace", "whitespace", StatusReady, "same", StatusReady, "same"},
+		{"StatusOnly", "self", StatusPending, "same", StatusReady, "same"},
+		{"LastErrorOnly", "self", StatusReady, "old", StatusReady, ""},
+		{"FallbackNoop", "fallback", StatusReady, "same", StatusReady, "same"},
+		{"FallbackStatusOnly", "fallback", StatusPending, "same", StatusReady, "same"},
+		{"FallbackLastErrorOnly", "fallback", StatusReady, "old", StatusReady, ""},
+		{"LosesArbitrationNoop", "loses", StatusReady, "same", StatusReady, "same"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			suf := aliasCaseSuffix()
+			id, jobID, alias := "tpl-semantic-"+suf, "job-semantic-"+suf, "alias-semantic-"+suf
+			beforeAlias := ""
+			if tc.mode == "self" || tc.mode == "whitespace" {
+				beforeAlias = alias
+				if tc.mode == "whitespace" {
+					beforeAlias += " "
+				}
+			} else if tc.mode == "fallback" {
+				alias = strings.Repeat("a", 300)
+			}
+			insertTemplate(t, db, id, tc.beforeStatus, beforeAlias)
+			require.NoError(t, db.Model(&models.TemplateDefinition{}).Where("template_id = ?", id).
+				Updates(map[string]any{"last_error": tc.beforeError, "updated_at": time.Unix(1, 0)}).Error)
+			insertCreateJob(t, db, id, jobID, alias)
+			ids, jobIDs := []string{id}, []string{jobID}
+			if tc.mode == "loses" {
+				holderID, holderJobID := "holder-"+suf, "holder-job-"+suf
+				insertReadyTemplate(t, db, holderID, alias)
+				insertCreateJob(t, db, holderID, holderJobID, alias)
+				ids, jobIDs = append(ids, holderID), append(jobIDs, holderJobID)
+			}
+			cleanupTemplatesAndJobs(t, db, ids, jobIDs)
+			t.Cleanup(func() {
+				for _, id := range ids {
+					invalidateTemplateCaches(id)
+				}
+			})
+			primeTemplateQueryCaches(ids...)
+			published := captureAliasInvalidations(t, nil)
+			_, warning, err := publishTemplateStatusWithAlias(context.Background(), id, jobID, tc.status, tc.lastError)
+			require.NoError(t, err)
+			if tc.mode == "fallback" {
+				assert.Contains(t, warning, "could not be claimed")
+			} else {
+				assert.Empty(t, warning)
+			}
+			def, err := GetDefinition(context.Background(), id)
+			require.NoError(t, err)
+			assert.Equal(t, tc.status, def.Status)
+			assert.Equal(t, tc.lastError, def.LastError)
+			assert.True(t, def.UpdatedAt.After(time.Unix(1, 0)), "updated_at changes alone must not publish")
+			if tc.mode == "whitespace" {
+				assert.Contains(t, []string{beforeAlias, alias}, def.DisplayName)
+			} else {
+				assert.Equal(t, beforeAlias, def.DisplayName)
+			}
+			changed := def.DisplayName != beforeAlias || tc.beforeStatus != tc.status || tc.beforeError != tc.lastError
+			if changed {
+				assert.Equal(t, []string{id}, published())
+				requireTemplateQueryCachesMiss(t, id)
+			} else {
+				assert.Empty(t, published())
+				requireTemplateQueryCachesHit(t, ids...)
+			}
+		})
+	}
+}
+
+func testPublishRetryEndsWithoutChanges(t *testing.T, db *gorm.DB) {
+	suf := aliasCaseSuffix()
+	holderID, id, alias := "tpl-retry-holder-"+suf, "tpl-retry-"+suf, "alias-retry-"+suf
+	holderJobID, jobID := "job-retry-holder-"+suf, "job-retry-"+suf
+	insertReadyTemplate(t, db, holderID, alias)
+	insertTemplate(t, db, id, StatusPending, "")
+	insertCreateJob(t, db, holderID, holderJobID, alias)
+	insertCreateJob(t, db, id, jobID, alias)
+	cleanupTemplatesAndJobs(t, db, []string{holderID, id}, []string{holderJobID, jobID})
+	t.Cleanup(func() { invalidateTemplateCaches(holderID); invalidateTemplateCaches(id) })
+	primeTemplateQueryCaches(holderID, id)
+	published := captureAliasInvalidations(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ctx = context.WithValue(ctx, aliasQueryBarrierContextKey{}, true)
+	reached, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(resume) }) }
+	defer release()
+	var attempts atomic.Int32
+	var injected atomic.Bool
+	name := "alias_retry_noop_" + suf
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(name, func(tx *gorm.DB) {
+		_, definition := tx.Statement.Dest.(*models.TemplateDefinition)
+		_, locked := tx.Statement.Clauses["FOR"]
+		if tx.Statement.Context.Value(aliasQueryBarrierContextKey{}) != true || !definition || !locked ||
+			strings.Contains(fmt.Sprint(tx.Statement.Clauses["WHERE"]), "alias_key") {
+			return
+		}
+		if attempts.Add(1) != 2 {
+			return
+		}
+		close(reached)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+			tx.AddError(ctx.Err())
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, db.Callback().Query().Remove(name)) })
+	require.NoError(t, db.Callback().Update().After("gorm:update").Register(name, func(tx *gorm.DB) {
+		values, _ := tx.Statement.Dest.(map[string]any)
+		if _, metadata := values["last_error"]; !metadata || tx.Error != nil ||
+			tx.Statement.Context.Value(aliasQueryBarrierContextKey{}) != true || !injected.CompareAndSwap(false, true) {
+			return
+		}
+		if db.Dialector.Name() == "mysql" {
+			tx.AddError(&mysql.MySQLError{Number: 1213, Message: "injected alias rollback"})
+		} else {
+			tx.AddError(&pgconn.PgError{Code: "40P01", Message: "injected alias rollback"})
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove(name)) })
+	done := startPausedAliasMutation(t, release, func() error {
+		_, _, err := publishTemplateStatusWithAlias(ctx, id, jobID, StatusReady, "")
+		return err
+	})
+	waitForAliasMutationPause(t, ctx, reached, done)
+	require.True(t, injected.Load())
+	assert.Empty(t, published())
+	requireTemplateQueryCachesHit(t, holderID, id)
+	for templateID, wantAlias := range map[string]string{holderID: alias, id: ""} {
+		def, err := GetDefinition(context.Background(), templateID)
+		require.NoError(t, err)
+		assert.Equal(t, wantAlias, def.DisplayName, "first transfer must roll back")
+	}
+	var holderJob models.TemplateImageJob
+	require.NoError(t, db.Where("job_id = ?", holderJobID).First(&holderJob).Error)
+	assert.Equal(t, alias, aliasFromRequestJSON(holderJob.RequestJSON))
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&models.TemplateDefinition{}).Where("template_id = ?", holderID).Update("display_name", "").Error; err != nil {
+			return err
+		}
+		if err := syncCreateRedoImageJobAliasTx(tx, holderID, ""); err != nil {
+			return err
+		}
+		return tx.Model(&models.TemplateDefinition{}).Where("template_id = ?", id).
+			Updates(map[string]any{"display_name": alias, "status": StatusReady, "last_error": ""}).Error
+	}))
+	release()
+	require.NoError(t, waitForAliasMutation(t, ctx, done))
+	assert.Equal(t, int32(2), attempts.Load())
+	assert.Empty(t, published(), "the rolled-back displaced holder must not leak into the no-op retry")
+	requireTemplateQueryCachesHit(t, holderID, id)
+}
+
+func captureAliasInvalidations(t *testing.T, observe func(string)) func() []string {
+	t.Helper()
+	oldPublish := publishTemplateCacheInvalidated
+	var mu sync.Mutex
+	var ids []string
+	publishTemplateCacheInvalidated = func(_ context.Context, id string) {
+		mu.Lock()
+		defer mu.Unlock()
+		ids = append(ids, id)
+		if observe != nil {
+			observe(id)
+		}
+	}
+	t.Cleanup(func() { publishTemplateCacheInvalidated = oldPublish })
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), ids...)
+	}
+}
+
 func primeTemplateQueryCaches(templateIDs ...string) {
 	infos := make([]TemplateInfo, 0, len(templateIDs))
 	for _, templateID := range templateIDs {
 		info := &TemplateInfo{TemplateID: templateID, Status: StatusReady, DisplayName: "cached-alias"}
 		setTemplateInfoCache(templateID, info)
+		templateDefinitionCache.Set(templateID, &sandboxtypes.CreateCubeSandboxReq{}, time.Minute)
+		setTemplateLocalityCache(templateID, []ReplicaStatus{{NodeID: "alias-cache-node", Status: ReplicaStatusReady}})
+		setTemplateKindCache(templateID, TemplateKindTemplate)
+		templateCommitCompatCache.Set(templateID, templateCommitCompatMeta{committed: true}, time.Minute)
+		localcache.RegisterTemplateReplica(templateID, "alias-cache-node", 1)
 		infos = append(infos, *info)
 	}
 	setTemplateListCache(infos)
@@ -543,6 +841,16 @@ func requireTemplateQueryCachesHit(t *testing.T, templateIDs ...string) {
 	for _, templateID := range templateIDs {
 		_, ok := getCachedTemplateInfo(templateID)
 		require.Truef(t, ok, "expected info cache hit for %s", templateID)
+		_, hit, err := getCachedTemplateRequest(templateID)
+		require.NoError(t, err)
+		require.Truef(t, hit, "expected request cache hit for %s", templateID)
+		_, hit = getCachedTemplateLocality(templateID)
+		require.True(t, hit, "locality cache: %s", templateID)
+		_, hit = getCachedTemplateKind(templateID)
+		require.True(t, hit, "kind cache: %s", templateID)
+		_, hit = templateCommitCompatCache.Get(templateID)
+		require.True(t, hit, "compat cache: %s", templateID)
+		require.NotNil(t, localcache.GetImageStateByNode(templateID, "alias-cache-node"))
 	}
 	_, ok := getCachedTemplateList()
 	require.True(t, ok, "expected list cache hit")
@@ -553,6 +861,9 @@ func requireTemplateQueryCachesMiss(t *testing.T, templateIDs ...string) {
 	for _, templateID := range templateIDs {
 		_, ok := getCachedTemplateInfo(templateID)
 		require.Falsef(t, ok, "expected info cache miss for %s", templateID)
+		_, hit, err := getCachedTemplateRequest(templateID)
+		require.NoError(t, err)
+		require.Falsef(t, hit, "expected request cache miss for %s", templateID)
 	}
 	_, ok := getCachedTemplateList()
 	require.False(t, ok, "expected list cache miss")
@@ -562,19 +873,33 @@ func testSetAliasInvalidatesQueryCaches(t *testing.T, db *gorm.DB) {
 	suf := aliasCaseSuffix()
 	tplID := "tpl-cache-set-" + suf
 	alias := "alias-cache-set-" + suf
+	jobID := "job-cache-set-" + suf
 	insertReadyTemplate(t, db, tplID, "")
-	cleanupTemplatesAndJobs(t, db, []string{tplID}, nil)
+	insertCreateJob(t, db, tplID, jobID, alias)
+	cleanupTemplatesAndJobs(t, db, []string{tplID}, []string{jobID})
 	t.Cleanup(func() { invalidateTemplateCaches(tplID) })
+	published := captureAliasInvalidations(t, func(string) { requireTemplateQueryCachesMiss(t, tplID) })
+
+	primeTemplateQueryCaches(tplID)
+	requireTemplateQueryCachesHit(t, tplID)
+	require.NoError(t, SetTemplateAlias(context.Background(), tplID, ""))
+	assert.Empty(t, published())
+	requireTemplateQueryCachesHit(t, tplID)
+	var job models.TemplateImageJob
+	require.NoError(t, db.Where("job_id = ?", jobID).First(&job).Error)
+	assert.Equal(t, `{"alias":"`+alias+`"}`, job.RequestJSON, "idempotent clear must preserve job JSON")
 
 	primeTemplateQueryCaches(tplID)
 	requireTemplateQueryCachesHit(t, tplID)
 	require.NoError(t, SetTemplateAlias(context.Background(), tplID, alias))
 	requireTemplateQueryCachesMiss(t, tplID)
+	assert.Equal(t, []string{tplID}, published())
 
 	primeTemplateQueryCaches(tplID)
 	requireTemplateQueryCachesHit(t, tplID)
 	require.NoError(t, SetTemplateAlias(context.Background(), tplID, ""))
 	requireTemplateQueryCachesMiss(t, tplID)
+	assert.Equal(t, []string{tplID, tplID}, published())
 }
 
 func testSetAliasTransferInvalidatesBothQueryCaches(t *testing.T, db *gorm.DB) {
@@ -643,6 +968,305 @@ func testSetAliasTransferFromDeletingHolderInvalidatesBothQueryCaches(t *testing
 	assert.Empty(t, aliasFromRequestJSON(oldJob.RequestJSON))
 }
 
+type aliasQueryBarrierContextKey struct{}
+
+func pauseAliasMutationQuery(t *testing.T, db *gorm.DB, match func(*gorm.DB) bool, prepare func(*gorm.DB)) (context.Context, <-chan struct{}, func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx = context.WithValue(ctx, aliasQueryBarrierContextKey{}, true)
+	reached := make(chan struct{})
+	resume := make(chan struct{})
+	var paused atomic.Bool
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(resume) }) }
+	name := "pause_alias_mutation_" + aliasCaseSuffix()
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register(name, func(tx *gorm.DB) {
+		if tx.Statement.Context.Value(aliasQueryBarrierContextKey{}) != true || !match(tx) || !paused.CompareAndSwap(false, true) {
+			return
+		}
+		if prepare != nil {
+			prepare(tx)
+		}
+		close(reached)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+			tx.AddError(ctx.Err())
+		}
+	}))
+	t.Cleanup(func() {
+		cancel()
+		release()
+		require.NoError(t, db.Callback().Query().Remove(name))
+	})
+	return ctx, reached, release
+}
+
+func startPausedAliasMutation(t *testing.T, resume func(), run func() error) <-chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		done <- run()
+	}()
+	t.Cleanup(func() {
+		resume()
+		select {
+		case <-finished:
+		case <-time.After(20 * time.Second):
+			t.Error("alias mutation did not finish before cleanup")
+		}
+	})
+	return done
+}
+
+func waitForAliasMutationPause(t *testing.T, ctx context.Context, reached <-chan struct{}, done <-chan error) {
+	t.Helper()
+	select {
+	case <-reached:
+	case err := <-done:
+		t.Fatalf("alias mutation returned before query barrier: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func waitForAliasMutation(t *testing.T, ctx context.Context, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+		return ctx.Err()
+	}
+}
+
+func testSetAliasTransferUsesCurrentHolder(t *testing.T, db *gorm.DB, failHolderSync bool) {
+	suf := aliasCaseSuffix()
+	originalID := "tpl-current-original-" + suf
+	holderID := "tpl-current-holder-" + suf
+	claimantID := "tpl-current-claimant-" + suf
+	alias := "alias-current-holder-" + suf
+	originalJobID := "job-current-original-" + suf
+	holderJobID := "job-current-holder-" + suf
+	claimantJobID := "job-current-claimant-" + suf
+	insertReadyTemplate(t, db, originalID, alias)
+	insertReadyTemplate(t, db, holderID, "")
+	insertReadyTemplate(t, db, claimantID, "")
+	insertCreateJob(t, db, originalID, originalJobID, alias)
+	insertCreateJob(t, db, holderID, holderJobID, "")
+	insertCreateJob(t, db, claimantID, claimantJobID, "")
+	jobIDs := []string{originalJobID, holderJobID, claimantJobID}
+	for _, id := range []string{holderID, claimantID} {
+		insertImageJob(t, db, &models.TemplateImageJob{JobID: "redo-" + id, TemplateID: id, RequestID: "req-redo-" + id,
+			Operation: JobOperationRedo, Status: JobStatusReady, RequestJSON: `{"alias":""}`, AttemptNo: 2})
+		jobIDs = append(jobIDs, "redo-"+id)
+	}
+	cleanupTemplatesAndJobs(t, db, []string{originalID, holderID, claimantID}, jobIDs)
+	t.Cleanup(func() {
+		invalidateTemplateCaches(originalID)
+		invalidateTemplateCaches(holderID)
+		invalidateTemplateCaches(claimantID)
+	})
+	var finalTransfer atomic.Bool
+	published := captureAliasInvalidations(t, func(string) {
+		if !finalTransfer.Load() {
+			return
+		}
+		readCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		// Independent reads must see committed definitions and both job kinds.
+		for id, wantAlias := range map[string]string{holderID: "", claimantID: alias} {
+			var def models.TemplateDefinition
+			assert.NoError(t, db.WithContext(readCtx).Where("template_id = ?", id).First(&def).Error)
+			assert.Equal(t, wantAlias, def.DisplayName, id)
+			var jobs []models.TemplateImageJob
+			assert.NoError(t, db.WithContext(readCtx).Where("template_id = ?", id).Find(&jobs).Error)
+			assert.Len(t, jobs, 2)
+			for _, job := range jobs {
+				assert.Equal(t, wantAlias, aliasFromRequestJSON(job.RequestJSON), job.JobID)
+			}
+			_, hit := getCachedTemplateInfo(id)
+			assert.False(t, hit, id)
+			_, hit, err := getCachedTemplateRequest(id)
+			assert.NoError(t, err)
+			assert.False(t, hit, id)
+		}
+		_, hit := getCachedTemplateList()
+		assert.False(t, hit)
+	})
+
+	ctx, reached, resume := pauseAliasMutationQuery(t, db, func(tx *gorm.DB) bool {
+		def, ok := tx.Statement.Dest.(*models.TemplateDefinition)
+		_, locked := tx.Statement.Clauses["FOR"]
+		return ok && locked && def.TemplateID == claimantID
+	}, func(tx *gorm.DB) {
+		var snapshot models.TemplateDefinition
+		if err := tx.Session(&gorm.Session{NewDB: true}).Where("template_id = ?", originalID).First(&snapshot).Error; err != nil {
+			tx.AddError(err)
+		} else if snapshot.DisplayName != alias {
+			tx.AddError(fmt.Errorf("unexpected initial alias holder: %q", snapshot.DisplayName))
+		}
+	})
+	defer resume()
+	done := startPausedAliasMutation(t, resume, func() error {
+		return SetTemplateAlias(ctx, claimantID, alias)
+	})
+	waitForAliasMutationPause(t, ctx, reached, done)
+	assert.Empty(t, published(), "an uncommitted mutation must not publish")
+
+	require.NoError(t, SetTemplateAlias(context.Background(), holderID, alias))
+	assert.ElementsMatch(t, []string{holderID, originalID}, published())
+	if failHolderSync {
+		require.NoError(t, db.Model(&models.TemplateImageJob{}).Where("job_id = ?", holderJobID).Update("request_json", "not-json").Error)
+	}
+	primeTemplateQueryCaches(originalID, holderID, claimantID)
+	requireTemplateQueryCachesHit(t, originalID, holderID, claimantID)
+	finalTransfer.Store(true)
+	resume()
+	err := waitForAliasMutation(t, ctx, done)
+	if failHolderSync {
+		require.ErrorContains(t, err, holderJobID)
+		assert.ElementsMatch(t, []string{holderID, originalID}, published(), "rollback must not publish")
+		requireTemplateQueryCachesHit(t, originalID, holderID, claimantID)
+	} else {
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []string{holderID, originalID, claimantID, holderID}, published())
+		requireTemplateQueryCachesMiss(t, holderID, claimantID)
+		_, ok := getCachedTemplateInfo(originalID)
+		require.True(t, ok, "the snapshot holder was not displaced by the final transfer")
+	}
+
+	for _, templateID := range []string{originalID, holderID, claimantID} {
+		def, err := GetDefinition(context.Background(), templateID)
+		require.NoError(t, err)
+		wantAlias := ""
+		if (failHolderSync && templateID == holderID) || (!failHolderSync && templateID == claimantID) {
+			wantAlias = alias
+		}
+		assert.Equal(t, wantAlias, def.DisplayName, templateID)
+	}
+	for _, jobID := range jobIDs {
+		var job models.TemplateImageJob
+		require.NoError(t, db.Where("job_id = ?", jobID).First(&job).Error)
+		if failHolderSync && jobID == holderJobID {
+			assert.Equal(t, "not-json", job.RequestJSON)
+			continue
+		}
+		wantAlias := ""
+		if (failHolderSync && job.TemplateID == holderID) || (!failHolderSync && job.TemplateID == claimantID) {
+			wantAlias = alias
+		}
+		assert.Equal(t, wantAlias, aliasFromRequestJSON(job.RequestJSON), jobID)
+		if failHolderSync && job.TemplateID == claimantID {
+			assert.Equal(t, `{"alias":""}`, job.RequestJSON, "claimant jobs must roll back unchanged")
+		}
+	}
+}
+
+func testSetAliasLocksHolderUntilCommit(t *testing.T, db *gorm.DB) {
+	suf := aliasCaseSuffix()
+	holderID := "tpl-locked-holder-" + suf
+	claimantID := "tpl-locked-claimant-" + suf
+	holderJobID := "job-locked-holder-" + suf
+	claimantJobID := "job-locked-claimant-" + suf
+	alias := "alias-locked-holder-" + suf
+	insertReadyTemplate(t, db, holderID, alias)
+	insertReadyTemplate(t, db, claimantID, "")
+	insertCreateJob(t, db, holderID, holderJobID, alias)
+	insertCreateJob(t, db, claimantID, claimantJobID, "")
+	cleanupTemplatesAndJobs(t, db, []string{holderID, claimantID}, []string{holderJobID, claimantJobID})
+	t.Cleanup(func() {
+		invalidateTemplateCaches(holderID)
+		invalidateTemplateCaches(claimantID)
+	})
+	primeTemplateQueryCaches(holderID, claimantID)
+	ctx, reached, resume := pauseAliasMutationQuery(t, db, func(tx *gorm.DB) bool {
+		_, ok := tx.Statement.Dest.(*models.TemplateDefinition)
+		return ok && strings.Contains(tx.Statement.SQL.String(), "alias_key =")
+	}, nil)
+	defer resume()
+	done := startPausedAliasMutation(t, resume, func() error {
+		return SetTemplateAlias(ctx, claimantID, alias)
+	})
+	waitForAliasMutationPause(t, ctx, reached, done)
+
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var holder models.TemplateDefinition
+		return tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Where("template_id = ?", holderID).First(&holder).Error
+	})
+	if db.Dialector.Name() == "mysql" {
+		var lockErr *mysql.MySQLError
+		require.ErrorAs(t, err, &lockErr)
+		assert.Equal(t, uint16(3572), lockErr.Number)
+	} else {
+		var lockErr *pgconn.PgError
+		require.ErrorAs(t, err, &lockErr)
+		assert.Equal(t, "55P03", lockErr.Code)
+	}
+	requireTemplateQueryCachesHit(t, holderID, claimantID)
+	resume()
+	require.NoError(t, waitForAliasMutation(t, ctx, done))
+	requireTemplateQueryCachesMiss(t, holderID, claimantID)
+	for jobID, wantAlias := range map[string]string{holderJobID: "", claimantJobID: alias} {
+		var job models.TemplateImageJob
+		require.NoError(t, db.Where("job_id = ?", jobID).First(&job).Error)
+		assert.Equal(t, wantAlias, aliasFromRequestJSON(job.RequestJSON))
+	}
+}
+
+func testClaimAliasDoesNotReleaseConcurrentHolder(t *testing.T, db *gorm.DB) {
+	suf := aliasCaseSuffix()
+	holderID := "tpl-empty-holder-" + suf
+	claimantID := "tpl-empty-claimant-" + suf
+	holderJobID := "job-empty-holder-" + suf
+	claimantJobID := "job-empty-claimant-" + suf
+	alias := "alias-empty-holder-" + suf
+	insertReadyTemplate(t, db, holderID, "")
+	insertReadyTemplate(t, db, claimantID, "")
+	insertCreateJob(t, db, holderID, holderJobID, "")
+	insertCreateJob(t, db, claimantID, claimantJobID, "")
+	cleanupTemplatesAndJobs(t, db, []string{holderID, claimantID}, []string{holderJobID, claimantJobID})
+	t.Cleanup(func() {
+		invalidateTemplateCaches(holderID)
+		invalidateTemplateCaches(claimantID)
+	})
+	ctx, reached, resume := pauseAliasMutationQuery(t, db, func(tx *gorm.DB) bool {
+		return errors.Is(tx.Error, gorm.ErrRecordNotFound) && strings.Contains(tx.Statement.SQL.String(), "alias_key =")
+	}, nil)
+	defer resume()
+	done := startPausedAliasMutation(t, resume, func() error {
+		return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if _, err := lockTemplateDefinitionTx(tx, claimantID); err != nil {
+				return err
+			}
+			_, err := claimTemplateAliasTx(tx, claimantID, alias)
+			return err
+		}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	})
+	waitForAliasMutationPause(t, ctx, reached, done)
+	require.NoError(t, SetTemplateAlias(context.Background(), holderID, alias))
+	primeTemplateQueryCaches(holderID, claimantID)
+	resume()
+	err := waitForAliasMutation(t, ctx, done)
+	require.Error(t, err)
+	require.True(t, IsDuplicateAliasError(err), "concurrent alias claim must preserve the HTTP 409 error: %v", err)
+	requireTemplateQueryCachesHit(t, holderID, claimantID)
+	holder, err := GetTemplateByAlias(context.Background(), alias)
+	require.NoError(t, err)
+	assert.Equal(t, holderID, holder.TemplateID)
+	claimant, err := GetDefinition(context.Background(), claimantID)
+	require.NoError(t, err)
+	assert.Empty(t, claimant.DisplayName)
+	for jobID, wantAlias := range map[string]string{holderJobID: alias, claimantJobID: ""} {
+		var job models.TemplateImageJob
+		require.NoError(t, db.Where("job_id = ?", jobID).First(&job).Error)
+		assert.Equal(t, wantAlias, aliasFromRequestJSON(job.RequestJSON))
+	}
+}
+
 func testPublishStatusTransferInvalidatesBothQueryCaches(t *testing.T, db *gorm.DB) {
 	suf := aliasCaseSuffix()
 	oldTemplateID := "tpl-cache-publish-old-" + suf
@@ -667,10 +1291,22 @@ func testPublishStatusTransferInvalidatesBothQueryCaches(t *testing.T, db *gorm.
 		invalidateTemplateCaches(newTemplateID)
 	})
 
+	published := captureAliasInvalidations(t, func(string) {
+		requireTemplateQueryCachesMiss(t, oldTemplateID, newTemplateID)
+		readCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for id, wantAlias := range map[string]string{oldTemplateID: "", newTemplateID: alias} {
+			var def models.TemplateDefinition
+			require.NoError(t, db.WithContext(readCtx).Where("template_id = ?", id).First(&def).Error)
+			assert.Equal(t, StatusReady, def.Status)
+			assert.Equal(t, wantAlias, def.DisplayName)
+		}
+	})
 	primeTemplateQueryCaches(oldTemplateID, newTemplateID)
 	requireTemplateQueryCachesHit(t, oldTemplateID, newTemplateID)
 	displayName, warning, err := publishTemplateStatusWithAlias(context.Background(), newTemplateID, newJobID, StatusReady, "")
 	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{newTemplateID, oldTemplateID}, published())
 	require.Empty(t, warning)
 	require.Equal(t, alias, displayName)
 	requireTemplateQueryCachesMiss(t, oldTemplateID, newTemplateID)
@@ -704,10 +1340,20 @@ func testPublishStatusClaimFailureInvalidatesQueryCaches(t *testing.T, db *gorm.
 	cleanupTemplatesAndJobs(t, db, []string{templateID}, []string{jobID})
 	t.Cleanup(func() { invalidateTemplateCaches(templateID) })
 
+	published := captureAliasInvalidations(t, func(string) {
+		requireTemplateQueryCachesMiss(t, templateID)
+		readCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var def models.TemplateDefinition
+		require.NoError(t, db.WithContext(readCtx).Where("template_id = ?", templateID).First(&def).Error)
+		assert.Equal(t, StatusReady, def.Status)
+		assert.Empty(t, def.DisplayName)
+	})
 	primeTemplateQueryCaches(templateID)
 	requireTemplateQueryCachesHit(t, templateID)
 	displayName, warning, err := publishTemplateStatusWithAlias(context.Background(), templateID, jobID, StatusReady, "")
 	require.NoError(t, err)
+	assert.Equal(t, []string{templateID}, published(), "only the committed fallback may publish")
 	assert.Empty(t, displayName)
 	assert.Contains(t, warning, "could not be claimed")
 	requireTemplateQueryCachesMiss(t, templateID)

@@ -11,9 +11,28 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
+
+func setHostMountEnabledForTest(t *testing.T, enabled bool) {
+	t.Helper()
+	cfg := ensureSandboxTestConfig(t)
+	if cfg.ExtraConf == nil {
+		cfg.ExtraConf = &config.ExtraConf{}
+	}
+	prev := cfg.ExtraConf.EnableHostMount
+	cfg.ExtraConf.EnableHostMount = enabled
+	t.Cleanup(func() {
+		cfg.ExtraConf.EnableHostMount = prev
+	})
+}
+
+func enableHostMountForTest(t *testing.T) {
+	t.Helper()
+	setHostMountEnabledForTest(t, true)
+}
 
 func TestInjectHostDirMounts_AllowedPrefix(t *testing.T) {
 	tests := []struct {
@@ -103,6 +122,7 @@ func TestInjectHostDirMounts_AllowedPrefix(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			enableHostMountForTest(t)
 			raw, err := json.Marshal(tt.opts)
 			if err != nil {
 				t.Fatal(err)
@@ -121,6 +141,7 @@ func TestInjectHostDirMounts_AllowedPrefix(t *testing.T) {
 }
 
 func TestInjectHostDirMounts_MalformedJSON(t *testing.T) {
+	enableHostMountForTest(t)
 	req := &types.CreateCubeSandboxReq{
 		Annotations: map[string]string{
 			AnnotationHostDirMount: `not valid json`,
@@ -129,6 +150,88 @@ func TestInjectHostDirMounts_MalformedJSON(t *testing.T) {
 	err := injectHostDirMounts(context.Background(), req)
 	if err == nil {
 		t.Error("expected error for malformed JSON annotation, got nil")
+	}
+}
+
+func TestInjectHostDirMounts_Disabled(t *testing.T) {
+	setHostMountEnabledForTest(t, false)
+
+	req := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			AnnotationHostDirMount: `[{"hostPath":"/data/shared/data","mountPath":"/mnt/data"}]`,
+		},
+		Containers: []*types.Container{{Name: "work"}},
+	}
+	err := injectHostDirMounts(context.Background(), req)
+	if err == nil {
+		t.Fatal("expected error when host-mount is disabled")
+	}
+	if err.Error() != errHostMountDisabled.Error() {
+		t.Fatalf("error=%q, want %q", err.Error(), errHostMountDisabled.Error())
+	}
+	if len(req.Volumes) != 0 {
+		t.Fatalf("disabled host-mount must not inject volumes, got %d", len(req.Volumes))
+	}
+}
+
+func TestInjectHostDirMounts_DisabledHostDirVolume(t *testing.T) {
+	setHostMountEnabledForTest(t, false)
+	req := &types.CreateCubeSandboxReq{
+		Volumes: []*types.Volume{{
+			VolumeSource: &types.VolumeSource{
+				HostDirVolumeSources: &types.HostDirVolumeSources{
+					VolumeSources: []*types.HostDirSource{
+						{Name: "host-vol", HostPath: "/data/shared/data"},
+					},
+				},
+			},
+		}},
+		Containers: []*types.Container{{Name: "work"}},
+	}
+	err := injectHostDirMounts(context.Background(), req)
+	if err == nil {
+		t.Fatal("expected error for host_dir volume when host-mount is disabled")
+	}
+	if err.Error() != errHostMountDisabled.Error() {
+		t.Fatalf("error=%q, want %q", err.Error(), errHostMountDisabled.Error())
+	}
+}
+
+func TestInjectHostDirMounts_DisabledEmptyListIsNoop(t *testing.T) {
+	setHostMountEnabledForTest(t, false)
+
+	for _, raw := range []string{"[]", "null", "NULL", " [] "} {
+		t.Run(raw, func(t *testing.T) {
+			req := &types.CreateCubeSandboxReq{
+				Annotations: map[string]string{
+					AnnotationHostDirMount: raw,
+				},
+				Containers: []*types.Container{{Name: "work"}},
+			}
+			if err := injectHostDirMounts(context.Background(), req); err != nil {
+				t.Fatalf("empty host-mount %q must be a no-op when disabled, got %v", raw, err)
+			}
+			if len(req.Volumes) != 0 {
+				t.Fatalf("empty host-mount must not inject volumes, got %d", len(req.Volumes))
+			}
+		})
+	}
+}
+
+func TestInjectHostDirMounts_DisabledMalformedJSON(t *testing.T) {
+	setHostMountEnabledForTest(t, false)
+
+	req := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			AnnotationHostDirMount: `not valid json`,
+		},
+	}
+	err := injectHostDirMounts(context.Background(), req)
+	if err == nil {
+		t.Fatal("expected error for malformed JSON annotation when host-mount is disabled")
+	}
+	if err.Error() != errHostMountDisabled.Error() {
+		t.Fatalf("error=%q, want %q", err.Error(), errHostMountDisabled.Error())
 	}
 }
 
@@ -248,32 +351,70 @@ func TestPluginVolumeMountsEqual(t *testing.T) {
 
 func TestValidateHostPath(t *testing.T) {
 	tests := []struct {
-		name     string
-		path     string
-		wantErr  bool
-		wantPath string
+		name            string
+		path            string
+		wantErr         bool
+		wantPath        string
+		wantAllowedRoot string
 	}{
-		{"under allowed prefix", "/data/shared/foo", false, "/data/shared/foo"},
-		{"exact allowed dir", "/data/shared", false, "/data/shared"},
-		{"traversal escape", "/data/shared/../secret", true, ""},
-		{"unrelated path", "/tmp/data", true, ""},
-		{"prefix spoof", "/data/shared_hack/x", true, ""},
-		{"path with dots cleaned", "/data/shared/a/../b", false, "/data/shared/b"},
+		{"under allowed prefix", "/data/shared/foo", false, "/data/shared/foo", "/data/shared"},
+		{"exact allowed dir", "/data/shared", false, "/data/shared", "/data/shared"},
+		{"traversal escape", "/data/shared/../secret", true, "", ""},
+		{"unrelated path", "/tmp/data", true, "", ""},
+		{"prefix spoof", "/data/shared_hack/x", true, "", ""},
+		{"path with dots cleaned", "/data/shared/a/../b", false, "/data/shared/b", "/data/shared"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := validateHostPath(tt.path)
+			got, gotRoot, err := validateHostPath(tt.path)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("validateHostPath(%q) error = %v, wantErr %v", tt.path, err, tt.wantErr)
 			}
 			if !tt.wantErr && got != tt.wantPath {
 				t.Errorf("validateHostPath(%q) = %q, want %q", tt.path, got, tt.wantPath)
 			}
+			if !tt.wantErr && gotRoot != tt.wantAllowedRoot {
+				t.Errorf("validateHostPath(%q) allowedRoot = %q, want %q", tt.path, gotRoot, tt.wantAllowedRoot)
+			}
 		})
 	}
 }
 
+func TestValidateHostPathUsesBroadestMatchingPrefix(t *testing.T) {
+	cfg := ensureSandboxTestConfig(t)
+	if cfg.ExtraConf == nil {
+		cfg.ExtraConf = &config.ExtraConf{}
+	}
+	prev := cfg.ExtraConf.AllowedHostMountPrefixes
+	t.Cleanup(func() { cfg.ExtraConf.AllowedHostMountPrefixes = prev })
+
+	for _, prefixes := range [][]string{
+		{"/data/shared/a", "/data/shared/", "/data/shared/a/b/", "/mnt/nfs/"},
+		{"/data/shared/a/b/", "/mnt/nfs", "/data/shared/a/", "/data/shared"},
+	} {
+		cfg.ExtraConf.AllowedHostMountPrefixes = prefixes
+		tests := []struct {
+			path            string
+			wantAllowedRoot string
+		}{
+			{"/data/shared/a", "/data/shared"},
+			{"/data/shared/a/file", "/data/shared"},
+			{"/data/shared/a/b", "/data/shared"},
+			{"/data/shared/a/b/file", "/data/shared"},
+			{"/data/shared/other", "/data/shared"},
+			{"/mnt/nfs/x", "/mnt/nfs"},
+		}
+		for _, tt := range tests {
+			got, allowedRoot, err := validateHostPath(tt.path)
+			require.NoError(t, err, "prefixes=%v path=%s", prefixes, tt.path)
+			require.Equal(t, tt.path, got)
+			require.Equal(t, tt.wantAllowedRoot, allowedRoot, "prefixes=%v path=%s", prefixes, tt.path)
+		}
+	}
+}
+
 func TestInjectHostDirMountsSetsHostPathOnVolumeMount(t *testing.T) {
+	enableHostMountForTest(t)
 	req := &types.CreateCubeSandboxReq{
 		Annotations: map[string]string{
 			AnnotationHostDirMount: `[{"hostPath":"/data/shared/data","mountPath":"/mnt/data","readOnly":true}]`,
@@ -297,6 +438,7 @@ func TestInjectHostDirMountsSetsHostPathOnVolumeMount(t *testing.T) {
 }
 
 func TestInjectHostDirMountsIsIdempotentForSnapshotRestore(t *testing.T) {
+	enableHostMountForTest(t)
 	req := &types.CreateCubeSandboxReq{
 		Annotations: map[string]string{
 			AnnotationHostDirMount: `[

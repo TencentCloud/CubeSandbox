@@ -942,3 +942,695 @@ fn nbd_max_io_size_updates_kernel_max_sectors_and_writearound_io() {
         drop(guard);
     }
 }
+
+fn read_prom_gauge(metrics_addr: &str, metric: &str) -> u64 {
+    let mut stream = std::net::TcpStream::connect(metrics_addr).expect("connect metrics");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    for line in resp.lines() {
+        if let Some(rest) = line.strip_prefix(metric) {
+            if let Some(val) = rest.strip_prefix(' ') {
+                return val.trim().parse::<u64>().unwrap();
+            }
+        }
+    }
+    panic!("metric {metric} not found in:\n{resp}");
+}
+
+fn wait_prom_gauge(metrics_addr: &str, metric: &str, want: u64, timeout: Duration) -> u64 {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let cur = read_prom_gauge(metrics_addr, metric);
+        if cur == want || Instant::now() >= deadline {
+            return cur;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_nvme_queue_count(vol: &str, want: u16, timeout: Duration) -> u16 {
+    let target_nqn = nqn_for_export(vol).expect("valid nvme nqn");
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    loop {
+        let cur = fs::read_dir("/sys/class/nvme")
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find_map(|entry| {
+                let dir = entry.path();
+                let subsys = fs::read_to_string(dir.join("subsysnqn")).ok()?;
+                if subsys.trim() != target_nqn {
+                    return None;
+                }
+                fs::read_to_string(dir.join("queue_count"))
+                    .ok()?
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+            });
+        if cur == Some(want) {
+            return want;
+        }
+        if cur.is_some() {
+            last = cur;
+        }
+        if Instant::now() >= deadline {
+            return last.expect("find nvme controller queue_count by subsysnqn");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct TestAttachCleanup {
+    conf: PathBuf,
+    vol: String,
+    attached: bool,
+    ro_dev: Option<String>,
+    daemon: std::process::Child,
+    root: PathBuf,
+}
+
+impl Drop for TestAttachCleanup {
+    fn drop(&mut self) {
+        if self.attached {
+            let _ = cubestorcli(&self.conf, &["detach", "--name", &self.vol]);
+        }
+        if let Some(ref dev) = self.ro_dev {
+            if let Ok(f) = fs::OpenOptions::new().read(true).open(dev) {
+                let rw: libc::c_int = 0;
+                unsafe {
+                    libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&f), 0x125d, &rw);
+                }
+            }
+        }
+        stop_cubestord(&mut self.daemon);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+#[ignore = "requires root and kernel /dev/nbdN"]
+fn nbd_readonly_does_not_leak_across_device_reuse() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let vol = format!("nbd-reuse-{}", std::process::id());
+    let other = format!("{vol}-other");
+    let root = std::env::temp_dir().join(format!("cubestor-{vol}"));
+    fs::create_dir(&root).unwrap();
+    for name in [&vol, &other] {
+        local::create(&root, name, 1 << 20, 0, 4096).unwrap();
+    }
+    let conf = root.join("cubestord.conf");
+    let ctl = root.join("cubestord.ctl");
+    fs::write(
+        &conf,
+        format!(
+            "[common]\ncontrol-socket = {}\nmetrics-listen = off\nlog-level = warn\n\
+             [frontend]\ntype = nbd\nlisten = {}\n\
+             [backend]\ntype = local\ndir = {}\n",
+            ctl.display(),
+            reserve_loopback_port(),
+            root.display()
+        ),
+    )
+    .unwrap();
+    let mut guard = TestAttachCleanup {
+        conf: conf.clone(),
+        vol: vol.clone(),
+        attached: false,
+        ro_dev: None,
+        daemon: spawn_cubestord(&conf, &ctl),
+        root,
+    };
+    // Prefer a high idle slot so parallel auto-assigned attaches won't take
+    // the device between our detach and the next explicit attach.
+    let disk = (0..256)
+        .rev()
+        .map(|i| format!("nbd{i}"))
+        .find(|disk| {
+            let sys = Path::new("/sys/block").join(disk);
+            fs::read_to_string(sys.join("size")).is_ok_and(|s| s.trim() == "0")
+                && !sys.join("pid").exists()
+        })
+        .expect("free NBD device");
+    let dev = format!("/dev/{disk}");
+    let mut buf = Aligned4k::new(4096);
+    buf.as_mut_slice().fill(0x5a);
+    // Reuse the exact kernel device with both the same and a different volume.
+    for (name, readonly) in [(&vol, true), (&vol, false), (&vol, true), (&other, false)] {
+        let mut args = vec!["attach", "--name", name.as_str(), "--device", &dev];
+        if readonly {
+            args.push("--readonly");
+        }
+        let out = cubestorcli(&conf, &args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        guard.vol.clone_from(name);
+        guard.attached = true;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let expected = if readonly {
+            "readonly yes"
+        } else {
+            "readonly no"
+        };
+        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+        assert_eq!(parse_device(&stdout), dev);
+        let ro = fs::read_to_string(format!("/sys/block/{disk}/ro")).unwrap();
+        assert_eq!(ro.trim(), if readonly { "1" } else { "0" }, "{stdout}");
+        let write = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&dev)
+            .and_then(|mut f| f.write_all(buf.as_slice()));
+        if readonly {
+            let err = write.expect_err("read-only NBD mapping accepted a write");
+            assert!(
+                matches!(
+                    err.raw_os_error(),
+                    Some(libc::EPERM | libc::EACCES | libc::EROFS)
+                ),
+                "{dev}: {err}"
+            );
+        } else {
+            write.unwrap();
+        }
+        let out = cubestorcli(&conf, &["detach", "--device", &dev]);
+        assert!(out.status.success(), "{out:?}");
+        guard.attached = false;
+    }
+}
+
+#[test]
+#[ignore = "requires root and kernel nbd, nvme-fabrics, and ublk_drv"]
+fn cubestor_export_rejects_writable_but_allows_readonly_attachments() {
+    for frontend in ["nbd", "nvme", "ublk"] {
+        let vol = format!("export-{frontend}-{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("cubestor-{vol}"));
+        fs::create_dir(&root).unwrap();
+        local::create(&root, &vol, 1 << 20, 0, 4096).unwrap();
+        let conf = root.join("cubestord.conf");
+        let ctl = root.join("cubestord.ctl");
+        fs::write(
+            &conf,
+            format!(
+                "[common]\ncontrol-socket = {}\nmetrics-listen = off\nlog-level = warn\n\
+                 [frontend]\ntype = {frontend}\nlisten = {}\nio-queues = 1\n\
+                 [backend]\ntype = local\ndir = {}\n",
+                ctl.display(),
+                reserve_loopback_port(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        let mut guard = TestAttachCleanup {
+            conf: conf.clone(),
+            vol: vol.clone(),
+            attached: false,
+            ro_dev: None,
+            daemon: spawn_cubestord(&conf, &ctl),
+            root: root.clone(),
+        };
+        let dest = root.join("out.vol");
+        let export = [
+            "export",
+            "--format",
+            "cubestor",
+            &vol,
+            dest.to_str().unwrap(),
+        ];
+        let ok = |args: &[&str]| {
+            let out = cubestorcli(&conf, args);
+            assert!(out.status.success(), "{frontend} {args:?}: {out:?}");
+            out
+        };
+        ok(&["attach", "--name", &vol]);
+        guard.attached = true;
+        let mut args = vec!["--error-format=json"];
+        args.extend(export);
+        let out = cubestorcli(&conf, &args);
+        assert_eq!(out.status.code(), Some(libc::EBUSY), "{frontend}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("\"code\":\"VOLUME_MAPPED\""));
+        assert!(!dest.exists());
+        ok(&["export", &vol, root.join("recovery.raw").to_str().unwrap()]);
+        // A different local directory may contain an unrelated volume with the same name.
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        local::create(&other, &vol, 1 << 20, 0, 4096).unwrap();
+        ok(&[
+            "export",
+            "--format",
+            "cubestor",
+            "--dir",
+            other.to_str().unwrap(),
+            &vol,
+            root.join("other.vol").to_str().unwrap(),
+        ]);
+        ok(&["detach", "--name", &vol]);
+        guard.attached = false;
+
+        let ro = ok(&["attach", "--name", &vol, "--readonly"]);
+        guard.attached = true;
+        if frontend == "nbd" {
+            guard.ro_dev = Some(parse_device(&String::from_utf8_lossy(&ro.stdout)));
+            // The first mapping is read-only; a second mapping still blocks export.
+            let rw = ok(&["attach", "--name", &vol]);
+            let rw_dev = parse_device(&String::from_utf8_lossy(&rw.stdout));
+            let mixed = cubestorcli(&conf, &export);
+            ok(&["detach", "--device", &rw_dev]);
+            assert_eq!(mixed.status.code(), Some(libc::EBUSY), "{mixed:?}");
+            assert!(!dest.exists());
+        }
+        ok(&export);
+        assert!(dest.is_file());
+    }
+}
+
+#[test]
+#[ignore = "requires root and kernel nbd, nvme-fabrics, and ublk_drv"]
+fn unified_io_queues_default_override_and_thread_cap_across_nbd_nvme_and_ublk() {
+    let cpus = cubestor::frontend::online_cpus();
+
+    // 1. NBD: default 4, CLI override 6 (A2), thread cap 2, and --readonly --reclaimable multi-conn.
+    for (label, threads, cli_queues, want_raw) in [
+        ("default", 8usize, None, 4u16),
+        ("override", 8usize, Some("6"), 6u16),
+        ("thread-cap", 2usize, Some("6"), 2u16),
+    ] {
+        let root = PathBuf::from(format!(
+            "/tmp/cubestor-nbd-ioq-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let vol = format!("nbd-ioq-{label}");
+        local::create(&root, &vol, 4 * 1024 * 1024, 0, 4096).unwrap();
+
+        let listen = reserve_loopback_port();
+        let metrics = reserve_loopback_port();
+        let ctl = root.join("cubestord.ctl");
+        let conf = root.join("cubestord.conf");
+        fs::write(
+            &conf,
+            format!(
+                "[common]\nthreads = {threads}\ncontrol-socket = {}\nmetrics-listen = {metrics}\n\n\
+                 [frontend]\ntype = nbd\nlisten = {listen}\n\n\
+                 [backend]\ntype = local\ndir = {}\n",
+                ctl.display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut guard = TestAttachCleanup {
+            conf: conf.clone(),
+            vol: vol.clone(),
+            attached: false,
+            ro_dev: None,
+            daemon: spawn_cubestord(&conf, &ctl),
+            root: root.clone(),
+        };
+        let mut args = vec!["attach", "--name", vol.as_str()];
+        if let Some(q) = cli_queues {
+            args.extend(["--io-queues", q]);
+        }
+        let attach = cubestorcli(&conf, &args);
+        assert!(
+            attach.status.success(),
+            "nbd attach ({label}) failed: {}",
+            String::from_utf8_lossy(&attach.stderr)
+        );
+        guard.attached = true;
+        let dev = parse_device(&String::from_utf8_lossy(&attach.stdout));
+        let want_conns = want_raw.min(cubestor::frontend::max_io_queues_for(cpus, threads)) as u64;
+        let cur_conns = wait_prom_gauge(
+            &metrics,
+            "cubestor_nbd_connections_current",
+            want_conns,
+            Duration::from_secs(2),
+        );
+        assert_eq!(
+            cur_conns, want_conns,
+            "NBD ({label}) connection count mismatch"
+        );
+
+        let payload = vec![0x5Au8; 64 * 1024];
+        {
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&dev)
+                .unwrap();
+            f.write_all(&payload).unwrap();
+            f.sync_all().unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            let mut got = vec![0u8; payload.len()];
+            f.read_exact(&mut got).unwrap();
+            assert_eq!(got, payload);
+        }
+
+        let detach = cubestorcli(&conf, &["detach", "--name", &vol]);
+        assert!(
+            detach.status.success(),
+            "nbd detach ({label}) failed: {}",
+            String::from_utf8_lossy(&detach.stderr)
+        );
+        guard.attached = false;
+        drop(guard);
+    }
+
+    // NBD --readonly --reclaimable with default multi-conn on overlay.
+    {
+        let root = PathBuf::from(format!("/tmp/cubestor-nbd-reclaim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let local_dir = root.join("local");
+        let shared_dir = root.join("shared");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+        let listen = reserve_loopback_port();
+        let metrics = reserve_loopback_port();
+        let ctl = root.join("cubestord.ctl");
+        let conf = root.join("cubestord.conf");
+        fs::write(
+            &conf,
+            format!(
+                "[common]\nthreads = 8\ncontrol-socket = {}\nmetrics-listen = {metrics}\n\n\
+                 [frontend]\ntype = nbd\nlisten = {listen}\n\n\
+                 [backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\n",
+                ctl.display(),
+                local_dir.display(),
+                shared_dir.display()
+            ),
+        )
+        .unwrap();
+        assert!(
+            cubestorcli(&conf, &["create", "--name", "rovol", "--size", "2M"])
+                .status
+                .success()
+        );
+        assert!(cubestorcli(&conf, &["sync", "--name", "rovol"])
+            .status
+            .success());
+        fs::remove_file(local_dir.join("rovol")).unwrap();
+
+        let mut guard = TestAttachCleanup {
+            conf: conf.clone(),
+            vol: "rovol".to_string(),
+            attached: false,
+            ro_dev: None,
+            daemon: spawn_cubestord(&conf, &ctl),
+            root: root.clone(),
+        };
+        let attach = cubestorcli(
+            &conf,
+            &["attach", "--name", "rovol", "--readonly", "--reclaimable"],
+        );
+        assert!(
+            attach.status.success(),
+            "nbd ro reclaimable attach failed: {}",
+            String::from_utf8_lossy(&attach.stderr)
+        );
+        guard.attached = true;
+        guard.ro_dev = Some(parse_device(&String::from_utf8_lossy(&attach.stdout)));
+        let want_conns = 4u16.min(cubestor::frontend::max_io_queues_for(cpus, 8)) as u64;
+        assert_eq!(
+            wait_prom_gauge(
+                &metrics,
+                "cubestor_nbd_connections_current",
+                want_conns,
+                Duration::from_secs(2),
+            ),
+            want_conns
+        );
+        let info = cubestorcli(&conf, &["info", "--name", "rovol"]);
+        assert!(info.status.success());
+        let info_out = String::from_utf8_lossy(&info.stdout);
+        assert!(info_out.contains("readonly"), "{info_out}");
+        assert!(info_out.contains("reclaimable"), "{info_out}");
+        assert!(cubestorcli(&conf, &["detach", "--name", "rovol"])
+            .status
+            .success());
+        guard.attached = false;
+        drop(guard);
+    }
+
+    // 2. NVMe: default 4, CLI override 6 (A2), and thread cap 2.
+    for (label, threads, cli_queues, want_raw) in [
+        ("default", 8usize, None, 4u16),
+        ("override", 8usize, Some("6"), 6u16),
+        ("thread-cap", 2usize, Some("6"), 2u16),
+    ] {
+        let root = PathBuf::from(format!(
+            "/tmp/cubestor-nvme-ioq-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let vol = format!("nvme-ioq-{label}");
+        local::create(&root, &vol, 4 * 1024 * 1024, 0, 4096).unwrap();
+
+        let listen = reserve_loopback_port();
+        let ctl = root.join("cubestord.ctl");
+        let conf = root.join("cubestord.conf");
+        fs::write(
+            &conf,
+            format!(
+                "[common]\nthreads = {threads}\ncontrol-socket = {}\n\n\
+                 [frontend]\ntype = nvme\nlisten = {listen}\n\n\
+                 [backend]\ntype = local\ndir = {}\n",
+                ctl.display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+
+        let nqn = nqn_for_export(&vol).unwrap();
+        let _disconnect = Disconnect(nqn);
+        let mut daemon = spawn_cubestord(&conf, &ctl);
+
+        let mut args = vec!["attach", "--name", vol.as_str()];
+        if let Some(q) = cli_queues {
+            args.extend(["--io-queues", q]);
+        }
+        let attach = cubestorcli(&conf, &args);
+        assert!(
+            attach.status.success(),
+            "nvme attach ({label}) failed: {}",
+            String::from_utf8_lossy(&attach.stderr)
+        );
+        let want_io_queues = want_raw.min(cubestor::frontend::max_io_queues_for(cpus, threads));
+        // /sys/class/nvme/nvmeX/queue_count includes the 1 admin queue.
+        let queue_count = wait_nvme_queue_count(&vol, want_io_queues + 1, Duration::from_secs(2));
+        assert_eq!(
+            queue_count,
+            want_io_queues + 1,
+            "NVMe ({label}) queue_count mismatch"
+        );
+
+        assert!(cubestorcli(&conf, &["detach", "--name", &vol])
+            .status
+            .success());
+        stop_cubestord(&mut daemon);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 3. ublk: default 4, CLI override 6 (A2), and thread cap 2.
+    for (label, threads, cli_queues, want_raw) in [
+        ("default", 8usize, None, 4u16),
+        ("override", 8usize, Some("6"), 6u16),
+        ("thread-cap", 2usize, Some("6"), 2u16),
+    ] {
+        let root = PathBuf::from(format!(
+            "/tmp/cubestor-ublk-ioq-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let vol = format!("ublk-ioq-{label}");
+        local::create(&root, &vol, 4 * 1024 * 1024, 0, 4096).unwrap();
+
+        let listen = reserve_loopback_port();
+        let ctl = root.join("cubestord.ctl");
+        let conf = root.join("cubestord.conf");
+        fs::write(
+            &conf,
+            format!(
+                "[common]\nthreads = {threads}\ncontrol-socket = {}\n\n\
+                 [frontend]\ntype = ublk\nlisten = {listen}\n\n\
+                 [backend]\ntype = local\ndir = {}\n",
+                ctl.display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut daemon = spawn_cubestord(&conf, &ctl);
+        let mut args = vec!["attach", "--name", vol.as_str()];
+        if let Some(q) = cli_queues {
+            args.extend(["--io-queues", q]);
+        }
+        let attach = cubestorcli(&conf, &args);
+        assert!(
+            attach.status.success(),
+            "ublk attach ({label}) failed: {}",
+            String::from_utf8_lossy(&attach.stderr)
+        );
+        let dev = parse_device(&String::from_utf8_lossy(&attach.stdout));
+        let dev_name = Path::new(&dev).file_name().unwrap().to_str().unwrap();
+        let mq_count = fs::read_dir(format!("/sys/block/{dev_name}/mq"))
+            .unwrap()
+            .count() as u16;
+        let want_io_queues = want_raw.min(cubestor::frontend::max_io_queues_for(cpus, threads));
+        assert_eq!(
+            mq_count, want_io_queues,
+            "ublk ({label}) /sys/block/{dev_name}/mq count mismatch"
+        );
+
+        assert!(cubestorcli(&conf, &["detach", "--name", &vol])
+            .status
+            .success());
+        stop_cubestord(&mut daemon);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+fn serve_mock_nbd_go(
+    mut stream: std::net::TcpStream,
+    size: u64,
+    eflags: u16,
+    min_block: u32,
+    max_block: Option<u32>,
+) {
+    use cubestor::frontend::nbd::protocol::{
+        NBD_FLAG_FIXED_NEWSTYLE, NBD_FLAG_NO_ZEROES, NBD_INFO_BLOCK_SIZE, NBD_INFO_EXPORT,
+        NBD_MAGIC, NBD_NEW_VERSION, NBD_OPT_GO, NBD_REP_ACK, NBD_REP_INFO, NBD_REP_MAGIC,
+    };
+
+    let mut init = [0u8; 18];
+    init[0..8].copy_from_slice(&NBD_MAGIC.to_be_bytes());
+    init[8..16].copy_from_slice(&NBD_NEW_VERSION.to_be_bytes());
+    let gflags = NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES;
+    init[16..18].copy_from_slice(&gflags.to_be_bytes());
+    stream.write_all(&init).unwrap();
+
+    let mut cflags = [0u8; 4];
+    stream.read_exact(&mut cflags).unwrap();
+
+    let mut opt_hdr = [0u8; 16];
+    stream.read_exact(&mut opt_hdr).unwrap();
+    let opt = u32::from_be_bytes(opt_hdr[8..12].try_into().unwrap());
+    let len = u32::from_be_bytes(opt_hdr[12..16].try_into().unwrap()) as usize;
+    assert_eq!(opt, NBD_OPT_GO);
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut payload).unwrap();
+    }
+
+    let send_reply = |s: &mut std::net::TcpStream, reply: u32, body: &[u8]| {
+        let mut hdr = [0u8; 20];
+        hdr[0..8].copy_from_slice(&NBD_REP_MAGIC.to_be_bytes());
+        hdr[8..12].copy_from_slice(&NBD_OPT_GO.to_be_bytes());
+        hdr[12..16].copy_from_slice(&reply.to_be_bytes());
+        hdr[16..20].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        s.write_all(&hdr).unwrap();
+        if !body.is_empty() {
+            s.write_all(body).unwrap();
+        }
+    };
+
+    let mut info_export = [0u8; 12];
+    info_export[0..2].copy_from_slice(&NBD_INFO_EXPORT.to_be_bytes());
+    info_export[2..10].copy_from_slice(&size.to_be_bytes());
+    info_export[10..12].copy_from_slice(&eflags.to_be_bytes());
+    send_reply(&mut stream, NBD_REP_INFO, &info_export);
+
+    if let Some(max_io) = max_block {
+        let mut info_bs = [0u8; 14];
+        info_bs[0..2].copy_from_slice(&NBD_INFO_BLOCK_SIZE.to_be_bytes());
+        info_bs[2..6].copy_from_slice(&min_block.to_be_bytes());
+        info_bs[6..10].copy_from_slice(&min_block.to_be_bytes());
+        info_bs[10..14].copy_from_slice(&max_io.to_be_bytes());
+        send_reply(&mut stream, NBD_REP_INFO, &info_bs);
+    }
+
+    send_reply(&mut stream, NBD_REP_ACK, &[]);
+}
+
+#[test]
+fn nbd_multi_conn_rejects_inconsistent_eflags_and_max_block() {
+    use cubestor::frontend::nbd::protocol::{
+        NBD_FLAG_CAN_MULTI_CONN, NBD_FLAG_HAS_FLAGS, NBD_FLAG_SEND_FLUSH,
+    };
+
+    if cubestor::frontend::online_cpus() < 2 {
+        eprintln!("skipping multi-conn inconsistency test on 1-CPU host");
+        return;
+    }
+
+    let base_flags = NBD_FLAG_HAS_FLAGS | NBD_FLAG_CAN_MULTI_CONN | NBD_FLAG_SEND_FLUSH;
+    let cases = [
+        (
+            "drop-multi-conn",
+            NBD_FLAG_HAS_FLAGS | NBD_FLAG_SEND_FLUSH,
+            Some(1024 * 1024u32),
+        ),
+        (
+            "drop-send-flush",
+            NBD_FLAG_HAS_FLAGS | NBD_FLAG_CAN_MULTI_CONN,
+            Some(1024 * 1024u32),
+        ),
+        ("smaller-max-block", base_flags, Some(128 * 1024u32)),
+        ("missing-max-block", base_flags, None),
+    ];
+
+    for (label, second_flags, second_max_block) in cases {
+        let root = PathBuf::from(format!(
+            "/tmp/cubestor-nbd-mismatch-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s1, _) = listener.accept().unwrap();
+            serve_mock_nbd_go(s1, 4 * 1024 * 1024, base_flags, 4096, Some(1024 * 1024));
+            let (s2, _) = listener.accept().unwrap();
+            serve_mock_nbd_go(s2, 4 * 1024 * 1024, second_flags, 4096, second_max_block);
+        });
+
+        let conf = root.join("cubestord.conf");
+        fs::write(
+            &conf,
+            format!(
+                "[common]\nthreads = 8\n\n\
+                 [frontend]\ntype = nbd\nlisten = {addr}\n\n\
+                 [backend]\ntype = local\ndir = {}\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+
+        let out = cubestorcli(&conf, &["attach", "--name", "disk", "--io-queues", "2"]);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            !out.status.success(),
+            "case '{label}' unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("nbd multi-connection handshake returned inconsistent export metadata"),
+            "case '{label}' unexpected stderr: {stderr}"
+        );
+    }
+}

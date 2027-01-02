@@ -27,7 +27,7 @@ RUN echo "{\"version\":\"${CUBE_VERSION}\",\"commit\":\"${CUBE_COMMIT}\",\"build
 RUN groupadd --system --gid 8049 cube-proxy && \
 	useradd --system --uid 8049 --gid cube-proxy --no-create-home \
 		--shell /usr/sbin/nologin cube-proxy && \
-	chown -R cube-proxy:cube-proxy /data/log/cube-egress
+	chown -R root:root /data/log/cube-egress
 
 WORKDIR /usr/local/openresty/nginx/
 COPY lua/ /usr/local/openresty/nginx/lua/

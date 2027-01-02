@@ -657,6 +657,7 @@ func TestHybridStoreImportVolumeInvokesCubestorCLI(t *testing.T) {
 		"--quiet", "--error-format=json", "import",
 		"--file", "/xfs/volumes/src/src",
 		"--name", "tpl-dst-rootfs",
+		"--node-id", cubestorImportNodeID(),
 		"--type", CubestorVolumeTypeTemplate,
 		"--verify",
 		"--dir", "/shared",
@@ -668,7 +669,6 @@ func TestHybridStoreImportVolumeInvokesCubestorCLI(t *testing.T) {
 	}
 	err = store.ImportVolume(context.Background(), "/xfs/volumes/src/src", "tpl-dst-rootfs", CubestorVolumeTypeTemplate)
 	require.ErrorIs(t, err, ErrCowObjectAlreadyExists)
-	require.True(t, isCubestorImportConflictError(err))
 
 	store.run = func(context.Context, string, ...string) ([]byte, error) {
 		return []byte("cubestorcli: already exists"), errors.New("exit status 1")

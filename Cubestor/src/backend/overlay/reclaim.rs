@@ -20,7 +20,7 @@
 //! and revalidated against the shared image. Any ambiguity is a skip, never a
 //! deletion.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -33,16 +33,20 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::format::{
-    valid_export_name, volume_image_len, CubestorInfo, CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL,
+    overlay_pair_mismatch, valid_export_name, volume_image_len, CubestorInfo, CUBESTOR_G_F_FULL,
     CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
     CUBESTOR_SYNC_SYNCED,
 };
-use super::shared::{read_volume_header, DirectoryShared, SharedStore};
+use super::shared::{
+    is_mount_loss_errno, read_volume_header, DirectoryIdentity, MountFingerprint, SharedStore,
+};
 use crate::io_util::{fstat_fd, fsync_dir, lock_file_try, open_path, openat_fd, read_header};
 use crate::observe;
 
 pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const RECLAIM_LOCK_NAME: &str = ".reclaim.lock";
+pub const DEFAULT_ORPHAN_GRACE_SECS: u64 = 600;
+const WATERMARK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReclaimSettings {
@@ -50,6 +54,10 @@ pub struct ReclaimSettings {
     pub low_bytes: Option<u64>,
     pub high_bytes: Option<u64>,
     pub interval_secs: u64,
+    /// Minimum duration a local volume must stay continuously absent from a
+    /// healthy shared mount before daemon level-1 reclaim deletes it as an
+    /// orphan. Zero disables the grace period.
+    pub orphan_grace_secs: u64,
 }
 
 impl Default for ReclaimSettings {
@@ -59,6 +67,7 @@ impl Default for ReclaimSettings {
             low_bytes: None,
             high_bytes: None,
             interval_secs: 60,
+            orphan_grace_secs: DEFAULT_ORPHAN_GRACE_SECS,
         }
     }
 }
@@ -67,36 +76,33 @@ impl ReclaimSettings {
     pub fn disabled() -> Self {
         Self {
             level: 0,
-            low_bytes: None,
-            high_bytes: None,
-            interval_secs: 60,
+            ..Self::default()
         }
     }
 
-    pub fn resolve(
-        &self,
-        filesystem_total_bytes: u64,
-        fallback_low_bytes: u64,
-        fallback_high_bytes: u64,
-    ) -> Result<EffectiveReclaimSettings, String> {
+    /// Resolve daemon settings. Level 2 needs a reachable high watermark to
+    /// resume cache fills and rearm early reclaim after a low-space episode.
+    pub fn resolve(&self, filesystem_total_bytes: u64) -> Result<EffectiveReclaimSettings, String> {
         if self.level > 2 {
             return Err(format!("reclaim level {} is not supported", self.level));
         }
         if self.interval_secs == 0 {
             return Err("reclaim-interval must be greater than 0".to_string());
         }
-        resolve_watermarks(
-            filesystem_total_bytes,
-            self.low_bytes,
-            self.high_bytes,
-            fallback_low_bytes,
-            fallback_high_bytes,
-        )
-        .map(|(low_bytes, high_bytes)| EffectiveReclaimSettings {
+        let (low_bytes, high_bytes) =
+            resolve_watermarks(filesystem_total_bytes, self.low_bytes, self.high_bytes)?;
+        if self.level == 2 && high_bytes >= filesystem_total_bytes {
+            return Err(format!(
+                "level-2 reclaim requires reclaim-low < reclaim-high < local filesystem capacity \
+                 (bytes: low={low_bytes}, high={high_bytes}, capacity={filesystem_total_bytes})"
+            ));
+        }
+        Ok(EffectiveReclaimSettings {
             level: self.level,
             low_bytes,
             high_bytes,
             interval: Duration::from_secs(self.interval_secs),
+            orphan_grace: Duration::from_secs(self.orphan_grace_secs),
         })
     }
 }
@@ -107,79 +113,73 @@ pub struct EffectiveReclaimSettings {
     pub low_bytes: u64,
     pub high_bytes: u64,
     pub interval: Duration,
+    pub orphan_grace: Duration,
 }
 
 pub fn validate_watermark_pair(
     low_bytes: Option<u64>,
     high_bytes: Option<u64>,
 ) -> Result<(), String> {
-    if let (Some(low), Some(high)) = (low_bytes, high_bytes) {
-        if low == 0 || high <= low {
-            return Err("reclaim-high must be greater than reclaim-low".to_string());
-        }
-    }
     if low_bytes == Some(0) || high_bytes == Some(0) {
         return Err("reclaim watermarks must be greater than 0".to_string());
+    }
+    if let (Some(low), Some(high)) = (low_bytes, high_bytes) {
+        if high <= low {
+            return Err(format!(
+                "reclaim-high must be greater than reclaim-low (bytes: high={high}, low={low})"
+            ));
+        }
     }
     Ok(())
 }
 
 pub fn default_low_bytes(filesystem_total_bytes: u64) -> u64 {
-    (filesystem_total_bytes / 10).clamp(GIB, 5 * GIB)
+    bounded_low_bytes(filesystem_total_bytes, filesystem_total_bytes / 5)
 }
 
+fn bounded_low_bytes(filesystem_total_bytes: u64, target: u64) -> u64 {
+    // Keep the default 2*low high watermark at or below half the filesystem so
+    // small local volumes (< 4 GiB) can still reach high and resume cache fills.
+    let max_low = (filesystem_total_bytes / 4).max(1);
+    target.max(GIB).min(max_low)
+}
+
+/// Fill only missing thresholds. One-shot CLI reclaim can deliberately use
+/// watermarks above capacity to process all eligible volumes.
 pub fn resolve_watermarks(
     filesystem_total_bytes: u64,
     explicit_low: Option<u64>,
     explicit_high: Option<u64>,
-    fallback_low_bytes: u64,
-    fallback_high_bytes: u64,
 ) -> Result<(u64, u64), String> {
-    validate_watermark_pair(explicit_low, explicit_high)?;
     if filesystem_total_bytes == 0 {
         return Err("could not determine the local filesystem size".to_string());
     }
 
-    let mut low = explicit_low.unwrap_or_else(|| default_low_bytes(filesystem_total_bytes));
-    if explicit_low.is_none() {
-        // Keep reclaim's low watermark safely above the shared-fallback band.
-        let fallback_floor = fallback_low_bytes
-            .checked_mul(2)
-            .ok_or_else(|| "shared-fallback-low is too large".to_string())?;
-        low = low.max(fallback_floor);
-        if fallback_high_bytes > 0 {
-            low = low.max(
-                fallback_high_bytes
-                    .checked_add(1)
-                    .ok_or_else(|| "shared-fallback-high is too large".to_string())?,
-            );
+    let low = match (explicit_low, explicit_high) {
+        (Some(low), _) => low,
+        (None, Some(high)) => {
+            // Preserve the previous low watermark for high-only configurations.
+            let low = bounded_low_bytes(filesystem_total_bytes, filesystem_total_bytes / 10);
+            if low >= high {
+                high / 2
+            } else {
+                low
+            }
         }
-        if low == 0 {
-            low = GIB;
-        }
-    } else {
-        if fallback_low_bytes > 0
-            && low
-                < fallback_low_bytes
-                    .checked_mul(2)
-                    .ok_or_else(|| "shared-fallback-low is too large".to_string())?
-        {
-            return Err("reclaim-low must be at least twice shared-fallback-low".to_string());
-        }
-        if fallback_high_bytes > 0 && low <= fallback_high_bytes {
-            return Err("reclaim-low must be greater than shared-fallback-high".to_string());
-        }
-    }
+        (None, None) => default_low_bytes(filesystem_total_bytes),
+    };
 
     let high = match explicit_high {
         Some(high) => high,
+        // When doubling low would require an empty disk, use the midpoint.
+        None if low < filesystem_total_bytes && low >= filesystem_total_bytes - low => {
+            low + (filesystem_total_bytes - low) / 2
+        }
         None => low
             .checked_mul(2)
             .ok_or_else(|| "reclaim-low is too large".to_string())?,
     };
-    if high <= low {
-        return Err("reclaim-high must be greater than reclaim-low".to_string());
-    }
+    validate_watermark_pair(Some(low), Some(high))?;
     Ok((low, high))
 }
 
@@ -208,6 +208,7 @@ fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
 #[derive(Clone, Debug)]
 pub enum ReclaimError {
     Busy(String),
+    SharedUnavailable(String),
     Errno { errno: i32, message: String },
     Message(String),
 }
@@ -216,6 +217,7 @@ impl ReclaimError {
     pub fn errno(&self) -> i32 {
         match self {
             Self::Busy(_) => libc::EBUSY,
+            Self::SharedUnavailable(_) => libc::EIO,
             Self::Errno { errno, .. } if *errno > 0 => *errno,
             Self::Errno { .. } | Self::Message(_) => libc::EIO,
         }
@@ -246,7 +248,9 @@ impl std::fmt::Display for ReclaimError {
                     write!(f, "reclaim is already running ({holder})")
                 }
             }
-            Self::Errno { message, .. } | Self::Message(message) => write!(f, "{message}"),
+            Self::SharedUnavailable(message)
+            | Self::Errno { message, .. }
+            | Self::Message(message) => write!(f, "{message}"),
         }
     }
 }
@@ -282,12 +286,71 @@ impl ReclaimRole {
     }
 }
 
+/// In-memory grace tracker for daemon level-1 orphan deletion.
+///
+/// A local file is eligible for orphan deletion only after it has been
+/// continuously observed absent on a healthy shared mount for at least
+/// `orphan_grace`. An unhealthy mount or a change of mount resets the tracker.
+#[derive(Clone, Debug, Default)]
+pub struct OrphanTracker {
+    directory: Option<DirectoryIdentity>,
+    first_seen_absent: HashMap<String, Instant>,
+}
+
+impl OrphanTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.directory = None;
+        self.first_seen_absent.clear();
+    }
+
+    fn observe_directory(&mut self, identity: DirectoryIdentity) {
+        // A complete remount can happen between passes without any failed I/O.
+        if self.directory != Some(identity) {
+            self.first_seen_absent.clear();
+            self.directory = Some(identity);
+        }
+    }
+
+    pub fn observe_present(&mut self, name: &str) {
+        self.first_seen_absent.remove(name);
+    }
+
+    pub fn observe_absent(&mut self, name: &str, now: Instant, grace: Duration) -> bool {
+        let first = *self
+            .first_seen_absent
+            .entry(name.to_string())
+            .or_insert(now);
+        now.saturating_duration_since(first) >= grace
+    }
+
+    pub fn retain_absent(&mut self, absent: &HashSet<String>) {
+        self.first_seen_absent
+            .retain(|name, _| absent.contains(name));
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.first_seen_absent.is_empty()
+    }
+}
+
 pub struct ReclaimRequest<'a> {
     pub local_dir: &'a Path,
     pub shared_dir: &'a Path,
     /// When set, shared presence and headers come from this store. Reclaim
     /// still deletes only local files. `None` reads `shared_dir` directly.
     pub shared_store: Option<&'a dyn SharedStore>,
+    /// Optional startup mount fingerprint for `shared_dir`. When present,
+    /// reclaim verifies `shared_dir` still sits on a healthy mount before
+    /// acquiring `.reclaim.lock` and before treating any `ENOENT` as absent.
+    pub expected_mount: Option<&'a MountFingerprint>,
+    /// Grace window for level-1 orphan deletion. Zero deletes immediately.
+    /// Level-2 synced/reclaimable eviction is never delayed by this setting.
+    pub orphan_grace: Duration,
     /// `1` reclaims orphans, `2` additionally reclaims synced images.
     pub level: u8,
     pub dry_run: bool,
@@ -330,6 +393,23 @@ fn event_skip(sink: &mut dyn FnMut(String), level: u8, name: &str, path: &Path, 
     ));
 }
 
+fn open_reclaim_lock(path: &Path) -> io::Result<OwnedFd> {
+    open_path(
+        path,
+        libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        0o600,
+    )
+}
+
+pub(super) fn prepare_reclaim_lock(local_dir: &Path) {
+    // Create the inode before local-dir fills up. Do not take the lock or
+    // disturb an active holder's diagnostic record.
+    let path = local_dir.join(RECLAIM_LOCK_NAME);
+    if let Err(error) = open_reclaim_lock(&path) {
+        observe::warn(format_args!("cannot prepare {}: {error}", path.display()));
+    }
+}
+
 struct ReclaimLock {
     fd: OwnedFd,
 }
@@ -344,12 +424,8 @@ impl Drop for ReclaimLock {
 impl ReclaimLock {
     fn acquire(local_dir: &Path, role: ReclaimRole, level: u8) -> ReclaimResult<Self> {
         let path = local_dir.join(RECLAIM_LOCK_NAME);
-        let fd = open_path(
-            &path,
-            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o600,
-        )
-        .map_err(|error| ReclaimError::from_io(format!("open {}", path.display()), error))?;
+        let fd = open_reclaim_lock(&path)
+            .map_err(|error| ReclaimError::from_io(format!("open {}", path.display()), error))?;
         match lock_file_try(fd.as_raw_fd()) {
             Ok(true) => {}
             Ok(false) => {
@@ -396,6 +472,7 @@ enum SharedState {
         file_len: u64,
     },
     Unavailable(String),
+    MountUnhealthy(String),
 }
 
 #[derive(Clone, Debug)]
@@ -434,24 +511,7 @@ fn expected_file_len(info: &CubestorInfo) -> Option<u64> {
 }
 
 fn compatible(local: &CubestorInfo, shared: &CubestorInfo, shared_len: u64) -> bool {
-    if local.version != shared.version
-        || local.block_size != shared.block_size
-        || local.virtual_size != shared.virtual_size
-        || local.data_begin != shared.data_begin
-        || local.local_header_begin != shared.local_header_begin
-        || local.chunk_blocks != shared.chunk_blocks
-        || local.chunk_count != shared.chunk_count
-        || local.chunk_meta_offset != shared.chunk_meta_offset
-        || local.chunk_meta_bytes != shared.chunk_meta_bytes
-        || local.block_count != shared.block_count
-        || local.nentries != shared.nentries
-        || local.header_size != shared.header_size
-        || local.journal_size != shared.journal_size
-        || (local.global_flags & CUBESTOR_G_F_JOURNAL)
-            != (shared.global_flags & CUBESTOR_G_F_JOURNAL)
-        || local.compat_features != shared.compat_features
-        || local.incompat_features != shared.incompat_features
-    {
+    if overlay_pair_mismatch(local, shared).is_some() {
         return false;
     }
     match expected_file_len(shared) {
@@ -465,7 +525,7 @@ fn local_ineligible_reason(info: &CubestorInfo) -> Option<&'static str> {
         return Some("local-header-missing");
     }
     if info.local_flags & CUBESTOR_L_F_FALLBACK != 0 {
-        return Some("fallback-active");
+        return Some("legacy-fallback");
     }
     if info.journal_size != 0 {
         return Some("journal-present");
@@ -662,30 +722,231 @@ fn report_follow_cycles(
     }
 }
 
+struct ReclaimDirectory<'a> {
+    dirfd: OwnedFd,
+    shared_dir: &'a Path,
+    expected_mount: Option<&'a MountFingerprint>,
+    identity: DirectoryIdentity,
+}
+
+impl<'a> ReclaimDirectory<'a> {
+    fn open_and_verify(request: &ReclaimRequest<'a>, local_dir: &Path) -> ReclaimResult<Self> {
+        let shared_dir = request.shared_dir;
+        let expected_mount = request.expected_mount;
+        let resolved = fs::canonicalize(shared_dir)
+            .map_err(|error| classify_shared_open_error(request, "stat", error))?;
+        if local_dir == resolved {
+            return Err("local-dir and shared-dir must be different directories"
+                .to_string()
+                .into());
+        }
+        let dirfd = open_path(
+            &resolved,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .map_err(|error| classify_shared_open_error(request, "open", error))?;
+        let identity = Self::checked_identity(&dirfd, shared_dir, expected_mount)
+            .map_err(ReclaimError::SharedUnavailable)?;
+        Ok(Self {
+            dirfd,
+            shared_dir,
+            expected_mount,
+            identity,
+        })
+    }
+
+    fn checked_identity(
+        fd: &OwnedFd,
+        path: &Path,
+        expected: Option<&MountFingerprint>,
+    ) -> std::result::Result<DirectoryIdentity, String> {
+        let result = match expected {
+            Some(fp) => fp.checked_dir_identity(fd.as_raw_fd()),
+            None => DirectoryIdentity::from_dirfd(fd.as_raw_fd()).map(Some),
+        };
+        match result {
+            Ok(Some(identity)) => Ok(identity),
+            Ok(None) => Err(format!(
+                "shared mount {} is unhealthy (unmounted or unexpected filesystem)",
+                path.display()
+            )),
+            Err(error) => Err(format!("check shared mount {}: {error}", path.display())),
+        }
+    }
+
+    fn verify_fd(&self, fd: &OwnedFd) -> std::result::Result<(), String> {
+        // A detached dirfd and a fresh mount may both be healthy. Never use
+        // the old directory's contents to authorize deletion on the new one.
+        if Self::checked_identity(fd, self.shared_dir, self.expected_mount)? != self.identity {
+            return Err(format!(
+                "shared directory {} changed during reclaim",
+                self.shared_dir.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_path_health(&self) -> std::result::Result<(), String> {
+        let probe = open_path(
+            self.shared_dir,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .map_err(|error| format!("probe shared mount {}: {error}", self.shared_dir.display()))?;
+        self.verify_fd(&probe)
+    }
+
+    fn inspect(&self, name: &str) -> SharedState {
+        // `open_and_verify` already validated `self.dirfd` for this pass, and
+        // deletion re-checks `verify_path_health` before unlinking. Avoid
+        // re-parsing `/proc/self/mountinfo` on every healthy file; re-verify
+        // immediately on `ENOENT` or I/O errors.
+        let fd = match openat_fd(
+            self.dirfd.as_raw_fd(),
+            name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0,
+        ) {
+            Ok(fd) => fd,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Re-verify both the pinned dirfd and the current mount path
+                // immediately after ENOENT so an unmount mid-pass never turns
+                // into a false orphan deletion.
+                if let Err(reason) = self.verify_fd(&self.dirfd) {
+                    return SharedState::MountUnhealthy(reason);
+                }
+                if let Err(reason) = self.verify_path_health() {
+                    return SharedState::MountUnhealthy(reason);
+                }
+                return SharedState::Absent;
+            }
+            Err(error) if is_mount_loss_errno(error.raw_os_error()) => {
+                return SharedState::MountUnhealthy(format!(
+                    "open {}: {error}",
+                    self.shared_dir.join(name).display()
+                ));
+            }
+            Err(error) => {
+                if let Err(reason) = self.verify_fd(&self.dirfd) {
+                    return SharedState::MountUnhealthy(reason);
+                }
+                return SharedState::Unavailable(format!(
+                    "open {}: {error}",
+                    self.shared_dir.join(name).display()
+                ));
+            }
+        };
+        let stat = match fstat_fd(fd.as_raw_fd()) {
+            Ok(stat) => stat,
+            Err(error) if is_mount_loss_errno(error.raw_os_error()) => {
+                return SharedState::MountUnhealthy(format!("stat shared: {error}"));
+            }
+            Err(error) => return SharedState::Unavailable(format!("stat shared: {error}")),
+        };
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink == 0 {
+            return SharedState::Unavailable("shared is not a linked regular file".to_string());
+        }
+        match read_header(fd.as_raw_fd()) {
+            Ok(info) => SharedState::Present {
+                info: Box::new(info),
+                file_len: stat.st_size as u64,
+            },
+            Err(error) if is_mount_loss_errno(Some(error.errno)) => {
+                SharedState::MountUnhealthy(format!("read shared header: {error}"))
+            }
+            Err(error) => SharedState::Unavailable(format!("read shared header: {error}")),
+        }
+    }
+}
+
+fn classify_shared_open_error(
+    request: &ReclaimRequest<'_>,
+    operation: &str,
+    error: io::Error,
+) -> ReclaimError {
+    let context = format!("{operation} {}", request.shared_dir.display());
+    // Only the daemon needs a distinct pause signal. CLI callers rely on
+    // the original errno for both the exit status and JSON error code.
+    if request.role == ReclaimRole::Daemon
+        && matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTCONN)
+                | Some(libc::ECONNABORTED)
+                | Some(libc::ENODEV)
+                | Some(libc::ENOENT)
+                | Some(libc::EIO)
+                | Some(libc::ESTALE)
+                | Some(libc::ETIMEDOUT)
+        )
+    {
+        return ReclaimError::SharedUnavailable(format!("{context}: {error}"));
+    }
+    ReclaimError::from_io(context, error)
+}
+
 enum SharedView<'a> {
-    Directory(&'a DirectoryShared, &'a Path),
+    Directory(ReclaimDirectory<'a>),
     Store(&'a dyn SharedStore),
 }
 
 impl SharedView<'_> {
     fn inspect(&self, name: &str) -> SharedState {
         match self {
-            Self::Directory(shared, shared_dir) => shared_state(shared, name, shared_dir),
+            Self::Directory(dir) => dir.inspect(name),
             Self::Store(store) => inspect_store(*store, name),
         }
     }
+}
+
+fn is_store_unhealthy_errno(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::EBADF
+            | libc::ENOTCONN
+            | libc::ECONNABORTED
+            | libc::ENODEV
+            | libc::ESTALE
+            | libc::ETIMEDOUT
+            | libc::ECONNREFUSED
+            | libc::ECONNRESET
+            | libc::EHOSTUNREACH
+            | libc::ENETUNREACH
+            | libc::EPIPE
+            | libc::ECANCELED
+            | libc::EXDEV
+    )
+}
+
+fn is_store_unhealthy_io(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(is_store_unhealthy_errno)
+        || matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::TimedOut
+        )
 }
 
 fn inspect_store(store: &dyn SharedStore, name: &str) -> SharedState {
     let volume = match store.open_volume(name, false) {
         Ok(volume) => volume,
         Err(error) if error.errno == libc::ENOENT => return SharedState::Absent,
+        Err(error) if is_store_unhealthy_errno(error.errno) => {
+            return SharedState::MountUnhealthy(format!("open shared {name}: {}", error.message));
+        }
         Err(error) => {
             return SharedState::Unavailable(format!("open shared {name}: {}", error.message))
         }
     };
     let file_len = match volume.get_size() {
         Ok(len) => len,
+        Err(error) if is_store_unhealthy_io(&error) => {
+            return SharedState::MountUnhealthy(format!("stat shared {name}: {error}"));
+        }
         Err(error) => return SharedState::Unavailable(format!("stat shared {name}: {error}")),
     };
     match read_volume_header(volume.as_ref()) {
@@ -693,38 +954,13 @@ fn inspect_store(store: &dyn SharedStore, name: &str) -> SharedState {
             info: Box::new(info),
             file_len,
         },
-        Err(error) => SharedState::Unavailable(format!("read shared header {name}: {error}")),
-    }
-}
-
-fn shared_state(shared: &DirectoryShared, name: &str, shared_dir: &Path) -> SharedState {
-    let fd = match shared.open_file(
-        name,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-        0,
-    ) {
-        Ok(volume) => volume.into_fd(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return SharedState::Absent,
-        Err(error) => {
-            return SharedState::Unavailable(format!(
-                "open {}: {error}",
-                shared_dir.join(name).display()
-            ));
+        Err(error)
+            if error.code != Some(crate::ErrorCode::VolumeCorrupt)
+                && is_store_unhealthy_errno(error.errno) =>
+        {
+            SharedState::MountUnhealthy(format!("read shared header {name}: {error}"))
         }
-    };
-    let stat = match fstat_fd(fd.as_raw_fd()) {
-        Ok(stat) => stat,
-        Err(error) => return SharedState::Unavailable(format!("stat shared: {error}")),
-    };
-    if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink == 0 {
-        return SharedState::Unavailable("shared is not a linked regular file".to_string());
-    }
-    match read_header(fd.as_raw_fd()) {
-        Ok(info) => SharedState::Present {
-            info: Box::new(info),
-            file_len: stat.st_size as u64,
-        },
-        Err(error) => SharedState::Unavailable(format!("read shared header: {error}")),
+        Err(error) => SharedState::Unavailable(format!("read shared header {name}: {error}")),
     }
 }
 
@@ -735,13 +971,21 @@ fn local_reclaimable(info: &CubestorInfo) -> bool {
             && (info.local_flags & CUBESTOR_L_F_READONLY) != 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_candidates(
     records: &[LocalRecord],
     ranks: &HashMap<String, FollowRank>,
     shared: &SharedView<'_>,
     max_level: u8,
-) -> Vec<Candidate> {
+    dry_run: bool,
+    orphan_grace: Duration,
+    now: Instant,
+    mut tracker: Option<&mut OrphanTracker>,
+    sink: &mut dyn FnMut(String),
+    report: &mut ReclaimReport,
+) -> ReclaimResult<(Vec<Candidate>, HashSet<String>)> {
     let mut candidates = Vec::new();
+    let mut absent_seen = HashSet::new();
     for record in records {
         let rank = ranks.get(&record.name).copied().unwrap_or_default();
         // A cycle makes the follow relationship ambiguous. Skip the file
@@ -754,8 +998,29 @@ fn build_candidates(
         }
         let state = shared.inspect(&record.name);
         let (reason, target_level) = match state {
-            SharedState::Absent => ("orphan", 1),
+            SharedState::MountUnhealthy(reason) => {
+                if let Some(t) = tracker.as_deref_mut() {
+                    t.clear();
+                }
+                return Err(ReclaimError::SharedUnavailable(reason));
+            }
+            SharedState::Absent => {
+                absent_seen.insert(record.name.clone());
+                if !dry_run && !orphan_grace.is_zero() {
+                    if let Some(t) = tracker.as_deref_mut() {
+                        if !t.observe_absent(&record.name, now, orphan_grace) {
+                            report.skipped += 1;
+                            event_skip(sink, max_level, &record.name, &record.path, "orphan-grace");
+                            continue;
+                        }
+                    }
+                }
+                ("orphan", 1)
+            }
             SharedState::Present { info, file_len } => {
+                if let Some(t) = tracker.as_deref_mut() {
+                    t.observe_present(&record.name);
+                }
                 if max_level < 2
                     || info.global_flags & CUBESTOR_G_F_FULL == 0
                     || !local_reclaimable(&record.info)
@@ -790,7 +1055,7 @@ fn build_candidates(
         });
     }
     sort_candidates(&mut candidates);
-    candidates
+    Ok((candidates, absent_seen))
 }
 
 fn sort_candidates(candidates: &mut [Candidate]) {
@@ -847,15 +1112,20 @@ fn unlinkat(dirfd: &OwnedFd, name: &str) -> io::Result<()> {
     Ok(())
 }
 
+enum ValidateError {
+    Skip(&'static str),
+    MountUnhealthy(String),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_candidate(
     candidate: &Candidate,
     local_dirfd: &OwnedFd,
     shared: &SharedView<'_>,
     mapped: &(dyn Fn(&str) -> bool + Sync),
-) -> std::result::Result<Validated, &'static str> {
+) -> std::result::Result<Validated, ValidateError> {
     if (mapped)(&candidate.name) {
-        return Err("mapped");
+        return Err(ValidateError::Skip("mapped"));
     }
     let fd = openat_fd(
         local_dirfd.as_raw_fd(),
@@ -863,14 +1133,15 @@ fn validate_candidate(
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         0,
     )
-    .map_err(|_| "changed")?;
+    .map_err(|_| ValidateError::Skip("changed"))?;
     match lock_file_try(fd.as_raw_fd()) {
         Ok(true) => {}
-        Ok(false) => return Err("in-use"),
-        Err(_) => return Err("lock-failed"),
+        Ok(false) => return Err(ValidateError::Skip("in-use")),
+        Err(_) => return Err(ValidateError::Skip("lock-failed")),
     }
-    let opened = fstat_fd(fd.as_raw_fd()).map_err(|_| "changed")?;
-    let directory = fstatat_no_follow(local_dirfd, &candidate.name).map_err(|_| "changed")?;
+    let opened = fstat_fd(fd.as_raw_fd()).map_err(|_| ValidateError::Skip("changed"))?;
+    let directory = fstatat_no_follow(local_dirfd, &candidate.name)
+        .map_err(|_| ValidateError::Skip("changed"))?;
     if opened.st_mode & libc::S_IFMT != libc::S_IFREG
         || directory.st_mode & libc::S_IFMT != libc::S_IFREG
         || opened.st_dev != directory.st_dev
@@ -878,34 +1149,40 @@ fn validate_candidate(
         || opened.st_nlink == 0
         || directory.st_nlink == 0
     {
-        return Err("changed");
+        return Err(ValidateError::Skip("changed"));
     }
-    let info = read_header(fd.as_raw_fd()).map_err(|_| "invalid-local-header")?;
+    let info =
+        read_header(fd.as_raw_fd()).map_err(|_| ValidateError::Skip("invalid-local-header"))?;
     if info.name_str() != candidate.name || !info.local_header_present {
-        return Err("invalid-local-header");
+        return Err(ValidateError::Skip("invalid-local-header"));
     }
     if let Some(reason) = local_ineligible_reason(&info) {
-        return Err(reason);
+        return Err(ValidateError::Skip(reason));
     }
     match shared.inspect(&candidate.name) {
+        SharedState::MountUnhealthy(reason) => return Err(ValidateError::MountUnhealthy(reason)),
         SharedState::Absent => {
             if candidate.reason != "orphan" {
-                return Err("changed");
+                return Err(ValidateError::Skip("changed"));
             }
         }
         SharedState::Present {
-            info: shared,
+            info: shared_info,
             file_len,
         } => {
             if candidate.target_level != 2
-                || shared.global_flags & CUBESTOR_G_F_FULL == 0
+                || shared_info.global_flags & CUBESTOR_G_F_FULL == 0
                 || !local_reclaimable(&info)
-                || !compatible(&info, &shared, file_len)
+                || !compatible(&info, &shared_info, file_len)
             {
-                return Err("changed");
+                return Err(ValidateError::Skip("changed"));
+            }
+            if let SharedView::Directory(dir) = shared {
+                dir.verify_path_health()
+                    .map_err(ValidateError::MountUnhealthy)?;
             }
         }
-        SharedState::Unavailable(_) => return Err("shared-unavailable"),
+        SharedState::Unavailable(_) => return Err(ValidateError::Skip("shared-unavailable")),
     }
     Ok(Validated {
         fd,
@@ -920,6 +1197,14 @@ fn validate_candidate(
 
 pub fn run_reclaim(
     request: &ReclaimRequest<'_>,
+    sink: &mut dyn FnMut(String),
+) -> ReclaimResult<ReclaimReport> {
+    run_reclaim_with_tracker(request, None, sink)
+}
+
+pub fn run_reclaim_with_tracker(
+    request: &ReclaimRequest<'_>,
+    mut orphan_tracker: Option<&mut OrphanTracker>,
     sink: &mut dyn FnMut(String),
 ) -> ReclaimResult<ReclaimReport> {
     if request.level > 2 {
@@ -942,31 +1227,17 @@ pub fn run_reclaim(
             "local-dir must be a directory",
         ));
     }
-    let mut shared_dir_owned = None;
-    let mut directory = None;
-    if request.shared_store.is_none() {
-        let shared_dir = fs::canonicalize(request.shared_dir).map_err(|error| {
-            ReclaimError::from_io(format!("stat {}", request.shared_dir.display()), error)
-        })?;
-        if local_dir == shared_dir {
-            return Err("local-dir and shared-dir must be different directories"
-                .to_string()
-                .into());
+    // Check shared mount health BEFORE taking `.reclaim.lock` so an unhealthy
+    // shared mount pauses reclaim immediately without blocking `cubestorcli sync`.
+    let shared = if let Some(store) = request.shared_store {
+        SharedView::Store(store)
+    } else {
+        let view = ReclaimDirectory::open_and_verify(request, &local_dir)?;
+        if let Some(tracker) = orphan_tracker.as_deref_mut() {
+            tracker.observe_directory(view.identity);
         }
-        if !shared_dir.is_dir() {
-            return Err(ReclaimError::with_errno(
-                libc::ENOTDIR,
-                "shared-dir must be a directory",
-            ));
-        }
-        directory = Some(DirectoryShared::open(&shared_dir).map_err(|error| {
-            ReclaimError::with_errno(
-                error.errno,
-                format!("open {}: {}", shared_dir.display(), error.message),
-            )
-        })?);
-        shared_dir_owned = Some(shared_dir);
-    }
+        SharedView::Directory(view)
+    };
 
     let _lock = ReclaimLock::acquire(&local_dir, request.role, request.level)?;
     let local_dirfd = open_path(
@@ -975,15 +1246,6 @@ pub fn run_reclaim(
         0,
     )
     .map_err(|error| ReclaimError::from_io(format!("open {}", local_dir.display()), error))?;
-    let shared = if let Some(store) = request.shared_store {
-        SharedView::Store(store)
-    } else {
-        SharedView::Directory(
-            directory.as_ref().expect("directory shared store"),
-            shared_dir_owned.as_ref().expect("shared directory"),
-        )
-    };
-
     let mut report = ReclaimReport {
         available_before: filesystem_available_bytes(&local_dir).ok(),
         ..ReclaimReport::default()
@@ -998,7 +1260,19 @@ pub fn run_reclaim(
         &ranks,
         &mut report,
     );
-    let candidates = build_candidates(&records, &ranks, &shared, scan_level);
+    let now = Instant::now();
+    let (candidates, mut absent_seen) = build_candidates(
+        &records,
+        &ranks,
+        &shared,
+        scan_level,
+        request.dry_run,
+        request.orphan_grace,
+        now,
+        orphan_tracker.as_deref_mut(),
+        sink,
+        &mut report,
+    )?;
     report.candidates = candidates.len();
 
     if request.dry_run {
@@ -1008,9 +1282,15 @@ pub fn run_reclaim(
             }
             match validate_candidate(candidate, &local_dirfd, &shared, request.mapped) {
                 Ok(_) => event_candidate(sink, 0, candidate, candidate.reason),
-                Err(reason) => {
+                Err(ValidateError::Skip(reason)) => {
                     report.skipped += 1;
                     event_skip(sink, 0, &candidate.name, &candidate.path, reason);
+                }
+                Err(ValidateError::MountUnhealthy(reason)) => {
+                    if let Some(t) = orphan_tracker.as_deref_mut() {
+                        t.clear();
+                    }
+                    return Err(ReclaimError::SharedUnavailable(reason));
                 }
             }
         }
@@ -1080,7 +1360,7 @@ pub fn run_reclaim(
         let validated = match validate_candidate(&candidate, &local_dirfd, &shared, request.mapped)
         {
             Ok(validated) => validated,
-            Err(reason) => {
+            Err(ValidateError::Skip(reason)) => {
                 report.skipped += 1;
                 event_skip(
                     sink,
@@ -1090,6 +1370,15 @@ pub fn run_reclaim(
                     reason,
                 );
                 continue;
+            }
+            Err(ValidateError::MountUnhealthy(reason)) => {
+                if let Some(t) = orphan_tracker.as_deref_mut() {
+                    t.clear();
+                }
+                if deleted_any {
+                    let _ = fsync_dir(&local_dir);
+                }
+                return Err(ReclaimError::SharedUnavailable(reason));
             }
         };
 
@@ -1115,6 +1404,10 @@ pub fn run_reclaim(
 
         match unlinkat(&local_dirfd, &candidate.name) {
             Ok(()) => {
+                absent_seen.remove(&candidate.name);
+                if let Some(t) = orphan_tracker.as_deref_mut() {
+                    t.observe_present(&candidate.name);
+                }
                 let prev_available = report.available_after.or(report.available_before);
                 deleted_any = true;
                 report.deleted += 1;
@@ -1186,6 +1479,9 @@ pub fn run_reclaim(
         }
     }
 
+    if let Some(t) = orphan_tracker {
+        t.retain_absent(&absent_seen);
+    }
     if deleted_any {
         let _ = fsync_dir(&local_dir);
     }
@@ -1199,7 +1495,10 @@ pub fn run_reclaim(
 
 /// Where a reclaim pass reads shared volume metadata. It never deletes shared data.
 pub enum ReclaimTarget {
-    Directory(PathBuf),
+    Directory {
+        path: PathBuf,
+        expected_mount: Option<MountFingerprint>,
+    },
     Store(Arc<dyn SharedStore>),
 }
 
@@ -1207,6 +1506,7 @@ pub struct ReclaimThread {
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<()>, Condvar)>,
     handle: Option<JoinHandle<()>>,
+    pub(super) cache_fill_paused: Option<Arc<AtomicBool>>,
 }
 
 impl ReclaimThread {
@@ -1214,12 +1514,18 @@ impl ReclaimThread {
         settings: EffectiveReclaimSettings,
         local_dir: PathBuf,
         shared: ReclaimTarget,
-        after_pass: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let thread_stop = Arc::clone(&stop);
         let thread_wake = Arc::clone(&wake);
+        // Gate fills before the first read, without starting a reclaim pass
+        // until the first poll. Only level 2 has a poller to resume fills.
+        let mut watermark = WatermarkPoll::default();
+        let cache_fill_paused = (settings.level == 2).then(|| {
+            watermark.observe_space(&settings, filesystem_available_bytes(&local_dir).ok());
+            Arc::clone(&watermark.cache_fill_paused)
+        });
         let handle = thread::Builder::new()
             .name("cubestor-reclaim".to_string())
             .spawn(move || {
@@ -1229,11 +1535,16 @@ impl ReclaimThread {
                     shared,
                     thread_stop,
                     thread_wake,
-                    after_pass,
+                    watermark,
                 );
             })
             .ok();
-        Self { stop, wake, handle }
+        Self {
+            stop,
+            wake,
+            cache_fill_paused: cache_fill_paused.filter(|_| handle.is_some()),
+            handle,
+        }
     }
 
     pub fn stop(&mut self) {
@@ -1252,30 +1563,86 @@ impl Drop for ReclaimThread {
     }
 }
 
+// Poll local space between passes without scanning volumes or touching shared
+// storage. One early pass per low-space episode; periodic scans still run.
+#[derive(Default)]
+struct WatermarkPoll {
+    // A busy reclaim lock can rearm the scan, but must not resume cache fills.
+    early_pass_started: bool,
+    // Suppress repeated 1-second early-pass Busy logs while the same holder
+    // keeps `.reclaim.lock` (e.g. a long `cubestorcli sync`).
+    early_busy_holder: Option<String>,
+    cache_fill_paused: Arc<AtomicBool>,
+}
+
+impl WatermarkPoll {
+    fn observe_space(&mut self, settings: &EffectiveReclaimSettings, available: Option<u64>) {
+        match available {
+            Some(bytes) if bytes >= settings.high_bytes => {
+                self.early_pass_started = false;
+                self.early_busy_holder = None;
+                self.cache_fill_paused.store(false, Ordering::Relaxed);
+            }
+            Some(bytes) if bytes >= settings.low_bytes => {}
+            _ => self.cache_fill_paused.store(true, Ordering::Relaxed),
+        }
+    }
+
+    fn update(&mut self, settings: &EffectiveReclaimSettings, available: Option<u64>) -> bool {
+        self.observe_space(settings, available);
+        if !self.early_pass_started && available.is_some_and(|bytes| bytes < settings.low_bytes) {
+            self.early_pass_started = true;
+            return true;
+        }
+        false
+    }
+
+    fn note_early_busy(&mut self, holder: &str, scheduled_due: bool) -> bool {
+        self.early_pass_started = false;
+        let holder_changed = self.early_busy_holder.as_deref() != Some(holder);
+        if holder_changed {
+            self.early_busy_holder = Some(holder.to_string());
+        }
+        holder_changed || scheduled_due
+    }
+
+    fn note_pass_finished(&mut self) {
+        self.early_busy_holder = None;
+    }
+}
+
 fn run_reclaim_thread(
     settings: EffectiveReclaimSettings,
     local_dir: PathBuf,
     shared: ReclaimTarget,
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<()>, Condvar)>,
-    after_pass: Arc<dyn Fn() + Send + Sync>,
+    mut watermark: WatermarkPoll,
 ) {
     let shared_label = match &shared {
-        ReclaimTarget::Directory(path) => path.display().to_string(),
+        ReclaimTarget::Directory { path, .. } => path.display().to_string(),
         ReclaimTarget::Store(_) => "plugin".to_string(),
     };
     observe::info(format_args!(
-        "reclaim thread started level={} low={} high={} interval={}s local={} shared={}",
+        "reclaim thread started level={} low={} high={} interval={}s orphan_grace={}s local={} shared={}",
         settings.level,
         settings.low_bytes,
         settings.high_bytes,
         settings.interval.as_secs(),
+        settings.orphan_grace.as_secs(),
         local_dir.display(),
         shared_label
     ));
     let never_mapped = |_: &str| false;
+    let mut orphan_tracker = OrphanTracker::new();
+    let mut shared_unavailable_msg: Option<String> = None;
     let mut next_tick = Instant::now() + settings.interval;
     loop {
+        let wake_at = if settings.level == 2 {
+            next_tick.min(Instant::now() + WATERMARK_POLL_INTERVAL)
+        } else {
+            next_tick
+        };
         {
             let (mutex, condvar) = &*wake;
             let mut guard = mutex.lock().unwrap_or_else(|error| error.into_inner());
@@ -1285,11 +1652,11 @@ fn run_reclaim_thread(
                     return;
                 }
                 let now = Instant::now();
-                if now >= next_tick {
+                if now >= wake_at {
                     break;
                 }
                 let (new_guard, _) = condvar
-                    .wait_timeout(guard, next_tick - now)
+                    .wait_timeout(guard, wake_at - now)
                     .unwrap_or_else(|error| error.into_inner());
                 guard = new_guard;
             }
@@ -1297,15 +1664,25 @@ fn run_reclaim_thread(
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        let entered_low = settings.level == 2
+            && watermark.update(&settings, filesystem_available_bytes(&local_dir).ok());
+        if !entered_low && Instant::now() < next_tick {
+            continue;
+        }
         let plugin_dir = Path::new("plugin");
-        let (shared_dir, shared_store) = match &shared {
-            ReclaimTarget::Directory(path) => (path.as_path(), None),
-            ReclaimTarget::Store(store) => (plugin_dir, Some(store.as_ref())),
+        let (shared_dir, shared_store, expected_mount) = match &shared {
+            ReclaimTarget::Directory {
+                path,
+                expected_mount,
+            } => (path.as_path(), None, expected_mount.as_ref()),
+            ReclaimTarget::Store(store) => (plugin_dir, Some(store.as_ref()), None),
         };
         let request = ReclaimRequest {
             local_dir: &local_dir,
             shared_dir,
             shared_store,
+            expected_mount,
+            orphan_grace: settings.orphan_grace,
             level: settings.level,
             dry_run: false,
             low_bytes: settings.low_bytes,
@@ -1314,21 +1691,51 @@ fn run_reclaim_thread(
             stop: &stop,
             mapped: &never_mapped,
         };
-        match run_reclaim(&request, &mut |line| observe::info(format_args!("{line}"))) {
-            Ok(_) => after_pass(),
+        let scheduled_due = Instant::now() >= next_tick;
+        match run_reclaim_with_tracker(&request, Some(&mut orphan_tracker), &mut |line| {
+            observe::info(format_args!("{line}"))
+        }) {
+            Ok(report) => {
+                shared_unavailable_msg = None;
+                watermark.note_pass_finished();
+                watermark.observe_space(&settings, report.available_after);
+            }
             Err(ReclaimError::Busy(holder)) => {
-                observe::info(format_args!(
-                    "reclaim action=skip level={} reason=already-running holder={}",
-                    settings.level,
-                    if holder.is_empty() {
-                        "unknown".to_string()
-                    } else {
-                        holder.replace(' ', "_")
-                    }
-                ));
-                after_pass();
+                // A concurrent sync prevented the early pass. Retry on the next poll,
+                // but avoid spamming the same holder every second until a scheduled tick.
+                let should_log = if entered_low {
+                    watermark.note_early_busy(&holder, scheduled_due)
+                } else {
+                    watermark.note_pass_finished();
+                    true
+                };
+                if should_log {
+                    observe::info(format_args!(
+                        "reclaim action=skip level={} reason=already-running holder={}",
+                        settings.level,
+                        if holder.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            holder.replace(' ', "_")
+                        }
+                    ));
+                }
+            }
+            Err(ReclaimError::SharedUnavailable(msg)) => {
+                orphan_tracker.clear();
+                watermark.note_pass_finished();
+                let changed = shared_unavailable_msg.as_deref() != Some(msg.as_str());
+                if changed || scheduled_due {
+                    shared_unavailable_msg = Some(msg.clone());
+                    observe::warn(format_args!(
+                        "reclaim paused: shared mount unavailable: {msg}"
+                    ));
+                }
             }
             Err(error) => {
+                orphan_tracker.clear();
+                shared_unavailable_msg = None;
+                watermark.note_pass_finished();
                 observe::warn(format_args!("reclaim pass failed: {error}"));
             }
         }
@@ -1347,39 +1754,176 @@ fn run_reclaim_thread(
 
 #[cfg(test)]
 mod tests {
-    use super::super::format::{set_name, CUBESTOR_ID_HASH_LEN};
+    use super::super::format::{
+        set_name, CUBESTOR_G_F_DATA_VERIFY, CUBESTOR_G_F_JOURNAL, CUBESTOR_ID_HASH_LEN,
+        CUBESTOR_L_F_WRITE_ERROR_SEEN, CUBESTOR_SYNC_UNSYNCED,
+    };
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
 
     #[test]
-    fn default_watermarks_clamp_and_double() {
-        assert_eq!(default_low_bytes(5 * GIB), GIB);
-        assert_eq!(default_low_bytes(40 * GIB), 4 * GIB);
-        assert_eq!(default_low_bytes(100 * GIB), 5 * GIB);
+    fn reclaim_poll_triggers_once_until_space_recovers() {
+        let settings = ReclaimSettings::default().resolve(100 * GIB).unwrap();
+        assert_eq!(settings.low_bytes, 20 * GIB);
+        assert_eq!(settings.high_bytes, 40 * GIB);
+        assert_eq!(WATERMARK_POLL_INTERVAL, Duration::from_secs(1));
+        assert_eq!(settings.interval, Duration::from_secs(60));
+        let mut poll = WatermarkPoll::default();
+        assert!(!poll.update(&settings, Some(settings.low_bytes)));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, None));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, Some(settings.high_bytes)));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, Some(settings.low_bytes)));
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, None));
+        assert!(!poll.update(&settings, Some(0)));
+        assert!(!poll.update(&settings, Some(settings.high_bytes - 1)));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, Some(0)));
+        assert!(!poll.update(&settings, Some(settings.high_bytes)));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(poll.update(&settings, Some(0)));
+    }
+
+    #[test]
+    fn reclaim_poll_deduplicates_early_busy_logs_per_holder_and_tick() {
+        let settings = ReclaimSettings::default().resolve(40 * GIB).unwrap();
+        let mut poll = WatermarkPoll::default();
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.note_early_busy("pid=100 sync", false));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        // Rearmed so the next 1-second poll retries, but the same holder stays silent.
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(!poll.note_early_busy("pid=100 sync", false));
+        // A scheduled tick or a new holder logs again.
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.note_early_busy("pid=100 sync", true));
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.note_early_busy("pid=200 sync", false));
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(!poll.note_early_busy("pid=200 sync", false));
+        // A completed pass resets busy tracking, and recovery clears early_pass_started.
+        poll.note_pass_finished();
+        poll.observe_space(&settings, Some(settings.high_bytes));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.note_early_busy("pid=200 sync", false));
+    }
+
+    #[test]
+    fn default_watermarks_use_twenty_and_forty_percent_with_small_fs_bounds() {
+        for (total, low) in [
+            (256 * MIB, 64 * MIB),
+            (GIB, 256 * MIB),
+            (2 * GIB, 512 * MIB),
+            (4 * GIB, GIB),
+            (5 * GIB, GIB),
+            (10 * GIB, 2 * GIB),
+            (40 * GIB, 8 * GIB),
+            (100 * GIB, 20 * GIB),
+            (1024 * GIB, 1024 * GIB / 5),
+            (u64::MAX, u64::MAX / 5),
+        ] {
+            let (got_low, got_high) = resolve_watermarks(total, None, None).unwrap();
+            assert_eq!((got_low, got_high), (low, 2 * low));
+            assert!(got_high <= total / 2);
+        }
+    }
+
+    #[test]
+    fn explicit_watermarks_override_defaults() {
         assert_eq!(
-            resolve_watermarks(40 * GIB, None, None, 0, 0).unwrap(),
-            (4 * GIB, 8 * GIB)
+            resolve_watermarks(100 * GIB, None, Some(15 * GIB)).unwrap(),
+            (10 * GIB, 15 * GIB)
+        );
+        assert_eq!(
+            resolve_watermarks(100 * GIB, Some(MIB), None).unwrap(),
+            (MIB, 2 * MIB)
+        );
+        assert_eq!(
+            resolve_watermarks(100 * GIB, Some(MIB), Some(3 * MIB)).unwrap(),
+            (MIB, 3 * MIB)
         );
     }
 
     #[test]
-    fn explicit_watermarks_are_validated_against_fallback() {
-        assert_eq!(
-            resolve_watermarks(100 * GIB, Some(2 * GIB), None, 512 * MIB, MIB * 1024).unwrap(),
-            (2 * GIB, 4 * GIB)
-        );
-        assert!(resolve_watermarks(100 * GIB, Some(GIB), None, 600 * MIB, 0).is_err());
-        assert!(resolve_watermarks(100 * GIB, Some(GIB), None, 0, GIB).is_err());
-        assert!(resolve_watermarks(100 * GIB, Some(2 * GIB), Some(2 * GIB), 0, 0).is_err());
+    fn watermarks_reject_invalid_ranges_and_overflow() {
+        assert!(resolve_watermarks(0, None, None).is_err());
+        assert!(resolve_watermarks(2, None, None).is_err());
+        assert!(resolve_watermarks(100 * GIB, Some(0), None).is_err());
+        assert!(resolve_watermarks(100 * GIB, None, Some(0)).is_err());
+        assert!(resolve_watermarks(100 * GIB, Some(GIB), Some(GIB)).is_err());
+        assert!(resolve_watermarks(100 * GIB, Some(2 * GIB), Some(GIB)).is_err());
+        assert!(resolve_watermarks(100 * GIB, Some(u64::MAX), None).is_err());
     }
 
     #[test]
-    fn automatic_watermark_rises_above_fallback() {
+    fn only_daemon_level_two_requires_watermarks_below_capacity() {
+        for (low, high) in [
+            (None, Some(8 * GIB)),
+            (Some(10 * GIB), Some(100 * GIB)),
+            (Some(8 * GIB), None),
+        ] {
+            let mut settings = ReclaimSettings {
+                low_bytes: low,
+                high_bytes: high,
+                ..ReclaimSettings::default()
+            };
+            assert!(settings.resolve(8 * GIB).unwrap_err().contains("capacity"));
+            settings.level = 1;
+            assert!(settings.resolve(8 * GIB).is_ok());
+        }
         assert_eq!(
-            resolve_watermarks(100 * GIB, None, None, 4 * GIB, 6 * GIB).unwrap(),
-            (8 * GIB, 16 * GIB)
+            resolve_watermarks(8 * GIB, Some(10 * GIB), Some(100 * GIB)).unwrap(),
+            (10 * GIB, 100 * GIB)
         );
+    }
+
+    #[test]
+    fn watermarks_only_derive_missing_values() {
+        // Total, configured low/high, effective low/high, all in GiB.
+        for (total, low, high, expected) in [
+            (1024, None, Some(100), (50, 100)),
+            (100, None, Some(10), (5, 10)),
+            (100, None, Some(40), (10, 40)),
+            (100, Some(10), None, (10, 20)),
+            (100, Some(60), None, (60, 80)),
+            (100, Some(60), Some(95), (60, 95)),
+        ] {
+            let (actual_low, actual_high) =
+                resolve_watermarks(total * GIB, low.map(|v| v * GIB), high.map(|v| v * GIB))
+                    .unwrap();
+            assert_eq!(
+                (actual_low, actual_high),
+                (expected.0 * GIB, expected.1 * GIB),
+                "total={total} low={low:?} high={high:?}"
+            );
+        }
+        assert_eq!(
+            resolve_watermarks(u64::MAX, Some(1 << 63), None).unwrap(),
+            (1 << 63, (1 << 63) + (1 << 62) - 1)
+        );
+    }
+
+    #[test]
+    fn derived_high_resumes_cache_fills_and_rearms_early_reclaim() {
+        let settings = ReclaimSettings {
+            low_bytes: Some(50 * GIB),
+            ..ReclaimSettings::default()
+        }
+        .resolve(100 * GIB)
+        .unwrap();
+        let mut poll = WatermarkPoll::default();
+        assert!(poll.update(&settings, Some(50 * GIB - 4096)));
+        poll.observe_space(&settings, Some(75 * GIB - 4096));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        poll.observe_space(&settings, Some(75 * GIB));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(poll.update(&settings, Some(50 * GIB - 4096)));
     }
 
     struct TestDirs {
@@ -1547,6 +2091,8 @@ mod tests {
             local_dir: &dirs.local,
             shared_dir: &dirs.shared,
             shared_store: None,
+            expected_mount: None,
+            orphan_grace: Duration::ZERO,
             level,
             dry_run,
             low_bytes: low,
@@ -1641,6 +2187,8 @@ mod tests {
             local_dir: &dirs.local,
             shared_dir: Path::new("plugin"),
             shared_store: Some(&store),
+            expected_mount: None,
+            orphan_grace: Duration::ZERO,
             level: 1,
             dry_run: false,
             low_bytes: GIB,
@@ -1677,6 +2225,55 @@ mod tests {
         let (report, events) = run(&dirs, 2, false, u64::MAX / 4, u64::MAX / 2);
         assert_eq!(report.deleted, 1, "{events:?}");
         assert!(!dirs.local.join("cached").exists());
+    }
+
+    #[test]
+    fn write_error_does_not_change_reclaim_eligibility() {
+        let dirs = TestDirs::new("write-error");
+        for (name, state, flags) in [
+            ("orphan", CUBESTOR_SYNC_UNSYNCED, 0),
+            ("unpublished", CUBESTOR_SYNC_UNSYNCED, 0),
+            ("synced", CUBESTOR_SYNC_SYNCED, 0),
+            (
+                "cache",
+                CUBESTOR_SYNC_UNSYNCED,
+                CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE,
+            ),
+        ] {
+            if name != "orphan" {
+                write_image(
+                    &dirs.shared,
+                    name,
+                    "",
+                    0,
+                    CUBESTOR_SYNC_SYNCED,
+                    CUBESTOR_G_F_FULL,
+                    0,
+                    false,
+                );
+            }
+            write_image(
+                &dirs.local,
+                name,
+                "",
+                0,
+                state,
+                0,
+                flags | CUBESTOR_L_F_WRITE_ERROR_SEEN,
+                true,
+            );
+        }
+        let (report, events) = run(&dirs, 1, false, GIB, 2 * GIB);
+        assert_eq!(report.deleted, 1, "{events:?}");
+        assert!(!dirs.local.join("orphan").exists());
+
+        let (report, events) = run(&dirs, 2, false, u64::MAX / 4, u64::MAX / 2);
+        assert_eq!(report.deleted, 2, "{events:?}");
+        for name in ["synced", "cache"] {
+            assert!(!dirs.local.join(name).exists());
+            assert!(dirs.shared.join(name).exists());
+        }
+        assert!(dirs.local.join("unpublished").exists());
     }
 
     #[test]
@@ -2248,6 +2845,26 @@ mod tests {
     }
 
     #[test]
+    fn prepare_reclaim_lock_creates_inode_and_preserves_active_holder() {
+        let dirs = TestDirs::new("prepare-lock");
+        let path = dirs.local.join(RECLAIM_LOCK_NAME);
+        prepare_reclaim_lock(&dirs.local);
+        let inode = fs::metadata(&path).unwrap().ino();
+        assert_eq!(fs::read(&path).unwrap().len(), 0);
+        let _holder = ReclaimLock::acquire(&dirs.local, ReclaimRole::Cli, 1).unwrap();
+        let record = fs::read_to_string(&path).unwrap();
+        assert!(!record.is_empty());
+
+        prepare_reclaim_lock(&dirs.local);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::read_to_string(&path).unwrap(), record);
+        assert!(matches!(
+            ReclaimLock::acquire(&dirs.local, ReclaimRole::Cli, 1),
+            Err(ReclaimError::Busy(holder)) if holder == record.trim()
+        ));
+    }
+
+    #[test]
     fn reclaim_lock_busy_is_reported() {
         let dirs = TestDirs::new("lock-busy");
         let lock_path = dirs.local.join(RECLAIM_LOCK_NAME);
@@ -2264,6 +2881,8 @@ mod tests {
             local_dir: &dirs.local,
             shared_dir: &dirs.shared,
             shared_store: None,
+            expected_mount: None,
+            orphan_grace: Duration::ZERO,
             level: 1,
             dry_run: false,
             low_bytes: GIB,
@@ -2282,10 +2901,10 @@ mod tests {
             level: 3,
             ..ReclaimSettings::default()
         };
-        assert!(settings.resolve(100 * GIB, 0, 0).is_err());
+        assert!(settings.resolve(100 * GIB).is_err());
         settings.level = 1;
         settings.interval_secs = 0;
-        assert!(settings.resolve(100 * GIB, 0, 0).is_err());
+        assert!(settings.resolve(100 * GIB).is_err());
     }
 
     #[test]
@@ -2330,5 +2949,331 @@ mod tests {
         let mut bad_journal_flag = shared.clone();
         bad_journal_flag.global_flags |= CUBESTOR_G_F_JOURNAL;
         assert!(!compatible(&local, &bad_journal_flag, len));
+
+        let mut bad_verify_flag = shared.clone();
+        bad_verify_flag.global_flags |= CUBESTOR_G_F_DATA_VERIFY;
+        assert!(!compatible(&local, &bad_verify_flag, len));
+
+        let mut bad_global_meta = shared.clone();
+        bad_global_meta.global_meta_offset = 8192;
+        bad_global_meta.global_meta_bytes = 4096;
+        assert!(!compatible(&local, &bad_global_meta, len));
+    }
+
+    fn daemon_request<'a>(dirs: &'a TestDirs, stop: &'a AtomicBool) -> ReclaimRequest<'a> {
+        ReclaimRequest {
+            local_dir: &dirs.local,
+            shared_dir: &dirs.shared,
+            shared_store: None,
+            expected_mount: None,
+            orphan_grace: Duration::ZERO,
+            level: 2,
+            dry_run: false,
+            low_bytes: u64::MAX / 4,
+            high_bytes: u64::MAX / 2,
+            role: ReclaimRole::Daemon,
+            stop,
+            mapped: &|_| false,
+        }
+    }
+
+    #[test]
+    fn missing_shared_directory_pauses_daemon_but_preserves_cli_errno() {
+        let dirs = TestDirs::new("missing-shared");
+        fs::remove_dir(&dirs.shared).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut request = daemon_request(&dirs, &stop);
+        assert!(matches!(
+            run_reclaim(&request, &mut |_| {}),
+            Err(ReclaimError::SharedUnavailable(_))
+        ));
+        request.role = ReclaimRole::Cli;
+        assert_eq!(
+            run_reclaim(&request, &mut |_| {}).unwrap_err().errno(),
+            libc::ENOENT
+        );
+        assert!(!dirs.local.join(RECLAIM_LOCK_NAME).exists());
+    }
+
+    #[test]
+    fn non_fuse_reclaim_rejects_changed_device_or_directory() {
+        let dirs = TestDirs::new("directory-identity");
+        write_image(&dirs.local, "unsynced", "", 0, 0, 0, 0, true);
+        let original = fs::File::open(&dirs.shared).unwrap();
+        let fp = MountFingerprint::from_dirfd(original.as_raw_fd()).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut request = daemon_request(&dirs, &stop);
+        let mut other_device = fp.clone();
+        other_device.expect_fuse = false;
+        other_device.initial_dev ^= 1;
+        request.expected_mount = Some(&other_device);
+        assert!(matches!(
+            run_reclaim(&request, &mut |_| {}),
+            Err(ReclaimError::SharedUnavailable(_))
+        ));
+
+        let saved = dirs.root.join("original");
+        fs::rename(&dirs.shared, &saved).unwrap();
+        fs::create_dir(&dirs.shared).unwrap();
+        request.expected_mount = Some(&fp);
+        assert!(matches!(
+            run_reclaim(&request, &mut |_| {}),
+            Err(ReclaimError::SharedUnavailable(_))
+        ));
+        assert!(dirs.local.join("unsynced").exists());
+
+        fs::remove_dir(&dirs.shared).unwrap();
+        fs::rename(saved, &dirs.shared).unwrap();
+        assert_eq!(run_reclaim(&request, &mut |_| {}).unwrap().deleted, 1);
+    }
+
+    #[test]
+    fn directory_switch_during_validation_aborts_both_reclaim_levels() {
+        for name in ["orphan", "synced"] {
+            let dirs = TestDirs::new("directory-switch");
+            if name == "synced" {
+                write_synced_pair(&dirs, name, 0);
+            } else {
+                write_image(&dirs.local, name, "", 0, 0, 0, 0, true);
+            }
+            // Both directories are individually valid. Switch after scanning
+            // so the pinned descriptor still sees the original contents.
+            let replace = |_: &str| {
+                fs::rename(&dirs.shared, dirs.root.join("old")).unwrap();
+                fs::create_dir(&dirs.shared).unwrap();
+                false
+            };
+            let stop = AtomicBool::new(false);
+            let mut request = daemon_request(&dirs, &stop);
+            request.mapped = &replace;
+            let err = run_reclaim(&request, &mut |_| {}).unwrap_err();
+            assert!(matches!(err, ReclaimError::SharedUnavailable(_)));
+            assert!(dirs.local.join(name).exists());
+        }
+    }
+
+    #[test]
+    fn remount_between_healthy_passes_restarts_orphan_grace_once() {
+        let dirs = TestDirs::new("remount-grace");
+        write_image(&dirs.local, "orphan", "", 0, 0, 0, 0, true);
+        let dir = fs::File::open(&dirs.shared).unwrap();
+        let fp = MountFingerprint::from_dirfd(dir.as_raw_fd()).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut request = daemon_request(&dirs, &stop);
+        request.expected_mount = Some(&fp);
+        request.orphan_grace = Duration::from_secs(600);
+        let mut tracker = OrphanTracker::new();
+        let run_pass = |tracker: &mut OrphanTracker| {
+            run_reclaim_with_tracker(&request, Some(tracker), &mut |_| {})
+                .unwrap()
+                .deleted
+        };
+        assert_eq!(run_pass(&mut tracker), 0);
+        // Simulate a previous mount with the same device and inode. Age the
+        // observation without sleeping, then change only the mount ID.
+        tracker.directory.as_mut().unwrap().mnt_id = Some(fp.initial_mnt_id.unwrap_or(0) ^ 1);
+        let expired = Instant::now() - request.orphan_grace;
+        tracker.first_seen_absent.insert("orphan".into(), expired);
+        assert_eq!(run_pass(&mut tracker), 0);
+        assert!(tracker.first_seen_absent["orphan"] > expired);
+        assert!(dirs.local.join("orphan").exists());
+
+        tracker.first_seen_absent.insert("orphan".into(), expired);
+        assert_eq!(run_pass(&mut tracker), 1);
+        assert!(!dirs.local.join("orphan").exists());
+    }
+
+    #[test]
+    fn unhealthy_shared_mount_pauses_reclaim_before_taking_lock() {
+        let dirs = TestDirs::new("unhealthy-mount");
+        // Local unsynced file whose shared baseline is missing (simulating an
+        // empty underlying directory exposed when JuiceFS is unmounted).
+        write_image(&dirs.local, "unsynced", "", 0, 0, 0, 0, true);
+        // Also hold `.reclaim.lock` like an active `cubestorcli sync` to prove
+        // mount health is checked before touching the lock.
+        let lock_fd = open_path(
+            &dirs.local.join(RECLAIM_LOCK_NAME),
+            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC,
+            0o600,
+        )
+        .unwrap();
+        assert!(lock_file_try(lock_fd.as_raw_fd()).unwrap());
+
+        let expected_fuse = MountFingerprint {
+            f_type: 0x6573_5546,
+            fstype: Some("fuse.juicefs".to_string()),
+            expect_fuse: true,
+            expect_mountpoint: true,
+            initial_mnt_id: Some(999_999),
+            initial_dev: 999_999,
+            initial_ino: 1,
+        };
+        let stop = AtomicBool::new(false);
+        let mut request = daemon_request(&dirs, &stop);
+        request.expected_mount = Some(&expected_fuse);
+        let err = run_reclaim(&request, &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(err, ReclaimError::SharedUnavailable(_)),
+            "expected SharedUnavailable before lock acquisition, got: {err}"
+        );
+        assert!(dirs.local.join("unsynced").exists());
+    }
+
+    #[test]
+    fn orphan_grace_delays_only_level1_resets_on_reappear_and_allows_level2() {
+        let dirs = TestDirs::new("orphan-grace");
+        // Level-1 orphan candidate (unsynced, absent from shared).
+        write_image(&dirs.local, "orphan", "", 0, 0, 0, 0, true);
+        // Level-2 synced candidate (present & FULL on shared).
+        write_image(
+            &dirs.local,
+            "synced",
+            "",
+            0,
+            CUBESTOR_SYNC_SYNCED,
+            0,
+            0,
+            true,
+        );
+        write_image(
+            &dirs.shared,
+            "synced",
+            "",
+            0,
+            0,
+            CUBESTOR_G_F_FULL,
+            0,
+            false,
+        );
+
+        let mut tracker = OrphanTracker::new();
+        let stop = AtomicBool::new(false);
+        let mut request = daemon_request(&dirs, &stop);
+        request.orphan_grace = Duration::from_millis(120);
+
+        // Pass 1: synced volume is evicted immediately (level 2), while orphan
+        // is held in the grace window.
+        let mut events = Vec::new();
+        let report =
+            run_reclaim_with_tracker(&request, Some(&mut tracker), &mut |line| events.push(line))
+                .unwrap();
+        assert_eq!(report.deleted, 1);
+        assert!(!dirs.local.join("synced").exists());
+        assert!(dirs.local.join("orphan").exists());
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains("name=orphan") && e.contains("reason=orphan-grace")),
+            "events: {events:?}"
+        );
+
+        // If the shared file reappears before grace expires, the timer resets.
+        write_image(
+            &dirs.shared,
+            "orphan",
+            "",
+            0,
+            0,
+            CUBESTOR_G_F_FULL,
+            0,
+            false,
+        );
+        let report = run_reclaim_with_tracker(&request, Some(&mut tracker), &mut |_| {}).unwrap();
+        assert_eq!(report.deleted, 0);
+        assert!(tracker.is_empty());
+        assert!(dirs.local.join("orphan").exists());
+
+        // Remove shared again: fresh grace period starts.
+        fs::remove_file(dirs.shared.join("orphan")).unwrap();
+        let report = run_reclaim_with_tracker(&request, Some(&mut tracker), &mut |_| {}).unwrap();
+        assert_eq!(report.deleted, 0);
+        assert!(dirs.local.join("orphan").exists());
+
+        // After continuous absence >= grace on a healthy mount, orphan is deleted.
+        thread::sleep(Duration::from_millis(140));
+        let report = run_reclaim_with_tracker(&request, Some(&mut tracker), &mut |_| {}).unwrap();
+        assert_eq!(report.deleted, 1);
+        assert!(!dirs.local.join("orphan").exists());
+        assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn default_orphan_grace_is_ten_minutes() {
+        let settings = ReclaimSettings::default();
+        assert_eq!(settings.orphan_grace_secs, DEFAULT_ORPHAN_GRACE_SECS);
+        assert_eq!(DEFAULT_ORPHAN_GRACE_SECS, 600);
+        let eff = settings.resolve(100 * GIB).unwrap();
+        assert_eq!(eff.orphan_grace, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn store_unhealthy_errors_pause_reclaim_and_clear_orphan_tracker() {
+        struct ErrorStore {
+            open_errno: i32,
+        }
+        impl SharedStore for ErrorStore {
+            fn capabilities(&self) -> super::super::shared::SharedCapabilities {
+                super::super::shared::SharedCapabilities {
+                    shared_fallback: true,
+                }
+            }
+            fn open_volume(
+                &self,
+                _name: &str,
+                _writable: bool,
+            ) -> crate::core::Result<Box<dyn super::super::shared::SharedVolume>> {
+                Err(crate::core::Error::new(
+                    self.open_errno,
+                    "injected store error",
+                ))
+            }
+            fn list_volumes(&self) -> crate::core::Result<Vec<String>> {
+                Err(crate::core::Error::new(
+                    self.open_errno,
+                    "injected list error",
+                ))
+            }
+        }
+
+        let dirs = TestDirs::new("store-unhealthy");
+        write_image(&dirs.local, "orphan", "", 0, 0, 0, 0, true);
+        let stop = AtomicBool::new(false);
+
+        for errno in [
+            libc::ENOTCONN,
+            libc::ECONNABORTED,
+            libc::ETIMEDOUT,
+            libc::EXDEV,
+            libc::EBADF,
+        ] {
+            let store = ErrorStore { open_errno: errno };
+            let mut tracker = OrphanTracker::new();
+            tracker.observe_absent("orphan", Instant::now(), Duration::from_secs(60));
+            assert!(!tracker.is_empty());
+
+            let mut request = daemon_request(&dirs, &stop);
+            request.shared_store = Some(&store);
+            let err =
+                run_reclaim_with_tracker(&request, Some(&mut tracker), &mut |_| {}).unwrap_err();
+            assert!(
+                matches!(err, ReclaimError::SharedUnavailable(_)),
+                "errno {errno} expected SharedUnavailable, got: {err}"
+            );
+            assert!(
+                tracker.is_empty(),
+                "errno {errno} must clear orphan tracker"
+            );
+            assert!(dirs.local.join("orphan").exists());
+        }
+
+        // Per-file permission/invalid errors stay Unavailable (skip) rather than
+        // aborting the entire pass as MountUnhealthy.
+        let per_file = ErrorStore {
+            open_errno: libc::EACCES,
+        };
+        assert!(matches!(
+            inspect_store(&per_file, "orphan"),
+            SharedState::Unavailable(_)
+        ));
     }
 }

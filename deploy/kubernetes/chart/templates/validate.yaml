@@ -1,3 +1,4 @@
+{{- $_ := include "cube.validateExtraVolumePlugins" . -}}
 {{- $legacyS3lvol := .Values.cubeS3lvol | default dict }}
 {{- if $legacyS3lvol.enabled }}
 {{- fail "cubeS3lvol.enabled=true: CubeS3lvol (backend=s3) was removed in v1.0.0. Use cubeCubestor.enabled=true (backend=cubestor) or cubeJuiceFS.enabled=true (backend=jfs) for cross-node workloads" }}
@@ -376,6 +377,9 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- if and .Values.cubeNode.enabled (not .Values.images.cubeAgent.repository) }}
 {{- fail "cubeNode.enabled=true requires images.cubeAgent.repository (installer stages cube-agent.ext4)" }}
+{{- end }}
+{{- if and .Values.controlPlane.enabled .Values.controlPlane.master.enabled }}
+{{- $_ := include "cube.masterDefaultRestartPolicy" . -}}
 {{- end }}
 {{- if .Values.cubeNode.enabled }}
 {{- $devShm := .Values.hostPaths.devShm | default "" }}
@@ -808,15 +812,13 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail (printf "cubeCubestor.daemon.verifyPolicy must be one of off, warn, error, abort, fence (got %q)" $verifyPolicy) }}
 {{- end }}
 {{- range $check := list
-  (dict "name" "cubeCubestor.frontend.ioQueues" "map" $fe "key" "ioQueues" "min" 1 "max" 0)
+  (dict "name" "cubeCubestor.frontend.ioQueues" "map" $fe "key" "ioQueues" "min" 1 "max" 128)
   (dict "name" "cubeCubestor.frontend.nbdsMax" "map" $fe "key" "nbdsMax" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.frontend.nbdMaxPart" "map" $fe "key" "nbdMaxPart" "min" 0 "max" 0)
   (dict "name" "cubeCubestor.frontend.ublksMax" "map" $fe "key" "ublksMax" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.daemon.threads" "map" $dm "key" "threads" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.daemon.reclaim" "map" $dm "key" "reclaim" "min" 0 "max" 2)
   (dict "name" "cubeCubestor.daemon.reclaimInterval" "map" $dm "key" "reclaimInterval" "min" 1 "max" 0)
-  (dict "name" "cubeCubestor.daemon.sharedFallbackLow" "map" $dm "key" "sharedFallbackLow" "min" 0 "max" 0)
-  (dict "name" "cubeCubestor.daemon.sharedFallbackHigh" "map" $dm "key" "sharedFallbackHigh" "min" 0 "max" 0)
   (dict "name" "cubeCubestor.daemon.reclaimLowMB" "map" $dm "key" "reclaimLowMB" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.daemon.reclaimHighMB" "map" $dm "key" "reclaimHighMB" "min" 1 "max" 0)
 }}
@@ -841,35 +843,14 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- end }}
 {{- $_ := include "cube.cubestorMemoryDeviceIdleTTL" . }}
-{{- $fbLowSet := and (hasKey $dm "sharedFallbackLow") (not (kindIs "invalid" $dm.sharedFallbackLow)) (ne (toString $dm.sharedFallbackLow) "") }}
-{{- $fbHighSet := and (hasKey $dm "sharedFallbackHigh") (not (kindIs "invalid" $dm.sharedFallbackHigh)) (ne (toString $dm.sharedFallbackHigh) "") }}
 {{- $recLowSet := and (hasKey $dm "reclaimLowMB") (not (kindIs "invalid" $dm.reclaimLowMB)) (ne (toString $dm.reclaimLowMB) "") }}
 {{- $recHighSet := and (hasKey $dm "reclaimHighMB") (not (kindIs "invalid" $dm.reclaimHighMB)) (ne (toString $dm.reclaimHighMB) "") }}
-{{- $fbLow := 2048 }}
-{{- if $fbLowSet }}{{- $fbLow = $dm.sharedFallbackLow | int }}{{- end }}
-{{- $fbHigh := 4096 }}
-{{- if $fbHighSet }}{{- $fbHigh = $dm.sharedFallbackHigh | int }}{{- else if and $fbLowSet (eq $fbLow 0) }}{{- $fbHigh = 0 }}{{- end }}
 {{- $recLow := 0 }}
 {{- if $recLowSet }}{{- $recLow = $dm.reclaimLowMB | int }}{{- end }}
 {{- $recHigh := 0 }}
 {{- if $recHighSet }}{{- $recHigh = $dm.reclaimHighMB | int }}{{- end }}
-{{- if or (lt $fbLow 0) (lt $fbHigh 0) (and $recLowSet (le $recLow 0)) (and $recHighSet (le $recHigh 0)) }}
-{{- fail "cubeCubestor.daemon sharedFallbackLow/High must be >= 0 and explicit reclaimLowMB/HighMB must be > 0" }}
-{{- end }}
-{{- if and (gt $fbHigh 0) (eq $fbLow 0) }}
-{{- fail "cubeCubestor.daemon.sharedFallbackLow must be > 0 when sharedFallbackHigh is set" }}
-{{- end }}
-{{- if and (gt $fbHigh 0) (le $fbHigh $fbLow) }}
-{{- fail (printf "cubeCubestor.daemon.sharedFallbackHigh (%d) must be greater than sharedFallbackLow (%d)" $fbHigh $fbLow) }}
-{{- end }}
 {{- if and $recLowSet $recHighSet (le $recHigh $recLow) }}
 {{- fail (printf "cubeCubestor.daemon.reclaimHighMB (%d) must be greater than reclaimLowMB (%d)" $recHigh $recLow) }}
-{{- end }}
-{{- if and $recLowSet (gt $fbLow 0) (lt $recLow (mul $fbLow 2)) }}
-{{- fail (printf "cubeCubestor.daemon.reclaimLowMB (%d) must be at least twice effective sharedFallbackLow (%d; cubestord default is 2048 MiB when unset)" $recLow $fbLow) }}
-{{- end }}
-{{- if and $recLowSet (gt $fbHigh 0) (le $recLow $fbHigh) }}
-{{- fail (printf "cubeCubestor.daemon.reclaimLowMB (%d) must be greater than effective sharedFallbackHigh (%d; cubestord default is 4096 MiB when unset)" $recLow $fbHigh) }}
 {{- end }}
 {{- if regexMatch "^[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/@]+@" (($meta.url) | default "") }}
 {{- fail "cubeCubestor.metadata.url must not embed a password; put it in metadata.existingSecret/passwordKey or metadata.password" }}

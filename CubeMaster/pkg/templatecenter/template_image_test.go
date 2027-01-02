@@ -187,6 +187,76 @@ func TestNormalizeTemplateImageRequestRejectsInvalidSourceImageRef(t *testing.T)
 	}
 }
 
+func TestValidateImageRefAllowedRegistries(t *testing.T) {
+	t.Run("unset keeps unrestricted behavior", func(t *testing.T) {
+		t.Setenv(EnvAllowedImageRegistries, "")
+		for _, ref := range []string{
+			"nginx:latest",
+			"10.0.0.11:5000/ns/app:v1",
+			"http://harbor.internal:5000/ns/app:v1",
+			"169.254.169.254/latest/meta-data",
+		} {
+			if err := ValidateImageRef(ref); err != nil {
+				t.Errorf("ValidateImageRef(%q) = %v, want nil when allowlist is unset", ref, err)
+			}
+		}
+	})
+
+	t.Run("non-empty value with no valid entries fails closed", func(t *testing.T) {
+		for _, raw := range []string{" , , ", ".", "https://", "/"} {
+			t.Setenv(EnvAllowedImageRegistries, raw)
+			err := ValidateImageRef("registry.example.com/ns/app:v1")
+			if err == nil || !strings.Contains(err.Error(), "no valid entries") {
+				t.Errorf("ValidateImageRef with %q error = %v, want no-valid-entries error", raw, err)
+			}
+		}
+	})
+
+	t.Run("enforces exact, docker hub alias, port, and wildcard rules", func(t *testing.T) {
+		t.Setenv(EnvAllowedImageRegistries, "docker.io, https://GHCR.IO/, harbor.internal:5000, *.pkg.dev, *.mirror.internal:5000")
+
+		allowed := []string{
+			"nginx:latest",
+			"library/nginx:latest",
+			"docker.io/library/nginx:latest",
+			"index.docker.io/library/nginx:latest",
+			"ghcr.io/org/app:v1",
+			"GHCR.IO./org/app:v1",
+			"http://harbor.internal:5000/ns/app:v1",
+			"us-docker.pkg.dev/proj/repo/img:v1",
+			"eu.mirror.internal:5000/ns/app:v1",
+		}
+		for _, ref := range allowed {
+			if err := ValidateImageRef(ref); err != nil {
+				t.Errorf("ValidateImageRef(%q) = %v, want nil", ref, err)
+			}
+		}
+
+		rejected := []string{
+			"169.254.169.254/latest/meta-data",
+			"metadata.tencentyun.com/latest/meta-data",
+			"evil.example.com/ns/app:latest",
+			"harbor.internal/ns/app:v1",
+			"harbor.internal:8080/ns/app:v1",
+			"pkg.dev/proj/img:v1",
+			"evil-pkg.dev/proj/img:v1",
+			"us-docker.pkg.dev:8080/proj/img:v1",
+			"eu.mirror.internal/ns/app:v1",
+			"eu.mirror.internal:8080/ns/app:v1",
+		}
+		for _, ref := range rejected {
+			err := ValidateImageRef(ref)
+			if err == nil {
+				t.Errorf("ValidateImageRef(%q) = nil, want allowlist error", ref)
+				continue
+			}
+			if !strings.Contains(err.Error(), EnvAllowedImageRegistries) {
+				t.Errorf("ValidateImageRef(%q) error = %v, want mention of %s", ref, err, EnvAllowedImageRegistries)
+			}
+		}
+	})
+}
+
 func TestNormalizeTemplateImageRequestIgnoresProvidedTemplateID(t *testing.T) {
 
 	req, err := normalizeTemplateImageRequest(&types.CreateTemplateFromImageReq{
@@ -2724,20 +2794,25 @@ func TestRunRedoTemplateImageJobBuildingExt4ChecksClusterWideInUseBeforeDestruct
 	require.Contains(t, job.ErrorMessage, ErrTemplateInUse.Error())
 }
 
-func TestTemplateInUseSeamsKeepDeleteFailOpenAndRedoFailClosed(t *testing.T) {
+func TestTemplateInUseSeamsFailClosedForDeleteAndRedo(t *testing.T) {
 	require.Equal(t,
 		reflect.ValueOf(sandbox.ListSandbox).Pointer(),
 		reflect.ValueOf(listTemplateSandboxes).Pointer(),
-		"delete/snapshot path must keep sandbox.ListSandbox",
+		"snapshot precheck keeps sandbox.ListSandbox",
 	)
 	require.Equal(t,
 		reflect.ValueOf(sandbox.ListSandboxWithFailOnError).Pointer(),
 		reflect.ValueOf(listRedoTemplateSandboxes).Pointer(),
-		"redo path must use sandbox.ListSandboxWithFailOnError",
+		"delete/redo path must use sandbox.ListSandboxWithFailOnError",
 	)
 	require.Equal(t,
 		reflect.ValueOf(isTemplateInUseFailClosed).Pointer(),
 		reflect.ValueOf(redoTemplateInUse).Pointer(),
+	)
+	require.Equal(t,
+		reflect.ValueOf(isTemplateInUseForDelete).Pointer(),
+		reflect.ValueOf(runInUseCheck).Pointer(),
+		"delete in-use guard must be the fail-closed variant",
 	)
 
 	nodeA := &node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true}
@@ -2770,9 +2845,89 @@ func TestTemplateInUseSeamsKeepDeleteFailOpenAndRedoFailClosed(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, inUse)
 
-	_, err = redoTemplateInUse(context.Background(), "tpl-seam", "cubebox")
+	inUse, err = redoTemplateInUse(context.Background(), "tpl-seam", "cubebox")
 	require.Error(t, err)
+	require.False(t, inUse)
 	require.Contains(t, err.Error(), "cubelet unreachable")
+
+	inUse, err = runInUseCheck(context.Background(), "tpl-seam", "cubebox")
+	require.Error(t, err)
+	require.False(t, inUse)
+	require.Contains(t, err.Error(), "cubelet unreachable")
+}
+
+func TestDeleteTemplateWithTargetsStopsWhenInUseCheckCannotReachNodes(t *testing.T) {
+	nodeA := &node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true}
+
+	runDelete := func(t *testing.T, nodes []*node.Node, list func(context.Context, *types.ListCubeSandboxReq) *types.ListCubeSandboxRes) (error, map[string]bool) {
+		t.Helper()
+		patches := gomonkey.NewPatches()
+		t.Cleanup(patches.Reset)
+		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return nodes })
+
+		origList := listRedoTemplateSandboxes
+		t.Cleanup(func() { listRedoTemplateSandboxes = origList })
+		listRedoTemplateSandboxes = list
+
+		origReplica := runReplicaCleanup
+		origArtifact := runArtifactCleanup
+		origMetadata := runMetadataCleanup
+		origJob := runTemplateJobCleanup
+		t.Cleanup(func() {
+			runReplicaCleanup = origReplica
+			runArtifactCleanup = origArtifact
+			runMetadataCleanup = origMetadata
+			runTemplateJobCleanup = origJob
+		})
+		stages := map[string]bool{}
+		runReplicaCleanup = func(context.Context, string, []templateCleanupLocator, string) error {
+			stages["replica"] = true
+			return nil
+		}
+		runArtifactCleanup = func(context.Context, string, *templateCleanupTargets) error {
+			stages["artifact"] = true
+			return nil
+		}
+		runMetadataCleanup = func(context.Context, string) error {
+			stages["metadata"] = true
+			return nil
+		}
+		runTemplateJobCleanup = func(context.Context, string) error {
+			stages["job"] = true
+			return nil
+		}
+
+		err := deleteTemplateWithTargets(context.Background(), "tpl-guard", &templateCleanupTargets{
+			Definition:   &models.TemplateDefinition{TemplateID: "tpl-guard", Status: StatusReady},
+			InstanceType: cubeboxv1.InstanceType_cubebox.String(),
+		}, DeleteTemplateOptions{})
+		return err, stages
+	}
+
+	t.Run("unreachable cubelet", func(t *testing.T) {
+		err, stages := runDelete(t, []*node.Node{nodeA}, func(context.Context, *types.ListCubeSandboxReq) *types.ListCubeSandboxRes {
+			return &types.ListCubeSandboxRes{
+				Ret: &types.Ret{
+					RetCode: int(errorcode.ErrorCode_ReqCubeAPIFailed),
+					RetMsg:  "list sandbox failed: cubelet unreachable",
+				},
+			}
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "cubelet unreachable")
+		require.Empty(t, stages, "a template whose in-use state is unknown must not be cleaned up")
+	})
+
+	t.Run("zero healthy nodes", func(t *testing.T) {
+		listCalled := false
+		err, stages := runDelete(t, nil, func(context.Context, *types.ListCubeSandboxReq) *types.ListCubeSandboxRes {
+			listCalled = true
+			return &types.ListCubeSandboxRes{Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_Success)}}
+		})
+		require.ErrorIs(t, err, ErrTemplateInUseCheckUnavailable)
+		require.False(t, listCalled)
+		require.Empty(t, stages, "a template whose in-use state is unknown must not be cleaned up")
+	})
 }
 
 func TestIsTemplateInUseOnNodesQueriesPeersInParallel(t *testing.T) {

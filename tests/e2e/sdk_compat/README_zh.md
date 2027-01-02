@@ -116,8 +116,10 @@ cubemastercli tpl create-from-image \
   已启用的 `global_deny_out` 优先于沙箱放行，`operator_allow_out` 优先于沙箱拒绝。
 - IP 协议隔离测试在测试机上临时监听同一端口的 TCP 和 UDP，不使用 DNS 端口。
   默认使用测试机的默认路由源地址，可用 `SDK_E2E_NODE_IP` 指定本机地址。
-  请确保对照沙箱能访问这些临时端口，且测试机能响应 ICMP 回显。
-  用例先验证连通性，再创建受限沙箱检查隔离，不修改全局策略。
+  fixture 会先在本机校验两个监听端口，再通过精确到协议和端口的 `allow_out`
+  规则预检沙箱到节点的 TCP 与 UDP 连通性。仅当测试机可正常运行 `ping` 且节点
+  响应回显请求时，才预检并测试 ICMP。默认沙箱策略会拒绝私有节点地址；随后
+  创建更窄的受限沙箱检查隔离，不修改全局策略。
 
 ## 快速开始
 
@@ -193,6 +195,10 @@ pytest --run-e2e -m volume --sdk-e2e-backends=cubesandbox
 # 更广泛的回归
 SDK_E2E_BACKENDS=e2b,cubesandbox \
 pytest --run-e2e -m "p0 or p1 or p2"
+
+# 双通道 xdist 运行：并行通道 + 串行独占状态通道
+pytest --run-e2e -n auto -m "not exclusive_global_state"
+pytest --run-e2e -n 0 -m exclusive_global_state
 ```
 
 运行单个测试文件、测试函数或参数化后端：
@@ -434,7 +440,8 @@ cp env.example .env
 - `SDK_E2E_NODE_RESTART`：设为 `true` 才运行
   `cases/volume/test_node_restart_refcount.py`。用例会重启 Cubelet 并模拟
   主机重启，只支持单节点部署，且须以 root 在 Cubelet 所在主机上运行；未设置则跳过。
-  多个 xdist worker 并发时也会跳过，请用 `-n 0` 或 `-n 1` 单独运行。
+  用例带有 `exclusive_global_state` 标记，多个 xdist worker 并发时会自动跳过，
+  请通过 `-n 0 -m exclusive_global_state` 在串行通道运行。
   可用 `SDK_E2E_CUBELET_UNIT`（默认 `cube-sandbox-cubelet`）、
   `SDK_E2E_VOLUME_PLUGIN_BIN`（默认
   `/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-s3`）和
@@ -567,7 +574,11 @@ tests/e2e/sdk_compat/
   更新（含存量连接重判，见 `test_policy_update.py`，仅 CubeSandbox）；
 - `cases/concurrency/`：同时运行多个 sandbox 时的数据隔离；
 - `cases/host-mount/`：宿主目录挂载扩展——happy path，以及创建时校验、
-  运行期 bind-mount 失败和跨 sandbox 共享等边界用例。
+  运行期 bind-mount 失败、符号链接逃逸拒绝和跨 sandbox 共享等边界用例。用
+  `SDK_E2E_HOST_MOUNT_PREFIX` 指定允许前缀；CubeMaster 配置了重叠前缀时，用
+  `SDK_E2E_HOST_MOUNT_NESTED_PREFIX` 指定嵌套前缀（未设置时重叠前缀用例跳过）。要求被测集群开启
+  CubeMaster `extra_conf.enable_host_mount: true`（Helm：`hostMount.enabled=true`）；
+  默认关闭时跳过真实挂载用例，仅运行空列表和开关关闭拒绝用例。
 - `cases/volume/`：Volume Plugin CRUD、sandbox `volumeMounts` 绑定/解绑、只读挂载，
   以及 v2 同卷跨 sandbox 读回、兄弟前缀删除隔离和 raw private-data 输入拒绝
   （仅 CubeSandbox；默认 driver `s3`）。随 `--run-e2e` 执行，除非设置
@@ -622,12 +633,14 @@ capability 集合中启用。
 接收字段尚未对齐，导致 E2B 生命周期参数暂未生效。相关兼容修复见
 [PR #988](https://github.com/TencentCloud/CubeSandbox/pull/988)；修复合并并
 完成版本验证后，应重新启用 E2B 平台生命周期 capability 和双 backend 用例。
-`host_mount` 是 CubeSandbox 独有扩展；`cases/host-mount/` 通过
-`@pytest.mark.requires_capability("host_mount")` 跳过不支持宿主目录挂载的后端（如 e2b）。
+`host_mount` 是 CubeSandbox 独有扩展（`@pytest.mark.host_mount` /
+`@pytest.mark.requires_capability("host_mount")`），用于跳过不支持宿主目录挂载的
+后端（如 e2b）以及未开启 host-mount 的集群。
 `volume_plugin` 仅用于 CubeSandbox Volume Plugin 用例。
 `restart_policy` 仅用于 CubeSandbox。模板需暴露 envd 49983，以及 guest 内
-root 可以触发 sysrq。运行：
-`pytest --run-e2e -m restart_policy`。
+root 可以触发 sysrq。需要提交模板的用例要求本机有 `cubemastercli` 且可访问
+`CUBE_MASTER_ADDR`/`CUBE_MASTER_PORT`（默认 `127.0.0.1:8089`），不可用时自动跳过。
+运行：`pytest --run-e2e -m restart_policy`。
 
 ## 清理
 

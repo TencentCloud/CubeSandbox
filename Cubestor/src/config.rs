@@ -34,14 +34,12 @@ use crate::core::{Backend, Error, Frontend, Result};
 use crate::frontend::nbd::{NbdConfig as NbdListenConfig, NbdServer, DEFAULT_CONN_BATCH};
 use crate::frontend::nvme::{NvmeConfig as NvmeListenConfig, NvmeServer};
 use crate::frontend::ublk::{
-    UblkConfig as UblkListenConfig, UblkServer, BIND_DIR as UBLK_BIND_DIR, DEFAULT_UBLK_IO_QUEUES,
-    DEFAULT_UBLK_LISTEN, DEFAULT_UBLK_QUEUE_DEPTH,
+    UblkConfig as UblkListenConfig, UblkServer, BIND_DIR as UBLK_BIND_DIR, DEFAULT_UBLK_LISTEN,
+    DEFAULT_UBLK_QUEUE_DEPTH,
 };
+use crate::frontend::{DEFAULT_FRONTEND_IO_QUEUES, MAX_FRONTEND_IO_QUEUES};
 use crate::io_util::{ACCEPT_QUEUE_CAPACITY, MAX_ACCEPT_QUEUE_CAPACITY};
 use crate::ratelimit::RateSpec;
-
-const DEFAULT_SHARED_FALLBACK_LOW_MB: u64 = 2 * 1024;
-const DEFAULT_SHARED_FALLBACK_HIGH_MB: u64 = 4 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct CommonConfig {
@@ -98,12 +96,19 @@ pub fn validate_frontend_max_io_size(bytes: u32) -> std::result::Result<u32, Str
 #[derive(Clone, Debug)]
 pub struct NbdConfig {
     pub listen: SocketAddr,
+    /// Default per-volume connection count for `cubestorcli attach` when
+    /// `--io-queues` is omitted. Not enforced by `cubestord` because NBD
+    /// connection count is client-driven.
+    pub io_queues: u16,
     pub max_io_size: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
 pub struct NvmeConfig {
     pub listen: String,
+    /// Default per-volume queue count for `cubestorcli attach` when
+    /// `--io-queues` is omitted. The NVMe target enforces the runtime cap
+    /// `min(online CPUs, threads)` rather than using this value as a ceiling.
     pub io_queues: u16,
     pub max_io_size: Option<u32>,
 }
@@ -133,10 +138,6 @@ pub enum BackendConfig {
         shared_plugin_so_config: String,
         shared_plugin_grpc: String,
         follow_enabled: bool,
-        /// Available-byte threshold. `0` disables shared fallback.
-        fallback_low_bytes: u64,
-        /// Exit threshold. `0` exits when available bytes rise above `fallback_low_bytes`.
-        fallback_high_bytes: u64,
         /// Copy shared data pages into local on read. `false` is `off`.
         cache_shared: bool,
         /// Maximum read request size eligible for shared-to-local cache fill.
@@ -148,12 +149,18 @@ pub enum BackendConfig {
         /// Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for newly allocated
         /// sequential blocks in local writable images. `0` disables preallocation.
         local_prealloc_window_bytes: u64,
+        /// Local free-space threshold in bytes. `None` selects the filesystem default;
+        /// `Some(0)` disables emergency handling.
+        local_space_emergency_threshold_bytes: Option<u64>,
         /// Host page-cache policy for local image data-region writes.
         local_cache_policy: LocalCachePolicy,
         writebehind: WriteBehindConfig,
         /// Default policy for newly prepared sparse local overlay images:
         /// decouple local physical block numbers and `alloc_bitmap` from shared.
         local_block_remap: bool,
+        /// Maximum wait time in seconds for retrying shared-directory I/O in
+        /// `cubestord`. `0` (default) retries until shared recovers or shutdown.
+        shared_io_timeout_secs: u64,
         local_ratelimit: RateSpec,
         shared_ratelimit: RateSpec,
         reclaim: crate::backend::overlay::reclaim::ReclaimSettings,
@@ -162,6 +169,8 @@ pub enum BackendConfig {
         dir: PathBuf,
         follow_enabled: bool,
         local_prealloc_window_bytes: u64,
+        /// As for overlay, `None` selects the default and `Some(0)` disables it.
+        local_space_emergency_threshold_bytes: Option<u64>,
         local_cache_policy: LocalCachePolicy,
         writebehind: WriteBehindConfig,
         local_ratelimit: RateSpec,
@@ -242,6 +251,7 @@ const OVERLAY_KEYS: &[&str] = &[
     "shared-cache-max-io",
     "shared-meta-cache",
     "local-prealloc-window",
+    "local-space-emergency-threshold",
     "local-cache-policy",
     "local-cache-writebehind-threads-max",
     "local-cache-writebehind-threshold",
@@ -252,6 +262,8 @@ const OVERLAY_KEYS: &[&str] = &[
     "reclaim-low",
     "reclaim-high",
     "reclaim-interval",
+    "reclaim-orphan-grace",
+    "shared-io-timeout",
     "local-read-iops",
     "local-read-bandwidth",
     "local-write-iops",
@@ -266,6 +278,7 @@ const FILE_KEYS: &[&str] = &[
     "dir",
     "follow",
     "local-prealloc-window",
+    "local-space-emergency-threshold",
     "local-cache-policy",
     "local-cache-writebehind-threads-max",
     "local-cache-writebehind-threshold",
@@ -662,7 +675,8 @@ fn apply_flag(
             let v = take_val(args, i, inline, "--local-prealloc-window")?;
             insert(sections, "backend", name, v, "command line")?;
         }
-        "local-cache-policy"
+        "local-space-emergency-threshold"
+        | "local-cache-policy"
         | "local-cache-writebehind-threads-max"
         | "local-cache-writebehind-threshold"
         | "local-cache-writebehind-max-age-ms"
@@ -683,7 +697,12 @@ fn apply_flag(
             };
             insert(sections, "backend", name, v, "command line")?;
         }
-        "reclaim" | "reclaim-low" | "reclaim-high" | "reclaim-interval" => {
+        "reclaim"
+        | "reclaim-low"
+        | "reclaim-high"
+        | "reclaim-interval"
+        | "reclaim-orphan-grace"
+        | "shared-io-timeout" => {
             let v = take_val(args, i, inline, &format!("--{name}"))?;
             insert(sections, "backend", name, v, "command line")?;
         }
@@ -846,13 +865,21 @@ fn assemble(
         .get("type")
         .map(|s| s.as_str())
         .unwrap_or("nvme");
+    let parse_io_queues = |raw: Option<&String>| -> std::result::Result<u16, String> {
+        match raw {
+            Some(v) => {
+                let n: u16 = v.parse().map_err(|_| format!("invalid io-queues '{v}'"))?;
+                if !(1..=MAX_FRONTEND_IO_QUEUES).contains(&n) {
+                    return Err(format!("io-queues must be in 1..={MAX_FRONTEND_IO_QUEUES}"));
+                }
+                Ok(n)
+            }
+            None => Ok(DEFAULT_FRONTEND_IO_QUEUES),
+        }
+    };
     let frontend = match frontend_type {
         "nbd" => {
-            reject_frontend_keys(
-                &sections.frontend,
-                &["io-queues", "queue-depth", "socket"],
-                "nbd",
-            )?;
+            reject_frontend_keys(&sections.frontend, &["queue-depth", "socket"], "nbd")?;
             let listen = match sections.frontend.get("listen") {
                 Some(v) => parse_tcp_loopback(v)?,
                 None => parse_tcp_loopback(DEFAULT_NBD_LISTEN)?,
@@ -860,8 +887,10 @@ fn assemble(
             if !listen.ip().is_loopback() {
                 return Err(format!("nbd listen {listen} must be loopback"));
             }
+            let io_queues = parse_io_queues(sections.frontend.get("io-queues"))?;
             FrontendConfig::Nbd(NbdConfig {
                 listen,
+                io_queues,
                 max_io_size,
             })
         }
@@ -875,16 +904,7 @@ fn assemble(
                 return Err(format!("nvme listen {listen_addr} must be loopback"));
             }
             let listen = listen_addr.to_string();
-            let io_queues = match sections.frontend.get("io-queues") {
-                Some(v) => {
-                    let n: u16 = v.parse().map_err(|_| format!("invalid io-queues '{v}'"))?;
-                    if n < 1 {
-                        return Err("io-queues must be >= 1".into());
-                    }
-                    n
-                }
-                None => 4,
-            };
+            let io_queues = parse_io_queues(sections.frontend.get("io-queues"))?;
             FrontendConfig::Nvme(NvmeConfig {
                 listen,
                 io_queues,
@@ -900,16 +920,7 @@ fn assemble(
             if !listen.ip().is_loopback() {
                 return Err(format!("ublk listen {listen} must be loopback"));
             }
-            let io_queues = match sections.frontend.get("io-queues") {
-                Some(v) => {
-                    let n: u16 = v.parse().map_err(|_| format!("invalid io-queues '{v}'"))?;
-                    if n < 1 {
-                        return Err("io-queues must be >= 1".into());
-                    }
-                    n
-                }
-                None => DEFAULT_UBLK_IO_QUEUES,
-            };
+            let io_queues = parse_io_queues(sections.frontend.get("io-queues"))?;
             let queue_depth = match sections.frontend.get("queue-depth") {
                 Some(v) => {
                     let n: u16 = v
@@ -938,6 +949,15 @@ fn assemble(
         .map(|s| s.as_str())
         .or_else(|| infer_backend(&sections.backend))
         .ok_or_else(|| "missing --backend (overlay or local)".to_string())?;
+    let local_space_emergency_threshold_bytes =
+        match sections.backend.get("local-space-emergency-threshold") {
+            Some(value) => Some(
+                parse_u64_key("local-space-emergency-threshold", value)?
+                    .checked_mul(1024 * 1024)
+                    .ok_or_else(|| "local-space-emergency-threshold overflows".to_string())?,
+            ),
+            None => None,
+        };
     let backend = match backend_type {
         "overlay" => {
             reject_backend_keys(&sections.backend, &["dir"], "overlay")?;
@@ -988,10 +1008,18 @@ fn assemble(
                 Some(v) => parse_bool(v)?,
                 None => true,
             };
-            let (fallback_low_bytes, fallback_high_bytes) = resolve_shared_fallback(
-                sections.backend.get("shared-fallback-low"),
-                sections.backend.get("shared-fallback-high"),
-            )?;
+            // Accept old configs and launch scripts without applying their watermarks.
+            let mut legacy_fallback = false;
+            for key in ["shared-fallback-low", "shared-fallback-high"] {
+                if let Some(value) = sections.backend.get(key) {
+                    legacy_fallback |= parse_u64_key(key, value)? != 0;
+                }
+            }
+            if legacy_fallback {
+                crate::observe::warn(format_args!(
+                    "shared fallback has been removed; shared-fallback-low and shared-fallback-high are deprecated and ignored. Device writes stay local even when disk space is low"
+                ));
+            }
             let cache_shared = match sections.backend.get("shared-cache") {
                 Some(v) => parse_shared_cache(v)?,
                 None => DEFAULT_SHARED_CACHE,
@@ -1017,6 +1045,10 @@ fn assemble(
                 Some(v) => parse_bool(v)?,
                 None => true,
             };
+            let shared_io_timeout_secs = match sections.backend.get("shared-io-timeout") {
+                Some(value) => parse_u64_key("shared-io-timeout", value)?,
+                None => 0,
+            };
             let reclaim = parse_reclaim_settings(&sections.backend)?;
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
             let shared_ratelimit = parse_rw_limit(&sections.backend, "shared")?;
@@ -1027,15 +1059,15 @@ fn assemble(
                 shared_plugin_so_config,
                 shared_plugin_grpc,
                 follow_enabled: follow,
-                fallback_low_bytes,
-                fallback_high_bytes,
                 cache_shared,
                 cache_shared_max_io_bytes,
                 shared_meta_cache_bytes,
                 local_prealloc_window_bytes,
+                local_space_emergency_threshold_bytes,
                 local_cache_policy,
                 writebehind,
                 local_block_remap,
+                shared_io_timeout_secs,
                 local_ratelimit,
                 shared_ratelimit,
                 reclaim,
@@ -1060,6 +1092,8 @@ fn assemble(
                     "reclaim-low",
                     "reclaim-high",
                     "reclaim-interval",
+                    "reclaim-orphan-grace",
+                    "shared-io-timeout",
                     "shared-read-iops",
                     "shared-read-bandwidth",
                     "shared-write-iops",
@@ -1085,6 +1119,7 @@ fn assemble(
                 dir: PathBuf::from(dir),
                 follow_enabled: follow,
                 local_prealloc_window_bytes,
+                local_space_emergency_threshold_bytes,
                 local_cache_policy,
                 writebehind,
                 local_ratelimit,
@@ -1252,52 +1287,6 @@ fn parse_size_key(name: &str, value: &str) -> std::result::Result<u64, String> {
     crate::backend::overlay::parse_size(value).map_err(|_| format!("invalid {name} '{value}'"))
 }
 
-/// Resolve fallback watermarks in mebibytes.
-///
-/// Both keys omitted keeps the defaults. `low = 0` with `high` omitted, or both
-/// explicit zeros, disables fallback. An explicit positive high with low 0 is
-/// rejected, because that pair has no band to enter.
-fn resolve_shared_fallback(
-    low_raw: Option<&String>,
-    high_raw: Option<&String>,
-) -> std::result::Result<(u64, u64), String> {
-    let low_mb = match low_raw {
-        Some(v) => parse_u64_key("shared-fallback-low", v)?,
-        None => DEFAULT_SHARED_FALLBACK_LOW_MB,
-    };
-    let high_mb = match high_raw {
-        Some(v) => parse_u64_key("shared-fallback-high", v)?,
-        None if low_raw.is_some() && low_mb == 0 => 0,
-        None => DEFAULT_SHARED_FALLBACK_HIGH_MB,
-    };
-    shared_fallback_bytes(low_mb, high_mb)
-}
-
-/// `low_mb` and `high_mb` are mebibytes (`1024 * 1024` bytes). Both zero disables
-/// the feature. A non-zero high must be strictly above low. The product must fit
-/// in `u64`.
-fn shared_fallback_bytes(low_mb: u64, high_mb: u64) -> std::result::Result<(u64, u64), String> {
-    if low_mb == 0 && high_mb == 0 {
-        return Ok((0, 0));
-    }
-    if low_mb == 0 {
-        return Err(
-            "shared-fallback-low must be greater than 0 when shared-fallback-high is set"
-                .to_string(),
-        );
-    }
-    if high_mb != 0 && high_mb <= low_mb {
-        return Err("shared-fallback-high must be greater than shared-fallback-low".to_string());
-    }
-    let low_bytes = low_mb
-        .checked_mul(1024 * 1024)
-        .ok_or_else(|| "shared-fallback-low overflows".to_string())?;
-    let high_bytes = high_mb
-        .checked_mul(1024 * 1024)
-        .ok_or_else(|| "shared-fallback-high overflows".to_string())?;
-    Ok((low_bytes, high_bytes))
-}
-
 fn parse_reclaim_settings(
     map: &Map,
 ) -> std::result::Result<crate::backend::overlay::reclaim::ReclaimSettings, String> {
@@ -1335,6 +1324,9 @@ fn parse_reclaim_settings(
         if settings.interval_secs == 0 {
             return Err("reclaim-interval must be greater than 0".to_string());
         }
+    }
+    if let Some(value) = map.get("reclaim-orphan-grace") {
+        settings.orphan_grace_secs = parse_u64_key("reclaim-orphan-grace", value)?;
     }
     crate::backend::overlay::reclaim::validate_watermark_pair(
         settings.low_bytes,
@@ -1443,67 +1435,52 @@ pub fn build_backend_with_verify(
             shared_plugin_so_config,
             shared_plugin_grpc,
             follow_enabled,
-            fallback_low_bytes,
-            fallback_high_bytes,
             cache_shared,
             cache_shared_max_io_bytes,
             shared_meta_cache_bytes,
             local_prealloc_window_bytes,
+            local_space_emergency_threshold_bytes,
             local_cache_policy,
             writebehind,
             local_block_remap: _,
+            shared_io_timeout_secs,
             local_ratelimit,
             shared_ratelimit,
             reclaim,
         } => {
+            let shared_io_timeout = (*shared_io_timeout_secs > 0)
+                .then(|| std::time::Duration::from_secs(*shared_io_timeout_secs));
+            let options = crate::backend::overlay::OverlayOptions {
+                follow_enabled: *follow_enabled,
+                cache_shared: *cache_shared,
+                cache_shared_max_io_bytes: *cache_shared_max_io_bytes,
+                shared_io_timeout,
+            };
             let backend = if let Some(plugin) = shared_plugin_so {
                 crate::backend::overlay::OverlayBackend::open_plugin(
                     local_dir,
                     plugin,
                     shared_plugin_so_config,
-                    *follow_enabled,
-                    *fallback_low_bytes,
-                    *fallback_high_bytes,
-                    *cache_shared,
-                    *cache_shared_max_io_bytes,
+                    options,
                 )?
-                .install_limits(
-                    volume.to_limit(),
-                    local_ratelimit.to_limit(),
-                    shared_ratelimit.to_limit(),
-                )?
-                .enable_reclaim(reclaim.clone())?
             } else if !shared_plugin_grpc.is_empty() {
                 crate::backend::overlay::OverlayBackend::open_grpc(
                     local_dir,
                     shared_plugin_grpc,
-                    *follow_enabled,
-                    *fallback_low_bytes,
-                    *fallback_high_bytes,
-                    *cache_shared,
-                    *cache_shared_max_io_bytes,
+                    options,
                 )?
-                .install_limits(
-                    volume.to_limit(),
-                    local_ratelimit.to_limit(),
-                    shared_ratelimit.to_limit(),
-                )?
-                .enable_reclaim(reclaim.clone())?
             } else {
-                crate::backend::overlay::OverlayBackend::open_with_reclaim_and_cache_limit(
-                    local_dir,
-                    shared_dir,
-                    *follow_enabled,
-                    *fallback_low_bytes,
-                    *fallback_high_bytes,
-                    *cache_shared,
-                    *cache_shared_max_io_bytes,
-                    volume.to_limit(),
-                    local_ratelimit.to_limit(),
-                    shared_ratelimit.to_limit(),
-                    reclaim.clone(),
+                crate::backend::overlay::OverlayBackend::open_with_options(
+                    local_dir, shared_dir, options,
                 )?
-            };
+            }
+            .install_limits(
+                volume.to_limit(),
+                local_ratelimit.to_limit(),
+                shared_ratelimit.to_limit(),
+            )?
+            .enable_emergency(*local_space_emergency_threshold_bytes, Some(reclaim))?
+            .enable_reclaim(reclaim.clone())?;
             backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
             backend.configure_local_cache(*local_cache_policy, *writebehind)?;
@@ -1514,6 +1491,7 @@ pub fn build_backend_with_verify(
             dir,
             follow_enabled,
             local_prealloc_window_bytes,
+            local_space_emergency_threshold_bytes,
             local_cache_policy,
             writebehind,
             local_ratelimit,
@@ -1523,7 +1501,8 @@ pub fn build_backend_with_verify(
                 *follow_enabled,
                 volume.to_limit(),
                 local_ratelimit.to_limit(),
-            )?;
+            )?
+            .enable_emergency(*local_space_emergency_threshold_bytes, None)?;
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
             backend.configure_local_cache(*local_cache_policy, *writebehind)?;
             backend.set_verify_policy(verify_policy);
@@ -1535,32 +1514,29 @@ pub fn build_backend_with_verify(
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_shared_cache, shared_fallback_bytes, DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES,
-        DEFAULT_SHARED_CACHE_MAX_IO_BYTES, DEFAULT_SHARED_FALLBACK_HIGH_MB,
-        DEFAULT_SHARED_FALLBACK_LOW_MB, DEFAULT_SHARED_META_CACHE_BYTES,
+        parse_shared_cache, DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES, DEFAULT_SHARED_CACHE_MAX_IO_BYTES,
+        DEFAULT_SHARED_META_CACHE_BYTES,
     };
     use crate::ratelimit::RateSpec;
 
     #[test]
-    fn shared_fallback_mb_conversion() {
-        assert_eq!(shared_fallback_bytes(0, 0).unwrap(), (0, 0));
-        assert_eq!(
-            shared_fallback_bytes(
-                DEFAULT_SHARED_FALLBACK_LOW_MB,
-                DEFAULT_SHARED_FALLBACK_HIGH_MB
-            )
-            .unwrap(),
-            (2 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
-        );
-        assert!(shared_fallback_bytes(0, 1).is_err());
-        assert!(shared_fallback_bytes(4, 4).is_err());
-        assert!(shared_fallback_bytes(8, 4).is_err());
-        assert_eq!(shared_fallback_bytes(1, 0).unwrap(), (1024 * 1024, 0));
-        assert_eq!(
-            shared_fallback_bytes(1, 2).unwrap(),
-            (1024 * 1024, 2 * 1024 * 1024)
-        );
-        assert!(shared_fallback_bytes(u64::MAX, 0).is_err());
+    fn legacy_shared_fallback_config_does_not_affect_reclaim() {
+        let mut sections = super::Sections::default();
+        super::parse_file(
+            std::path::Path::new("cubestord.conf"),
+            "[backend]\nlocal-dir = /tmp/local\nshared-dir = /tmp/shared\n\
+             shared-fallback-low = 2048\nshared-fallback-high = 4096\n\
+             reclaim-low = 1\nreclaim-high = 2\n",
+            &mut sections,
+        )
+        .unwrap();
+        let (cfg, _) = super::assemble(sections, super::RuntimeFlags::default()).unwrap();
+        let super::BackendConfig::Overlay { reclaim, .. } = cfg.backend else {
+            panic!("expected overlay backend");
+        };
+        let effective = reclaim.resolve(10 << 30).unwrap();
+        assert_eq!(effective.low_bytes, 1 << 20);
+        assert_eq!(effective.high_bytes, 2 << 20);
     }
 
     #[test]
@@ -1587,59 +1563,27 @@ mod tests {
     }
 
     #[test]
-    fn shared_fallback_low_zero_disables_when_high_is_omitted() {
-        let base = vec![
-            "cubestord".to_string(),
-            "--backend".to_string(),
-            "overlay".to_string(),
-            "--local-dir".to_string(),
-            "/tmp/local".to_string(),
-            "--shared-dir".to_string(),
-            "/tmp/shared".to_string(),
-        ];
-        let mut low_only = base.clone();
-        low_only.push("--shared-fallback-low".into());
-        low_only.push("0".into());
-        let (cfg, _) = super::load(&low_only).unwrap();
-        match cfg.backend {
-            super::BackendConfig::Overlay {
-                fallback_low_bytes,
-                fallback_high_bytes,
-                ..
-            } => {
-                assert_eq!(fallback_low_bytes, 0);
-                assert_eq!(fallback_high_bytes, 0);
-            }
-            other => panic!("expected overlay backend, got {other:?}"),
-        }
-
-        let mut explicit = base.clone();
-        explicit.extend([
-            "--shared-fallback-low=0".into(),
-            "--shared-fallback-high=4096".into(),
-        ]);
-        let err = super::load(&explicit).unwrap_err();
-        assert!(err.contains("shared-fallback-low"), "{err}");
-
-        let mut both = base;
-        both.extend([
-            "--shared-fallback-low".into(),
-            "0".into(),
-            "--shared-fallback-high".into(),
-            "0".into(),
-        ]);
-        let (cfg, _) = super::load(&both).unwrap();
-        match cfg.backend {
-            super::BackendConfig::Overlay {
-                fallback_low_bytes,
-                fallback_high_bytes,
-                ..
-            } => {
-                assert_eq!(fallback_low_bytes, 0);
-                assert_eq!(fallback_high_bytes, 0);
-            }
-            other => panic!("expected overlay backend, got {other:?}"),
-        }
+    fn legacy_shared_fallback_arguments_only_require_unsigned_numbers() {
+        let load = |args: &[&str]| {
+            let mut argv = vec![
+                "cubestord".to_string(),
+                "--local-dir=/tmp/local".into(),
+                "--shared-plugin-grpc=localhost:9000".into(),
+            ];
+            argv.extend(args.iter().map(|arg| arg.to_string()));
+            super::load(&argv)
+        };
+        load(&["--shared-fallback-low", "0"]).unwrap();
+        load(&["--shared-fallback-low=0", "--shared-fallback-high=4096"]).unwrap();
+        load(&[
+            "shared-fallback-low=18446744073709551615",
+            "shared-fallback-high=1",
+        ])
+        .unwrap();
+        let err = load(&["--shared-fallback-low=-1"]).unwrap_err();
+        assert!(err.contains("invalid shared-fallback-low"), "{err}");
+        let err = load(&["--shared-fallback-low=1", "--shared-fallback-high=bad"]).unwrap_err();
+        assert!(err.contains("invalid shared-fallback-high"), "{err}");
     }
 
     #[test]
@@ -1898,6 +1842,62 @@ mod tests {
     }
 
     #[test]
+    fn emergency_threshold_preserves_default_zero_and_mib_for_both_backends() {
+        for dirs in [
+            "dir = /tmp/local",
+            "local-dir = /tmp/local\nshared-dir = /tmp/shared",
+        ] {
+            let threshold = |setting: &str, args: &[&str]| {
+                let mut sections = super::Sections::default();
+                super::parse_file(
+                    std::path::Path::new("cubestord.conf"),
+                    &format!("[backend]\n{dirs}\n{setting}"),
+                    &mut sections,
+                )
+                .unwrap();
+                let mut argv = vec!["cubestord".to_string()];
+                argv.extend(args.iter().map(|arg| arg.to_string()));
+                let mut runtime = super::RuntimeFlags::default();
+                super::apply_args(&argv, &mut sections, &mut runtime).unwrap();
+                match super::assemble(sections, runtime).unwrap().0.backend {
+                    super::BackendConfig::Local {
+                        local_space_emergency_threshold_bytes,
+                        ..
+                    }
+                    | super::BackendConfig::Overlay {
+                        local_space_emergency_threshold_bytes,
+                        ..
+                    } => local_space_emergency_threshold_bytes,
+                }
+            };
+            let setting = "local-space-emergency-threshold = 64";
+            assert_eq!(threshold("", &[]), None);
+            assert_eq!(threshold(setting, &[]), Some(64 << 20));
+            assert_eq!(
+                threshold(setting, &["--local-space-emergency-threshold=0"]),
+                Some(0)
+            );
+            assert_eq!(
+                threshold(setting, &["--local-space-emergency-threshold", "32"]),
+                Some(32 << 20)
+            );
+        }
+    }
+
+    #[test]
+    fn emergency_threshold_rejects_invalid_mib_and_byte_overflow() {
+        for value in ["", "-1", "1.5", "5%", "64M", "17592186044416"] {
+            let args = [
+                "cubestord".into(),
+                "--dir=/tmp/local".into(),
+                format!("--local-space-emergency-threshold={value}"),
+            ];
+            let err = super::load(&args).unwrap_err();
+            assert!(err.contains("local-space-emergency-threshold"), "{err}");
+        }
+    }
+
+    #[test]
     fn reclaim_settings_parse_and_reject_invalid_values() {
         let args = vec![
             "cubestord".to_string(),
@@ -1922,11 +1922,40 @@ mod tests {
         ];
         let (cfg, _) = super::load(&args).unwrap();
         match cfg.backend {
-            super::BackendConfig::Overlay { reclaim, .. } => {
+            super::BackendConfig::Overlay {
+                reclaim,
+                shared_io_timeout_secs,
+                ..
+            } => {
                 assert_eq!(reclaim.level, 2);
                 assert_eq!(reclaim.low_bytes, Some(2048 * 1024 * 1024));
                 assert_eq!(reclaim.high_bytes, Some(4096 * 1024 * 1024));
                 assert_eq!(reclaim.interval_secs, 5);
+                assert_eq!(
+                    reclaim.orphan_grace_secs,
+                    crate::backend::overlay::reclaim::DEFAULT_ORPHAN_GRACE_SECS
+                );
+                assert_eq!(shared_io_timeout_secs, 0);
+            }
+            other => panic!("expected overlay backend, got {other:?}"),
+        }
+
+        let mut custom = args.clone();
+        custom.extend([
+            "--reclaim-orphan-grace".to_string(),
+            "120".to_string(),
+            "--shared-io-timeout".to_string(),
+            "45".to_string(),
+        ]);
+        let (cfg, _) = super::load(&custom).unwrap();
+        match cfg.backend {
+            super::BackendConfig::Overlay {
+                reclaim,
+                shared_io_timeout_secs,
+                ..
+            } => {
+                assert_eq!(reclaim.orphan_grace_secs, 120);
+                assert_eq!(shared_io_timeout_secs, 45);
             }
             other => panic!("expected overlay backend, got {other:?}"),
         }
@@ -1936,21 +1965,34 @@ mod tests {
         invalid[pos] = "3".to_string();
         assert!(super::load(&invalid).is_err());
 
-        let local = vec![
-            "cubestord".to_string(),
-            "--backend".to_string(),
-            "local".to_string(),
-            "--frontend".to_string(),
-            "nbd".to_string(),
-            "--listen".to_string(),
-            "127.0.0.1:10809".to_string(),
-            "--dir".to_string(),
-            "/tmp/local".to_string(),
-            "--reclaim".to_string(),
-            "1".to_string(),
-        ];
-        let err = super::load(&local).unwrap_err();
-        assert!(err.contains("reclaim"), "{err}");
+        let mut invalid_pair = args.clone();
+        let high = invalid_pair
+            .iter()
+            .position(|arg| arg == "--reclaim-high")
+            .unwrap()
+            + 1;
+        for invalid in ["1024", "2048", "0", "-1", "invalid", "18446744073709551615"] {
+            invalid_pair[high] = invalid.to_string();
+            assert!(super::load(&invalid_pair).is_err(), "{invalid}");
+        }
+
+        for flag in ["--reclaim", "--reclaim-orphan-grace", "--shared-io-timeout"] {
+            let local = vec![
+                "cubestord".to_string(),
+                "--backend".to_string(),
+                "local".to_string(),
+                "--frontend".to_string(),
+                "nbd".to_string(),
+                "--listen".to_string(),
+                "127.0.0.1:10809".to_string(),
+                "--dir".to_string(),
+                "/tmp/local".to_string(),
+                flag.to_string(),
+                "1".to_string(),
+            ];
+            let err = super::load(&local).unwrap_err();
+            assert!(err.contains(flag.trim_start_matches("--")), "{err}");
+        }
     }
 
     #[test]
@@ -2055,9 +2097,23 @@ mod tests {
         match cfg.frontend {
             super::FrontendConfig::Nbd(nbd) => {
                 assert_eq!(nbd.listen.to_string(), "127.0.0.1:10809");
+                assert_eq!(nbd.io_queues, 4);
             }
             other => panic!("expected nbd frontend, got {other:?}"),
         }
+        let mut custom = args.clone();
+        custom.extend(["--io-queues".into(), "6".into()]);
+        let (cfg, _) = super::load(&custom).unwrap();
+        match cfg.frontend {
+            super::FrontendConfig::Nbd(nbd) => assert_eq!(nbd.io_queues, 6),
+            other => panic!("expected nbd frontend, got {other:?}"),
+        }
+        let mut bad_zero = args.clone();
+        bad_zero.extend(["--io-queues".into(), "0".into()]);
+        assert!(super::load(&bad_zero).is_err());
+        let mut bad_high = args;
+        bad_high.extend(["--io-queues".into(), "129".into()]);
+        assert!(super::load(&bad_high).is_err());
         assert_eq!(cfg.volume_ratelimit, RateSpec::default());
     }
 
@@ -2164,7 +2220,7 @@ sync-bandwidth = 100M
         match cfg.frontend {
             super::FrontendConfig::Ublk(ublk) => {
                 assert_eq!(ublk.listen.to_string(), "127.0.0.1:10810");
-                assert_eq!(ublk.io_queues, 8);
+                assert_eq!(ublk.io_queues, 4);
                 assert_eq!(ublk.queue_depth, 16);
             }
             other => panic!("expected ublk frontend, got {other:?}"),
@@ -2175,7 +2231,7 @@ sync-bandwidth = 100M
             "--listen".into(),
             "127.0.0.1:10820".into(),
             "--io-queues".into(),
-            "4".into(),
+            "8".into(),
             "--queue-depth".into(),
             "32".into(),
         ]);
@@ -2183,7 +2239,7 @@ sync-bandwidth = 100M
         match cfg.frontend {
             super::FrontendConfig::Ublk(ublk) => {
                 assert_eq!(ublk.listen.to_string(), "127.0.0.1:10820");
-                assert_eq!(ublk.io_queues, 4);
+                assert_eq!(ublk.io_queues, 8);
                 assert_eq!(ublk.queue_depth, 32);
             }
             other => panic!("expected ublk frontend, got {other:?}"),

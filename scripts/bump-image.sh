@@ -80,8 +80,9 @@ transform_file() {
 # edit_expr <path> -- the per-file perl expression used by transform_file.
 edit_expr() {
 	case "$1" in
-	deploy/one-click/scripts/systemd/cube-egress-start.sh)
-		# cn/int default image refs + the version named in the header comment.
+	deploy/one-click/scripts/systemd/cube-egress-start.sh | \
+		deploy/one-click/scripts/one-click/up-cube-proxy.sh)
+		# cn/int default image refs + any version named in the header comment.
 		echo "s{:${PERL_SEMVER}}{:\$ENV{VER}}g"
 		;;
 	CubeEgress/Makefile)
@@ -148,6 +149,7 @@ FILES=(
 	deploy/one-click/scripts/systemd/cubestor-mount.sh
 	CubeEgress/Makefile
 	CubeProxy/Makefile
+	deploy/one-click/scripts/one-click/up-cube-proxy.sh
 	deploy/kubernetes/chart/values.yaml
 	deploy/kubernetes/chart/Chart.yaml
 	deploy/kubernetes/chart/runtime-values.example.yaml

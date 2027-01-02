@@ -264,12 +264,20 @@ with Sandbox.create() as sb:
             print(event.name, event.type)  # e.g. "a.txt" "EVENT_TYPE_CREATE"
 ```
 
+If an upload fails with an I/O or transport error, `write_files()` stops and
+raises `PartialWriteError`. Its `written` count includes only files the server
+acknowledged. If the response was lost, check the current file before retrying
+because the server may have saved it.
+
 If a watch message is truncated or malformed, iteration raises `OSError`.
 Transport errors such as `httpx.ReadError` propagate to the caller. Use the
 context manager shown above (or call `close()`) to release the response when
 you stop iterating early.
 
 ### Host-directory mount
+
+Host mounts are disabled by default; enable `extra_conf.enable_host_mount: true`
+(Helm: `hostMount.enabled=true`) on CubeMaster before using this API.
 
 ```python
 import json

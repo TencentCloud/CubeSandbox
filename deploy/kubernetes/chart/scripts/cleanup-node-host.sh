@@ -140,6 +140,8 @@ for pin in from_world from_cube from_envoy mvmip_to_ifindex ifindex_to_mvmmeta \
   dns_parse_chunk dns_rev_chunk dns_finish dns_handle_response_prog dns_response_finish_prog; do
   [[ ! -e "/sys/fs/bpf/${pin}" ]] || run "rm -f '/sys/fs/bpf/${pin}'"
 done
+[[ ! -e /sys/fs/bpf/cube-egress/ingress_sessions ]] || run "rm -f '/sys/fs/bpf/cube-egress/ingress_sessions'"
+[[ ! -d /sys/fs/bpf/cube-egress ]] || run "rmdir '/sys/fs/bpf/cube-egress'"
 
 log "done. Reinstall with:"
 log "  helm upgrade --install cube ./deploy/kubernetes/chart -n cube-system -f values-tke.yaml -f runtime-values.yaml"
