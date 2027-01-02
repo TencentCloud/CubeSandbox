@@ -7,6 +7,8 @@ import (
 	"io"
 	"math/rand"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -25,8 +27,14 @@ type IterResult struct {
 	LifetimeMs         float64
 }
 
+const maxRespBodyBytes = 1 << 20
+
 type createResp struct {
 	SandboxID string `json:"sandboxID"`
+}
+
+func elapsedMs(start time.Time) float64 {
+	return float64(time.Since(start).Microseconds()) / 1000.0
 }
 
 func benchOne(client *http.Client, cfg *Config, seq int) IterResult {
@@ -41,7 +49,7 @@ func doBenchCycle(client *http.Client, cfg *Config, body []byte, seq int, delete
 	apiURL := cfg.APIURL
 
 	// CREATE
-	t0 := time.Now()
+	createStart := time.Now()
 	req, err := http.NewRequest("POST", apiURL+"/sandboxes", bytes.NewReader(body))
 	if err != nil {
 		r.Err = fmt.Sprintf("create request build: %v", err)
@@ -53,15 +61,26 @@ func doBenchCycle(client *http.Client, cfg *Config, body []byte, seq int, delete
 	}
 
 	resp, err := client.Do(req)
-	r.CreateMs = float64(time.Since(t0).Microseconds()) / 1000.0
 	if err != nil {
+		r.CreateMs = elapsedMs(createStart)
 		r.Err = fmt.Sprintf("create: %v", err)
 		return r
 	}
-	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBodyBytes+1))
+	resp.Body.Close()
+	if err != nil {
+		r.CreateMs = elapsedMs(createStart)
+		r.Err = fmt.Sprintf("create response body: %v", err)
+		return r
+	}
+	if len(respBody) > maxRespBodyBytes {
+		r.CreateMs = elapsedMs(createStart)
+		r.Err = fmt.Sprintf("create response body exceeds %d bytes", maxRespBodyBytes)
+		return r
+	}
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
+		r.CreateMs = elapsedMs(createStart)
 		msg := string(respBody)
 		if len(msg) > 200 {
 			msg = msg[:200]
@@ -72,17 +91,28 @@ func doBenchCycle(client *http.Client, cfg *Config, body []byte, seq int, delete
 
 	var cr createResp
 	if err := json.Unmarshal(respBody, &cr); err != nil {
+		r.CreateMs = elapsedMs(createStart)
 		r.Err = fmt.Sprintf("create json decode: %v", err)
 		return r
 	}
+	sandboxID := strings.TrimSpace(cr.SandboxID)
+	if sandboxID == "" {
+		r.CreateMs = elapsedMs(createStart)
+		r.Err = "create response missing sandboxID"
+		return r
+	}
+	// A successful create is complete only after the full response has been read,
+	// decoded, and validated so this latency has the same completion boundary as
+	// the run-level wall time and throughput numerator.
+	r.CreateMs = elapsedMs(createStart)
 
 	// DELETE
-	if cfg.Mode == "create-delete" && cr.SandboxID != "" {
+	if cfg.Mode == "create-delete" {
 		if deleteDelay > 0 {
 			time.Sleep(deleteDelay)
 		}
-		t0 = time.Now()
-		dreq, err := http.NewRequest("DELETE", apiURL+"/sandboxes/"+cr.SandboxID, nil)
+		deleteStart := time.Now()
+		dreq, err := http.NewRequest("DELETE", apiURL+"/sandboxes/"+url.PathEscape(sandboxID), nil)
 		if err != nil {
 			r.Err = fmt.Sprintf("delete request build: %v", err)
 			return r
@@ -91,12 +121,20 @@ func doBenchCycle(client *http.Client, cfg *Config, body []byte, seq int, delete
 			dreq.Header.Set(k, v)
 		}
 		dresp, err := client.Do(dreq)
-		r.DeleteMs = float64(time.Since(t0).Microseconds()) / 1000.0
 		if err != nil {
+			r.DeleteMs = elapsedMs(deleteStart)
 			r.Err = fmt.Sprintf("delete: %v", err)
 			return r
 		}
-		defer dresp.Body.Close()
+		// Drain the delete response body so HTTP keep-alive connections can be
+		// reused and DeleteMs covers the full response boundary.
+		_, drainErr := io.Copy(io.Discard, io.LimitReader(dresp.Body, maxRespBodyBytes))
+		dresp.Body.Close()
+		r.DeleteMs = elapsedMs(deleteStart)
+		if drainErr != nil {
+			r.Err = fmt.Sprintf("delete response body: %v", drainErr)
+			return r
+		}
 		if dresp.StatusCode != 200 && dresp.StatusCode != 204 {
 			r.Err = fmt.Sprintf("delete HTTP %d", dresp.StatusCode)
 			return r

@@ -576,6 +576,38 @@ func TestStripUserCubeMasterLabels(t *testing.T) {
 	}
 }
 
+func TestUpdateWithPauseCowRecordsLocalCaptureFailureOnlyWhenEnabled(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CUBE_LOCAL_CAPTURE_TIMING_DIR", dir)
+
+	sb := newCubeboxWithStatusForTest("sb-local-cap-fail", cubeboxstore.Status{
+		StartedAt: time.Now().UnixNano(),
+	})
+	snapID := "snap-localcapfail00000000000001"
+	s := &service{cubeboxMgr: &local{cubeboxManger: &fakeCubeboxAPI{cb: sb}}}
+	rsp, err := s.updateWithPauseCow(context.Background(), &cubebox.UpdateCubeSandboxRequest{
+		RequestID: "req-local-cap-fail",
+		SandboxID: sb.ID,
+		Annotations: map[string]string{
+			constants.MasterAnnotationPauseSnapshotID: snapID,
+			constants.MasterAnnotationStorageBackend:  "xfs",
+		},
+	}, sb)
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_PreConditionFailed, rsp.Ret.RetCode)
+
+	body, err := os.ReadFile(filepath.Join(dir, "pause-"+snapID+".json"))
+	require.NoError(t, err)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(body, &got))
+	require.Equal(t, "pause", got["operation"])
+	require.Equal(t, "req-local-cap-fail", got["request_id"])
+	require.Equal(t, sb.ID, got["sandbox_id"])
+	require.Equal(t, snapID, got["snapshot_id"])
+	require.Equal(t, false, got["success"])
+	require.NotEmpty(t, got["error"])
+}
+
 func TestPersistPauseStageTimings(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

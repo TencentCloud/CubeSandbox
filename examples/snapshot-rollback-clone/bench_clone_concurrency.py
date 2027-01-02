@@ -55,18 +55,25 @@ def run_round(n: int, concurrency: int, dirty_mb: int) -> dict:
         clones = src.clone(n=n, concurrency=concurrency)
         wall_ms = (time.monotonic() - t0) * 1000
     finally:
+        primary_failed = sys.exc_info()[0] is not None
+        cleanup_errors = []
         for sb in [src] + clones:
             if sb is not None:
                 try:
                     sb.kill()
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001 - cleanup must attempt every sandbox
+                    cleanup_errors.append(f"kill {sb.sandbox_id}: {exc}")
+        if cleanup_errors:
+            msg = "cleanup failed: " + "; ".join(cleanup_errors)
+            if not primary_failed:
+                raise RuntimeError(msg)
+            print(f"WARN: {msg}", file=sys.stderr)
     return {"wall_ms": wall_ms, "per_ms": wall_ms / n}
 
 
 def percentile(data: list, p: float) -> float:
     s = sorted(data)
-    k = int(math.ceil(len(s) * p / 100.0)) - 1
+    k = math.ceil(len(s) * p / 100.0) - 1
     return s[max(0, min(k, len(s) - 1))]
 
 

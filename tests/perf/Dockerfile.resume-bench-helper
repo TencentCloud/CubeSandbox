@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+# Copyright (c) 2026 Tencent Inc.
+# SPDX-License-Identifier: Apache-2.0
+# Prebuilt CubeSandbox cubebench 4.8/4.9 helper for linux/amd64 and linux/arm64.
+ARG BASE_IMAGE=cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest
+
+FROM ${BASE_IMAGE} AS builder
+ARG TARGETARCH
+
+RUN set -eux; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in amd64|arm64) ;; *) echo "unsupported TARGETARCH=$arch" >&2; exit 1 ;; esac; \
+    test "$(dpkg --print-architecture)" = "$arch"; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends gcc libc6-dev; \
+    rm -rf /var/lib/apt/lists/*
+
+COPY tests/perf/cube-resume-workload.c /src/cube-resume-workload.c
+
+RUN set -eux; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    cc -O2 -Wall -Wextra -Werror -o /out-cube-resume-workload /src/cube-resume-workload.c; \
+    chmod 0755 /out-cube-resume-workload; \
+    test "$(dpkg --print-architecture)" = "$arch"; \
+    rc=0; /out-cube-resume-workload >/dev/null 2>&1 || rc=$?; test "$rc" -eq 2
+
+FROM ${BASE_IMAGE}
+ARG TARGETARCH
+
+COPY --from=builder /out-cube-resume-workload /usr/local/libexec/cube-resume-workload
+
+RUN set -eux; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in amd64|arm64) ;; *) echo "unsupported TARGETARCH=$arch" >&2; exit 1 ;; esac; \
+    test "$(dpkg --print-architecture)" = "$arch"; \
+    test -x /usr/local/libexec/cube-resume-workload; \
+    rc=0; /usr/local/libexec/cube-resume-workload >/dev/null 2>&1 || rc=$?; test "$rc" -eq 2
+
+# Preserve the base image's architecture-neutral entrypoint/CMD.

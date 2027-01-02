@@ -79,7 +79,7 @@ def grep_snapshot_bytes(sandbox_id: str) -> int:
 
 def percentile(data: list, p: float) -> float:
     s = sorted(data)
-    k = int(math.ceil(len(s) * p / 100.0)) - 1
+    k = math.ceil(len(s) * p / 100.0) - 1
     return s[max(0, min(k, len(s) - 1))]
 
 
@@ -141,17 +141,24 @@ _cubebench_dirty_sha256 = hashlib.sha256(_cubebench_dirty_view).hexdigest()
         sb2 = None
         return {"snap_ms": snap_ms, "create_ms": create_ms, "dirty_bytes": dirty_bytes}
     finally:
+        primary_failed = sys.exc_info()[0] is not None
+        cleanup_errors = []
         for s in (sb, sa, sb2):
             if s is not None:
                 try:
                     s.kill()
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001 - cleanup must attempt every sandbox
+                    cleanup_errors.append(f"kill {s.sandbox_id}: {exc}")
         if snap_id is not None:
             try:
                 Sandbox.delete_snapshot(snap_id)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - cleanup must attempt snapshot delete
+                cleanup_errors.append(f"delete snapshot {snap_id}: {exc}")
+        if cleanup_errors:
+            msg = "cleanup failed: " + "; ".join(cleanup_errors)
+            if not primary_failed:
+                raise RuntimeError(msg)
+            print(f"WARN: {msg}", file=sys.stderr)
 
 
 def main():
@@ -173,7 +180,22 @@ def main():
         dirty_list.append(r["dirty_bytes"])
         time.sleep(args.settle_secs)
 
-    dirty_mb_avg = statistics.mean(dirty_list) / (1024 * 1024) if dirty_list[0] >= 0 else -1
+    valid_dirty = [value for value in dirty_list if value >= 0]
+    dirty_mb_avg = (
+        statistics.mean(valid_dirty) / (1024 * 1024) if valid_dirty else -1
+    )
+    if valid_dirty and len(valid_dirty) != len(dirty_list):
+        print(
+            f"WARN: dirty-page bytes available for {len(valid_dirty)}/{len(dirty_list)} "
+            "rounds; averaging valid samples only",
+            file=sys.stderr,
+        )
+    elif dirty_list and not valid_dirty:
+        print(
+            f"WARN: dirty-page bytes unavailable for all {len(dirty_list)} rounds; "
+            "reporting unavailable (-1)",
+            file=sys.stderr,
+        )
 
     print(
         f"{args.dirty_mb:>8}  {dirty_mb_avg:>12.1f}  "

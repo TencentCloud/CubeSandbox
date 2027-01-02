@@ -110,6 +110,8 @@ __pycache__
 /tests/perf/*
 !/tests/perf/*.sh
 !/tests/perf/*.py
+!/tests/perf/*.c
+!/tests/perf/Dockerfile*
 !/tests/perf/README.md
 !/tests/perf/env.example
 

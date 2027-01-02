@@ -2,3 +2,9 @@
 !.dockerignore
 !docker/
 !docker/Dockerfile.builder
+!tests/
+tests/**
+!tests/perf/
+tests/perf/**
+!tests/perf/Dockerfile.resume-bench-helper
+!tests/perf/cube-resume-workload.c

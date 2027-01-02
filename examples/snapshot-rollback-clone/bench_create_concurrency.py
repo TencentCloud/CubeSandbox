@@ -43,14 +43,27 @@ def parse_args():
 
 def prepare_snapshot() -> str:
     sb = Sandbox.create(template=TEMPLATE_ID)
+    snap_id = None
     try:
         snap = sb.create_snapshot()
         snap_id = snap.snapshot_id
     finally:
+        primary_failed = sys.exc_info()[0] is not None
+        cleanup_errors = []
         try:
             sb.kill()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - cleanup must record source sandbox failure
+            cleanup_errors.append(f"kill {sb.sandbox_id}: {exc}")
+        if cleanup_errors:
+            if snap_id is not None:
+                try:
+                    Sandbox.delete_snapshot(snap_id)
+                except Exception as exc:  # noqa: BLE001 - best-effort rollback of created snapshot
+                    cleanup_errors.append(f"delete snapshot {snap_id}: {exc}")
+            msg = "cleanup failed: " + "; ".join(cleanup_errors)
+            if not primary_failed:
+                raise RuntimeError(msg)
+            print(f"WARN: {msg}", file=sys.stderr)
     return snap_id
 
 
@@ -75,17 +88,24 @@ def run_round(snap_id: str, concurrency: int) -> dict:
                     fut.result()
         wall_ms = (time.monotonic() - t0) * 1000
     finally:
+        primary_failed = sys.exc_info()[0] is not None
+        cleanup_errors = []
         for sb in sandboxes:
             try:
                 sb.kill()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - cleanup must attempt every sandbox
+                cleanup_errors.append(f"kill {sb.sandbox_id}: {exc}")
+        if cleanup_errors:
+            msg = "cleanup failed: " + "; ".join(cleanup_errors)
+            if not primary_failed:
+                raise RuntimeError(msg)
+            print(f"WARN: {msg}", file=sys.stderr)
     return {"wall_ms": wall_ms, "per_ms": wall_ms / concurrency}
 
 
 def percentile(data: list, p: float) -> float:
     s = sorted(data)
-    k = int(math.ceil(len(s) * p / 100.0)) - 1
+    k = math.ceil(len(s) * p / 100.0) - 1
     return s[max(0, min(k, len(s) - 1))]
 
 
@@ -102,12 +122,9 @@ def main():
     try:
         # warm-up: first restore eliminates page-cache cold-miss (~150 ms spike)
         wb = Sandbox.create(template=snap_id)
-        try:
-            wb.kill()
-        except Exception:
-            pass
-        else:
-            wb = None
+        wb_to_kill = wb
+        wb = None
+        wb_to_kill.kill()
         time.sleep(args.settle_secs)
 
         walls, pers = [], []
@@ -117,15 +134,22 @@ def main():
             pers.append(r["per_ms"])
             time.sleep(args.settle_secs)
     finally:
+        primary_failed = sys.exc_info()[0] is not None
+        cleanup_errors = []
         if wb is not None:
             try:
                 wb.kill()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - cleanup must attempt warm-up sandbox
+                cleanup_errors.append(f"kill warm-up sandbox {wb.sandbox_id}: {exc}")
         try:
             Sandbox.delete_snapshot(snap_id)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - cleanup must attempt snapshot delete
+            cleanup_errors.append(f"delete snapshot {snap_id}: {exc}")
+        if cleanup_errors:
+            msg = "cleanup failed: " + "; ".join(cleanup_errors)
+            if not primary_failed:
+                raise RuntimeError(msg)
+            print(f"WARN: {msg}", file=sys.stderr)
 
     print(
         f"{args.concurrency:>11}  {args.concurrency:>7}  {args.rounds:>6}  "

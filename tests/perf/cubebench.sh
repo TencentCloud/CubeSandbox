@@ -71,18 +71,25 @@
 #     so reclaim is not waiting behind disk IO.
 #
 # Usage:
-#   bash cubebench.sh [run]                 # run every section, emit a markdown report
+#   bash cubebench.sh [run]                 # run default sections 3.2-4.6, emit a markdown report
 #   bash cubebench.sh run 4.3               # run a single section
 #   bash cubebench.sh 4.1 4.3               # same, "run" may be omitted
-#   bash cubebench.sh run 4                 # run a whole chapter (all 4.x sections)
+#   bash cubebench.sh run 4                 # run 4.1-4.6 (workload sections are opt-in)
+#   bash cubebench.sh run --has-workload --use-cubestor 4.7 4.8 4.9
+#                                           # enable the Cubestor workload sections
 #   bash cubebench.sh run -y 4.3            # skip the destructive-run confirmation prompt
 #   bash cubebench.sh sections              # list the selectable sections
 #   bash cubebench.sh help
 #
-#   -y, --yes   skip the "destroys ALL sandboxes" confirmation prompt (same as
-#               CUBE_BENCH_YES=1); may appear anywhere among the section ids
+#   -y, --yes       skip the "destroys ALL sandboxes" confirmation prompt (same as
+#                   CUBE_BENCH_YES=1); may appear anywhere among the section ids
+#   --has-workload  opt in to workload-heavy sections 4.7-4.9 and default the test image
+#                   to sandbox-workload:latest unless CUBE_TEMPLATE_IMAGE is set
+#   --use-cubestor  create the test template with --backend cubestor; required together
+#                   with --has-workload for sections 4.7-4.9
 #
-# Sections (selectable individually, always reported in this order):
+# Sections (selectable individually, always reported in this order; 4.7-4.9 require
+# both --has-workload and --use-cubestor):
 #   3.2  Cold-Start Latency and Concurrency Scaling
 #   3.3  Single-Host Deployment Density (Memory Overhead)
 #   4.1  Snapshot Creation vs Concurrency
@@ -91,10 +98,24 @@
 #   4.4  Rollback
 #   4.5  Clone
 #   4.6  Pause / Resume
+#   4.7  Stateful Concurrent Snapshot / Pause
+#   4.8  Concurrent Cross-Node Resume First Read
+#   4.9  Cross-Node Resume Access Range
 #
-# Environment variables (run subcommand), all optional:
-#   CUBE_TEMPLATE_IMAGE   test image, default cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest
-#                         (outside mainland China: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-code:latest)
+# Workload prerequisites (4.7-4.9): install CubeSandbox with Cubestor enabled.
+# Observability is optional, but the benchmark host must directly read the required
+# Cubestor /metrics endpoint. High workload concurrency may require raising Cubelet
+# host.quota on the tested nodes without exhausting their real CPU or memory.
+#
+# Environment variables (run subcommand), all optional unless noted:
+#   CUBE_TEMPLATE_IMAGE   test image; normal runs default to
+#                         cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest,
+#                         while --has-workload defaults to
+#                         cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest
+#                         (outside mainland China, set
+#                         cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-code:latest or
+#                         cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest);
+#                         4.7-4.9 results depend on base-image size/layout, so pin one official image baseline
 #   CUBE_API_URL          CubeAPI base URL, default http://127.0.0.1:3000
 #   CUBE_API_KEY          CubeAPI key, default e2b_000000 (any non-empty value for a local deployment)
 #   CUBE_MASTER_IP        cubemaster address, default 127.0.0.1
@@ -124,9 +145,41 @@
 #                         scales the reset wait with tier size so large tiers do not warn spuriously
 #   CUBE_BENCH_RESET_POLL_INTERVAL  seconds between drain polls, default auto (2 + count/200, capped
 #                         at 15); each poll is a full cluster list, so this scales with the drain size
+#   CUBE_BENCH_QUIET_SECONDS  seconds that Cubestor counters must remain unchanged before each
+#                         4.6-4.9 tier/batch, default 5; without a metrics URL this is a fixed wait
+#   CUBE_BENCH_QUIET_TIMEOUT  maximum seconds to establish that quiet window, default 60
+#   CUBE_BENCH_QUIET_POLL_INTERVAL  seconds between Cubestor metric samples, default 1
 #   CUBE_BENCH_MVM_MAX    hard cap on total sandboxes the memory-density sweep (3.3) will create,
 #                         default 2000; stops the sweep before the host OOMs even if creation only
 #                         trickles instead of cleanly stalling
+#   CUBE_BENCH_STATEFUL_NODE_IP  compute-node IP used by section 4.7; required for that section
+#   CUBE_BENCH_CUBESTOR_METRICS_URL  Cubestor Prometheus endpoint on the pinned compute node for
+#                         section 4.7 upload bytes; defaults to http://127.0.0.1:19092/metrics only
+#                         when CUBE_BENCH_STATEFUL_NODE_IP is local, otherwise left blank unless set;
+#                         set empty to disable explicitly
+#   CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR  Cubelet local capture timing directory for section 4.7;
+#                         defaults to CUBE_LOCAL_CAPTURE_TIMING_DIR or /run/cube-local-capture-timings
+#                         only when CUBE_BENCH_STATEFUL_NODE_IP is local; set empty to disable
+#   CUBE_MYSQL_CONTAINER  Docker container name for CubeMaster MySQL used by section 4.7,
+#                         default cube-sandbox-mysql; 4.7 may leave snapshot/pause/backend storage,
+#                         so inspect and clean residual objects before storage space becomes constrained
+#   CUBE_BENCH_SOURCE_NODE  source node name or IP for 4.8/4.9 (required there)
+#   CUBE_BENCH_TARGET_NODE  target node name or IP for 4.8/4.9 (required there; must differ unless
+#                         CUBE_BENCH_ALLOW_SAME_NODE=1); source/target must be mutually compatible
+#                         for cross-node restore (CPU/virtualization/runtime/snapshot format)
+#   CUBE_BENCH_ALLOW_SAME_NODE  set to 1 to run the same pause/remote-ready/resume/read workflow
+#                         on one node as a same-node baseline; default 0
+#   CUBE_NODES            comma-separated name=IP map used to isolate all non-target nodes
+#                         during 4.8/4.9, e.g. c1=10.0.0.1,c2=10.0.0.2
+#   CUBE_BENCH_ALLOW_NODE_ISOLATION  must be 1 for 4.8/4.9; acknowledges temporary scheduler
+#                         isolation on a dedicated benchmark cluster
+#   CUBE_BENCH_TARGET_METRICS_URL  directly readable target Cubestor Prometheus endpoint
+#                         (required for 4.8/4.9), e.g. http://10.0.0.2:19092/metrics;
+#                         Observability need not be installed, but these Cubestor metrics must exist
+#   CUBE_BENCH_STORAGE_URL  storage-backend URL used by 4.8/4.9 to record RTT and available
+#                         download bandwidth outside the measured resume window (required there)
+#   CUBE_BENCH_TARGET_SSH  non-interactive SSH destination for target storage RTT/bandwidth probes
+#                         (required for 4.8/4.9); probes finish before and are outside resume timing
 #
 # Example:
 #   # full report on a single-host deployment, from the repository root
@@ -204,6 +257,29 @@ abs_path() {
 	/*) printf '%s\n' "$1" ;;
 	*) printf '%s\n' "${2%/}/$1" ;;
 	esac
+}
+
+DEFAULT_TEMPLATE_IMAGE="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest"
+DEFAULT_WORKLOAD_TEMPLATE_IMAGE="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest"
+
+default_template_image() {
+	if [ "${CUBE_BENCH_WORKLOAD_ENABLED:-0}" = "1" ]; then
+		printf '%s\n' "$DEFAULT_WORKLOAD_TEMPLATE_IMAGE"
+	else
+		printf '%s\n' "$DEFAULT_TEMPLATE_IMAGE"
+	fi
+}
+
+resolve_template_image() {
+	if [ -n "${CUBE_TEMPLATE_IMAGE:-}" ]; then
+		if [ -z "${CUBE_TEMPLATE_IMAGE//[[:space:]]/}" ]; then
+			color_echo "ERROR: CUBE_TEMPLATE_IMAGE must not be whitespace-only" >&2
+			return 1
+		fi
+		printf '%s\n' "$CUBE_TEMPLATE_IMAGE"
+	else
+		default_template_image
+	fi
 }
 
 require_cmds() {
@@ -428,7 +504,7 @@ QUOTA_MIN_MVM=2000
 # ---------------------------------------------------------------------------
 # Section registry: every benchmark section can be selected individually
 # ---------------------------------------------------------------------------
-ALL_SECTIONS="3.2 3.3 4.1 4.2 4.3 4.4 4.5 4.6"
+ALL_SECTIONS="3.2 3.3 4.1 4.2 4.3 4.4 4.5 4.6 4.7 4.8 4.9"
 
 section_title() {
 	case "$1" in
@@ -440,6 +516,9 @@ section_title() {
 	4.4) echo "4.4 Rollback" ;;
 	4.5) echo "4.5 Clone" ;;
 	4.6) echo "4.6 Pause / Resume" ;;
+	4.7) echo "4.7 Stateful Concurrent Snapshot / Pause" ;;
+	4.8) echo "4.8 Concurrent Cross-Node Resume First Read" ;;
+	4.9) echo "4.9 Cross-Node Resume Access Range" ;;
 	esac
 }
 
@@ -453,6 +532,9 @@ section_summary() {
 	4.4) echo "time to roll back to a Snapshot." ;;
 	4.5) echo "time to clone a sandbox." ;;
 	4.6) echo "time to pause and resume a sandbox." ;;
+	4.7) echo "stateful Snapshot and Pause API latency, remote-ready latency, batch throughput and uploaded bytes at concurrency 1, 2, 4, 8 and 16." ;;
+	4.8) echo "batch completion time and storage download volume when identical per-sandbox first-read work resumes concurrently on another node." ;;
+	4.9) echo "completion time and storage download volume as a single cross-node restore reads progressively larger deterministic random subsets." ;;
 	esac
 }
 
@@ -494,6 +576,9 @@ run_section() {
 		4.4) section_4_4 ;;
 		4.5) section_4_5 ;;
 		4.6) section_4_6 ;;
+		4.7) section_4_7 ;;
+		4.8) section_4_8 ;;
+		4.9) section_4_9 ;;
 		esac
 	} 2>&"${tee_fd:-2}" || rc=$?
 	if [ -n "$tee_fd" ]; then
@@ -524,19 +609,37 @@ run_section() {
 parse_sections() {
 	# Turn the caller's arguments into a canonical, deduplicated section list.
 	# Accepts exact ids ("4.3"), comma separated lists ("3.2,4.1") and chapter
-	# prefixes ("4" selects every 4.x section). Empty input selects everything.
+	# prefixes. Sections 4.7-4.9 are selectable only after cmd_run accepts both
+	# --has-workload and --use-cubestor; empty/default runs omit them otherwise.
 	local raw="$*"
 	raw="${raw//,/ }"
 	if [ -z "${raw// /}" ]; then
-		printf '%s\n' "$ALL_SECTIONS"
+		if [ "${CUBE_BENCH_WORKLOAD_ENABLED:-0}" = "1" ]; then
+			printf '%s\n' "$ALL_SECTIONS"
+		else
+			printf '%s\n' "3.2 3.3 4.1 4.2 4.3 4.4 4.5 4.6"
+		fi
 		return 0
 	fi
 
 	local tok s matched selected=""
 	for tok in $raw; do
+		case "$tok" in
+		4.7 | 4.8 | 4.9)
+			if [ "${CUBE_BENCH_WORKLOAD_ENABLED:-0}" != "1" ]; then
+				color_echo "ERROR: section $tok requires both --has-workload and --use-cubestor" >&2
+				return 1
+			fi
+			;;
+		esac
 		matched=0
 		for s in $ALL_SECTIONS; do
 			if [ "$tok" = "$s" ] || [ "$tok" = "${s%%.*}" ]; then
+				case "$s" in
+				4.7 | 4.8 | 4.9)
+					[ "${CUBE_BENCH_WORKLOAD_ENABLED:-0}" = "1" ] || continue
+					;;
+				esac
 				selected="$selected $s"
 				matched=1
 			fi
@@ -561,9 +664,13 @@ parse_sections() {
 # Subcommand: sections  (list what can be selected)
 # ---------------------------------------------------------------------------
 cmd_sections() {
-	local s
+	local s title
 	for s in $ALL_SECTIONS; do
-		section_title "$s"
+		title="$(section_title "$s")"
+		case "$s" in
+		4.7 | 4.8 | 4.9) printf '%s [requires --has-workload --use-cubestor]\n' "$title" ;;
+		*) printf '%s\n' "$title" ;;
+		esac
 	done
 }
 
@@ -572,7 +679,7 @@ cmd_sections() {
 # ---------------------------------------------------------------------------
 cmd_run() {
 	local orig_pwd sections section need_examples=0 need_cube_bench=0
-	local assume_yes="${CUBE_BENCH_YES:-0}"
+	local assume_yes="${CUBE_BENCH_YES:-0}" workload=0 use_cubestor=0
 	orig_pwd="$(pwd)"
 
 	welcome_echo
@@ -583,12 +690,21 @@ cmd_run() {
 	for arg in "$@"; do
 		case "$arg" in
 		-y | --yes) assume_yes=1 ;;
+		--has-workload) workload=1 ;;
+		--use-cubestor) use_cubestor=1 ;;
 		*) rest+=("$arg") ;;
 		esac
 	done
 	set -- "${rest[@]}"
+	if [ "$workload" -ne "$use_cubestor" ]; then
+		color_echo "ERROR: --has-workload and --use-cubestor must be specified together" >&2
+		exit 1
+	fi
+	CUBE_BENCH_WORKLOAD_ENABLED="$workload"
+	CUBE_BENCH_USE_CUBESTOR="$use_cubestor"
 
 	sections="$(parse_sections "$@")" || exit 1
+	CUBE_TEMPLATE_IMAGE="$(resolve_template_image)" || exit 1
 	case " $sections " in
 	*" 4."*) need_examples=1 ;;
 	esac
@@ -599,7 +715,8 @@ cmd_run() {
 	# Resolve the report path up front (the script cd's around later) so it can be
 	# announced before the run starts. The default name carries a timestamp so
 	# repeated runs do not clobber each other's reports.
-	local default_md="/tmp/cubebench_$(date '+%Y%m%d_%H%M%S').md"
+	local default_md
+	default_md="/tmp/cubebench_$(date '+%Y%m%d_%H%M%S').md"
 	OUTPUT_MD="$(abs_path "${OUTPUT_MD:-$default_md}" "$orig_pwd")"
 	color_echo "report: $OUTPUT_MD"
 
@@ -607,6 +724,7 @@ cmd_run() {
 	for section in $sections; do
 		color_echo "  - $(section_title "$section")"
 	done
+	color_echo "template image: ${CUBE_TEMPLATE_IMAGE}"
 
 	# Resolve the master endpoint defaults before the warning below so the
 	# destructive-run prompt names the cluster that is actually about to be wiped.
@@ -750,7 +868,6 @@ cmd_run() {
 		exit 1
 	fi
 
-	CUBE_TEMPLATE_IMAGE="${CUBE_TEMPLATE_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest}"
 	CUBE_TEMPLATE_ID="$(create_tpl "${CUBE_TEMPLATE_IMAGE}")"
 	export CUBE_TEMPLATE_ID
 	if [ -z "$CUBE_TEMPLATE_ID" ] || [ "$CUBE_TEMPLATE_ID" = "null" ]; then
@@ -759,6 +876,16 @@ cmd_run() {
 	fi
 
 	wait_status_to_ready "${CUBE_TEMPLATE_ID}" || exit 1
+	CUBE_TEMPLATE_BACKEND="$(template_backend "${CUBE_TEMPLATE_ID}")"
+	case " $sections " in
+	*" 4.7 "* | *" 4.8 "* | *" 4.9 "*)
+		if [ "$CUBE_TEMPLATE_BACKEND" != "cubestor" ]; then
+			color_echo "ERROR: workload sections 4.7-4.9 require a Cubestor template, but template ${CUBE_TEMPLATE_ID} reports backend ${CUBE_TEMPLATE_BACKEND}" >&2
+			exit 1
+		fi
+		color_echo "WARNING: sections 4.7-4.9 are sensitive to the base image size and layout; keep a fixed baseline and prefer an official CubeSandbox image" >&2
+		;;
+	esac
 
 	# Section titles and measured data are appended to $OUTPUT_MD (truncated at startup)
 
@@ -796,7 +923,10 @@ cmd_run() {
 		echo "|:--|:--|"
 		echo "| Test Image | ${CUBE_TEMPLATE_IMAGE} |"
 		echo "| Template ID | ${CUBE_TEMPLATE_ID} |"
-		echo "| Writable Layer Size | 1G |"
+		echo "| Template Backend | ${CUBE_TEMPLATE_BACKEND} |"
+		echo "| vCPU | 2 |"
+		echo "| Memory | 2000 MiB |"
+		echo "| Writable Layer Size | 1 GiB |"
 		echo "| Expose Ports | 49999, 49983 |"
 		echo "| Probe Port | 49999 |"
 		echo "| Cube CA | false |"
@@ -818,7 +948,9 @@ cmd_run() {
 		fi
 	done
 
-	env_reset
+	if ! env_reset; then
+		color_echo "WARNING: final cluster cleanup could not be verified: ${SECTION_FAIL_REASON:-unknown}; inspect and clean remaining sandboxes before reusing the cluster" >&2
+	fi
 
 	color_echo "report: $OUTPUT_MD"
 	cat "$OUTPUT_MD"
@@ -827,6 +959,11 @@ cmd_run() {
 	# and snapshots behind that this script does not track, so tell the operator
 	# to sweep them manually rather than silently accumulating them across runs
 	color_echo "HINT: leftover templates/snapshots (tpl/snap) created by the 4.x runs may remain; review and clean them up manually"
+	case " $sections " in
+	*" 4.7 "*)
+		color_echo "WARNING: section 4.7 may leave additional snapshot/pause and Cubestor backend storage allocated; inspect and clean it promptly when storage space is limited" >&2
+		;;
+	esac
 }
 
 # ---------------------------------------------------------------------------
@@ -960,7 +1097,7 @@ section_4_1() {
 	run_bench_tier python bench_snapshot_concurrency.py -c 10 -n 5 --no-header || failed=$((failed + 1))
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| Concurrency | Rounds | wall avg | wall min | wall p95 | wall max | per-snapshot avg |" \
+		"| Concurrency | Rounds | wall avg (ms) | wall min (ms) | wall p95=max (ms) | wall max (ms) | amortized wall/snapshot (ms) |" \
 		"|:----:|:----:|--------:|--------:|--------:|--------:|----------------:|"
 }
 
@@ -976,7 +1113,7 @@ section_4_2() {
 	local vmm_readable=1
 	if [ ! -r "$vmm_log" ]; then
 		vmm_readable=0
-		color_echo "WARN: VMM log ${vmm_log} not readable here; the Dirty Page column will show '-'. Run on the Cubelet host or set VMM_LOG to measure snapshot bytes." >&2
+		color_echo "WARN: VMM log ${vmm_log} not readable here; the Snapshot bytes column will show '-'. Run on the Cubelet host or set VMM_LOG to measure snapshot bytes." >&2
 	fi
 	local failed=0 total=8 d
 	: >"$DATA_TXT"
@@ -985,7 +1122,7 @@ section_4_2() {
 	done
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| Write Size | Dirty Page | snapshot avg | snapshot min | snapshot p95 | snapshot max | create sandbox avg | create sandbox min | create sandbox p95 | create sandbox max |" \
+		"| Write Size (MiB) | Snapshot bytes (MiB) | snapshot avg (ms) | snapshot min (ms) | snapshot p95=max (ms) | snapshot max (ms) | create sandbox avg (ms) | create sandbox min (ms) | create sandbox p95=max (ms) | create sandbox max (ms) |" \
 		"|:------:|----------:|------------:|------------:|------------:|------------:|------------------:|------------------:|------------------:|------------------:|"
 	local rc=$?
 
@@ -998,7 +1135,7 @@ section_4_2() {
 	# the Dirty Page column would not have been measured here anyway.
 	if [ "$vmm_readable" -eq 0 ]; then
 		{
-			echo "> Dirty Page not measured: the VMM log (${vmm_log}) was not readable on this host, so that column shows \"-\". Run on the Cubelet host or set VMM_LOG to measure snapshot bytes."
+			echo "> Snapshot bytes not measured: the VMM log (${vmm_log}) was not readable on this host, so that column shows \"-\". Run on the Cubelet host or set VMM_LOG to measure snapshot bytes."
 			echo ""
 		} | tee -a "$OUTPUT_MD"
 	fi
@@ -1016,7 +1153,7 @@ section_4_3() {
 	run_bench_tier python bench_create_concurrency.py -c 50 -n 3 --no-header || failed=$((failed + 1))
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| Concurrency | n/round | Rounds | wall avg | wall min | wall p95 | wall max | per-sandbox avg |" \
+		"| Concurrency | n/round | Rounds | wall avg (ms) | wall min (ms) | wall p95=max (ms) | wall max (ms) | amortized wall/sandbox (ms) |" \
 		"|:----:|:------:|:----:|--------:|--------:|--------:|--------:|----------------:|"
 }
 
@@ -1030,7 +1167,7 @@ section_4_4() {
 	run_bench_tier python bench_rollback_concurrency.py -c 10 -n 5 --no-header || failed=$((failed + 1))
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| Concurrency | Rounds | wall avg | wall min | wall p95 | wall max | per-rollback avg |" \
+		"| Concurrency | Rounds | wall avg (ms) | wall min (ms) | wall p95=max (ms) | wall max (ms) | amortized wall/rollback (ms) |" \
 		"|:----:|:----:|--------:|--------:|--------:|--------:|-----------------:|"
 }
 
@@ -1045,27 +1182,280 @@ section_4_5() {
 	run_bench_tier python bench_clone_concurrency.py -n 100 -c 50 --rounds 2 --no-header || failed=$((failed + 1))
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| n | Concurrency | Rounds | wall avg | wall min | wall p95 | wall max | per-clone avg |" \
+		"| n | Concurrency | Rounds | wall avg (ms) | wall min (ms) | wall p95=max (ms) | wall max (ms) | amortized wall/clone (ms) |" \
 		"|:----:|:---:|:----:|--------:|--------:|--------:|--------:|-------------:|"
 }
 
 section_4_6() {
 	prepare_snapshot_bench || return 1
-	env_reset || return 1
-	local failed=0 total=3
+	local failed=0 total=3 concurrency
 	: >"$DATA_TXT"
-	run_bench_tier python bench_pause_resume_concurrency.py -c 1 -n 5 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_pause_resume_concurrency.py -c 5 -n 5 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_pause_resume_concurrency.py -c 10 -n 5 --no-header || failed=$((failed + 1))
+	for concurrency in 1 5 10; do
+		performance_reset "" || return 1
+		run_bench_tier python bench_pause_resume_concurrency.py -c "$concurrency" -n 5 --no-header || failed=$((failed + 1))
+	done
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| Concurrency | Rounds | wall avg (Pause) | wall min | wall p95 | wall max | per-pause avg | wall avg (Resume) | wall min | wall p95 | wall max | per-resume avg |" \
+		"| Concurrency | Rounds | Pause wall avg (ms) | Pause wall min (ms) | Pause wall p95=max (ms) | Pause wall max (ms) | amortized wall/pause (ms) | Resume wall avg (ms) | Resume wall min (ms) | Resume wall p95=max (ms) | Resume wall max (ms) | amortized wall/resume (ms) |" \
 		"|:---:|:----:|--------:|--------:|--------:|--------:|-------------:|--------:|--------:|--------:|--------:|--------------:|"
+}
+
+section_4_7() {
+	local node_ip="${CUBE_BENCH_STATEFUL_NODE_IP:-}"
+	if [ -z "$node_ip" ]; then
+		SECTION_FAIL_REASON="CUBE_BENCH_STATEFUL_NODE_IP is required to pin every stateful sandbox to one compute node"
+		return 1
+	fi
+
+	local mysql_container="${CUBE_MYSQL_CONTAINER:-cube-sandbox-mysql}"
+	require_cmds docker || {
+		SECTION_FAIL_REASON="section 4.7 requires docker access to the local CubeMaster MySQL container"
+		return 1
+	}
+	if ! docker inspect "$mysql_container" >/dev/null 2>&1; then
+		SECTION_FAIL_REASON="cannot access MySQL container ${mysql_container}; run section 4.7 on the control node"
+		return 1
+	fi
+
+	prepare_snapshot_bench || return 1
+	# Establish a quiet boundary from 4.6 (or any earlier selected section) before
+	# the first batch. The Python runner repeats the same check between its batches.
+	performance_reset "${CUBE_BENCH_CUBESTOR_METRICS_URL:-}" || return 1
+
+	local out_dir out_base result_json
+	out_dir="$(dirname "$OUTPUT_MD")"
+	out_base="$(basename "$OUTPUT_MD")"
+	result_json="${out_dir}/${out_base%.*}-stateful-save.json"
+
+	local -a metrics_args=()
+	if [ "${CUBE_BENCH_CUBESTOR_METRICS_URL+set}" = "set" ]; then
+		metrics_args=(--metrics-url "$CUBE_BENCH_CUBESTOR_METRICS_URL")
+	fi
+	local -a timing_args=()
+	if [ "${CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR+set}" = "set" ]; then
+		timing_args=(--local-capture-timing-dir "$CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR")
+	fi
+
+	: >"$DATA_TXT"
+	# One invocation runs exactly ten batches: Snapshot and Pause at 1,2,4,8,16.
+	# Setup writes/flushes 128 MiB and faults/holds 128 MiB before the batch barrier,
+	# so none of that preparation contributes to the measured save intervals.
+	local bench_rc=0
+	python "${REPO_ROOT}/tests/perf/cubebench_stateful_save.py" \
+		"${CUBE_TEMPLATE_ID}" --node-ip "$node_ip" \
+		--concurrency 1 2 4 8 16 \
+		${metrics_args[@]+"${metrics_args[@]}"} \
+		${timing_args[@]+"${timing_args[@]}"} \
+		--quiet-seconds "${CUBE_BENCH_QUIET_SECONDS:-5}" \
+		--quiet-timeout "${CUBE_BENCH_QUIET_TIMEOUT:-60}" \
+		--quiet-poll-interval "${CUBE_BENCH_QUIET_POLL_INTERVAL:-1}" \
+		--out "$result_json" >"$DATA_TXT" || bench_rc=$?
+	if [ "$bench_rc" -ne 0 ]; then
+		color_echo "WARN: one or more stateful save batches failed; incomplete batches have blank batch timings and throughput" >&2
+		if ! "${PYTHON_BIN}" "${TO_MD}" "$DATA_TXT" >/dev/null 2>&1; then
+			SECTION_FAIL_REASON="stateful save benchmark failed before producing any batch rows, see the terminal output"
+			return 1
+		fi
+	fi
+
+	emit_table "$DATA_TXT" \
+		"| Concurrency | Operation | Success | Failed | Timeout | API avg | API p95=max | Remote ready avg | Remote ready p95=max | Post-return wait avg | API batch | Ready batch | API throughput | Ready throughput | Uploaded bytes | Local capture |" \
+		"|:-----------:|:---------:|--------:|-------:|--------:|--------:|--------:|-----------------:|-----------------:|---------------------:|----------:|------------:|---------------:|-----------------:|---------------:|--------------:|"
+	if [ "$bench_rc" -ne 0 ]; then
+		{
+			echo "> Partial: at least one batch failed or timed out. Incomplete batches report success/failure/timeout counts but intentionally leave whole-batch timings and throughput blank."
+			echo ""
+		} | tee -a "$OUTPUT_MD"
+	fi
+	{
+		echo "> Per-request monotonic timestamps, polling intervals, errors, and raw metrics are stored in \`${result_json}\`. Local capture is the request-correlated Cubelet monotonic duration through local package/catalog completion, before asynchronous remote publication (left blank when Cubelet local capture timings are unavailable); API latency is not substituted. Uploaded bytes are the batch delta of \`cubestor_backend_written_bytes_total\` and require an otherwise idle compute node."
+		echo ""
+	} | tee -a "$OUTPUT_MD"
+	return 0
+}
+
+resolve_cube_node_ip() {
+	# Match bench_cross_node_resume.py name=ip resolution so aliases and
+	# name-vs-IP pairs fail fast before prepare/reset.
+	local query="$1" nodes="${2:-}" entry name ip
+	local -a entries=()
+	IFS=$', \t\n' read -r -a entries <<<"$nodes"
+	for entry in "${entries[@]}"; do
+		case "$entry" in
+		*=*)
+			name="${entry%%=*}"
+			ip="${entry#*=}"
+			if [ -n "$name" ] && [ -n "$ip" ]; then
+				if [ "$query" = "$name" ] || [ "$query" = "$ip" ]; then
+					printf '%s\n' "$ip"
+					return 0
+				fi
+			fi
+			;;
+		esac
+	done
+	return 1
+}
+
+validate_cross_node_resume_args() {
+	if [ -z "${CUBE_BENCH_SOURCE_NODE:-}" ] || [ -z "${CUBE_BENCH_TARGET_NODE:-}" ] ||
+		[ -z "${CUBE_NODES:-}" ] || [ -z "${CUBE_BENCH_TARGET_METRICS_URL:-}" ] ||
+		[ -z "${CUBE_BENCH_STORAGE_URL:-}" ] || [ -z "${CUBE_BENCH_TARGET_SSH:-}" ] ||
+		[ "${CUBE_BENCH_ALLOW_NODE_ISOLATION:-0}" != "1" ]; then
+		SECTION_FAIL_REASON="4.8/4.9 require CUBE_BENCH_SOURCE_NODE, CUBE_BENCH_TARGET_NODE, CUBE_NODES, CUBE_BENCH_TARGET_METRICS_URL, CUBE_BENCH_STORAGE_URL, CUBE_BENCH_TARGET_SSH, and CUBE_BENCH_ALLOW_NODE_ISOLATION=1"
+		return 1
+	fi
+	local src_ip dst_ip
+	if ! src_ip="$(resolve_cube_node_ip "$CUBE_BENCH_SOURCE_NODE" "$CUBE_NODES")" ||
+		! dst_ip="$(resolve_cube_node_ip "$CUBE_BENCH_TARGET_NODE" "$CUBE_NODES")"; then
+		SECTION_FAIL_REASON="4.8/4.9 source and target must both resolve through CUBE_NODES"
+		return 1
+	fi
+	if [ "$src_ip" = "$dst_ip" ] && [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" != "1" ]; then
+		SECTION_FAIL_REASON="4.8/4.9 require different source/target nodes, or CUBE_BENCH_ALLOW_SAME_NODE=1 for an explicit same-node baseline"
+		return 1
+	fi
+	if [ "$src_ip" != "$dst_ip" ] && [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+		SECTION_FAIL_REASON="4.8/4.9 with CUBE_BENCH_ALLOW_SAME_NODE=1 require source and target to resolve to the same node"
+		return 1
+	fi
+	require_cmds ssh cubeopscli || {
+		SECTION_FAIL_REASON="4.8/4.9 require ssh and cubeopscli on PATH"
+		return 1
+	}
+}
+
+section_4_8() {
+	validate_cross_node_resume_args || return 1
+	prepare_snapshot_bench || return 1
+
+	local out_dir out_base details_prefix
+	out_dir="$(dirname "$OUTPUT_MD")"
+	out_base="$(basename "$OUTPUT_MD")"
+	if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+		details_prefix="${out_dir}/${out_base%.*}-same-resume-multi"
+	else
+		details_prefix="${out_dir}/${out_base%.*}-cross-resume-multi"
+	fi
+
+	export CUBE_BENCH_STORAGE_URL
+	local -a common=(
+		--template "$CUBE_TEMPLATE_ID"
+		--source "$CUBE_BENCH_SOURCE_NODE"
+		--target "$CUBE_BENCH_TARGET_NODE"
+		--metrics-url "$CUBE_BENCH_TARGET_METRICS_URL"
+		--target-ssh "$CUBE_BENCH_TARGET_SSH"
+		--allow-node-isolation
+	)
+	if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+		common+=(--allow-same-node)
+	fi
+	local failed=0 total=8 resource concurrency seed_base tier_seed
+	: >"$DATA_TXT"
+	seed_base="$(date +%s)"
+	for resource in disk memory; do
+		for concurrency in 1 2 4 8; do
+			performance_reset "$CUBE_BENCH_TARGET_METRICS_URL" || return 1
+			tier_seed="$seed_base"
+			seed_base=$((seed_base + concurrency))
+			run_bench_tier python "$REPO_ROOT/tests/perf/bench_cross_node_resume.py" \
+				--mode multi --resource "$resource" --concurrency "$concurrency" --seed "$tier_seed" \
+				--details "${details_prefix}-${resource}-c${concurrency}.json" "${common[@]}" || failed=$((failed + 1))
+		done
+	done
+	emit_section_table "$failed" "$total" "$DATA_TXT" \
+		"| Concurrency | Mode | Resource | Access % | Dataset MiB | Read MiB | Batch ms | Resume avg ms | Command-ready avg ms | Resume-to-verify avg ms | Target backend counter delta bytes | Pre-run storage probe MiB/s | TCP connect median ms |" \
+		"|:-----------:|:----:|:--------:|---------:|------------:|---------:|---------:|--------------:|-------------:|--------------:|--------------:|--------------:|-------:|" || return 1
+	{
+		if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+			echo "> Placement: same-node baseline. The preparation, pause, remote-ready wait, target-only scheduling, resume, and verified first-read workflow is identical to cross-node mode, but these results do not measure migration between hosts and may benefit from node-local caches."
+			echo ""
+		fi
+		echo "> Per-tier monotonic timestamps, scrape overheads, storage/TCP-connect probes, and checksums are stored in \`${details_prefix}-*.json\`. The backend-byte value is a target-node-wide Cubestor counter delta and requires an otherwise idle target node."
+		echo ""
+	} | tee -a "$OUTPUT_MD"
+	return 0
+}
+
+section_4_9() {
+	validate_cross_node_resume_args || return 1
+	prepare_snapshot_bench || return 1
+
+	local out_dir out_base details_prefix
+	out_dir="$(dirname "$OUTPUT_MD")"
+	out_base="$(basename "$OUTPUT_MD")"
+	if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+		details_prefix="${out_dir}/${out_base%.*}-same-resume-range"
+	else
+		details_prefix="${out_dir}/${out_base%.*}-cross-resume-range"
+	fi
+
+	export CUBE_BENCH_STORAGE_URL
+	local -a common=(
+		--template "$CUBE_TEMPLATE_ID"
+		--source "$CUBE_BENCH_SOURCE_NODE"
+		--target "$CUBE_BENCH_TARGET_NODE"
+		--metrics-url "$CUBE_BENCH_TARGET_METRICS_URL"
+		--target-ssh "$CUBE_BENCH_TARGET_SSH"
+		--allow-node-isolation
+	)
+	if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+		common+=(--allow-same-node)
+	fi
+	local failed=0 total=10 resource percent seed_base
+	: >"$DATA_TXT"
+	seed_base="$(date +%s)"
+	for resource in disk memory; do
+		for percent in 5 10 20 40 80; do
+			performance_reset "$CUBE_BENCH_TARGET_METRICS_URL" || return 1
+			seed_base=$((seed_base + 1))
+			run_bench_tier python "$REPO_ROOT/tests/perf/bench_cross_node_resume.py" \
+				--mode range --resource "$resource" --access-percent "$percent" --seed "$seed_base" \
+				--details "${details_prefix}-${resource}-p${percent}.json" "${common[@]}" || failed=$((failed + 1))
+		done
+	done
+	emit_section_table "$failed" "$total" "$DATA_TXT" \
+		"| Concurrency | Mode | Resource | Access % | Dataset MiB | Read MiB | Batch ms | Resume avg ms | Command-ready avg ms | Resume-to-verify avg ms | Target backend counter delta bytes | Pre-run storage probe MiB/s | TCP connect median ms |" \
+		"|:-----------:|:----:|:--------:|---------:|------------:|---------:|---------:|--------------:|-------------:|--------------:|--------------:|--------------:|-------:|" || return 1
+	{
+		if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+			echo "> Placement: same-node baseline. The preparation, pause, remote-ready wait, target-only scheduling, resume, and verified first-read workflow is identical to cross-node mode, but these results do not measure migration between hosts and may benefit from node-local caches."
+			echo ""
+		fi
+		echo "> Per-tier monotonic timestamps, scrape overheads, storage/TCP-connect probes, and checksums are stored in \`${details_prefix}-*.json\`. The backend-byte value is a target-node-wide Cubestor counter delta and requires an otherwise idle target node."
+		echo ""
+	} | tee -a "$OUTPUT_MD"
+	return 0
 }
 
 # ---------------------------------------------------------------------------
 # Helper functions used by the run subcommand
 # ---------------------------------------------------------------------------
+performance_reset() {
+	# Control-plane deletion can finish before Cubelet teardown, memory reclaim,
+	# Cubestor publication, or object cleanup. Require an empty cluster and a
+	# backend-I/O quiet window before every independent 4.6-4.9 measurement.
+	local metrics_url="${1:-}"
+	env_reset || return 1
+	local -a args=(
+		--quiet-seconds "${CUBE_BENCH_QUIET_SECONDS:-5}"
+		--timeout "${CUBE_BENCH_QUIET_TIMEOUT:-60}"
+		--poll-interval "${CUBE_BENCH_QUIET_POLL_INTERVAL:-1}"
+	)
+	[ -n "$metrics_url" ] && args+=(--metrics-url "$metrics_url")
+	if ! "${PYTHON_BIN:-python3}" "${REPO_ROOT}/tests/perf/cubebench_quiesce.py" "${args[@]}"; then
+		SECTION_FAIL_REASON="cluster did not reach a stable performance-idle window before the measurement"
+		return 1
+	fi
+	# Recheck immediately after waiting: a concurrently created or late-visible
+	# sandbox makes the quiet interval invalid even if backend counters stayed flat.
+	local count
+	if ! count="$(get_sandbox_count)" || [ "$count" != "0" ]; then
+		SECTION_FAIL_REASON="cluster changed while establishing the performance-idle window (SANDBOX_COUNT=${count:-unknown})"
+		return 1
+	fi
+}
+
 env_reset() {
 	# Every section must start from an empty cluster, otherwise leftovers are
 	# counted as part of the next measurement. Returns non-zero and sets
@@ -1374,10 +1764,17 @@ create_tpl() {
 	# template". Leaving stderr un-redirected lets the CLI's error reach the
 	# operator immediately, matching how get_sandbox_count / wait_status_to_ready
 	# propagate the CLI status instead of masking it behind a pipe.
+	local -a backend_args=()
+	if [ "${CUBE_BENCH_USE_CUBESTOR:-0}" = "1" ]; then
+		backend_args=(--backend cubestor)
+	fi
 	out="$(cubemaster tpl create-from-image \
 		--with-cube-ca=false \
+		"${backend_args[@]}" \
 		--image "${IMAGE}" \
-		--writable-layer-size 1G \
+		--cpu 2000 \
+		--memory 2000 \
+		--writable-layer-size 1Gi \
 		--expose-port 49999 \
 		--expose-port 49983 \
 		--probe 49999 \
@@ -1393,6 +1790,44 @@ create_tpl() {
 tpl_info() {
 	# Dump template details for troubleshooting when the build fails or times out
 	cubemaster tpl info --template-id "$1"
+}
+
+template_backend() {
+	# Template info exposes the persisted backend as storage_backend. Older
+	# CubeMaster versions may only return backend, while legacy templates can leave
+	# both empty even though their effective backend is xfs.
+	local raw backend jq_filter
+	if ! raw="$(cubemaster tpl info --template-id "$1" --json 2>/dev/null)"; then
+		color_echo "WARN: could not read template $1 backend; reporting unknown" >&2
+		printf 'unknown\n'
+		return 0
+	fi
+	if [ -z "${raw//[[:space:]]/}" ]; then
+		color_echo "WARN: template $1 info was empty; reporting unknown" >&2
+		printf 'unknown\n'
+		return 0
+	fi
+	jq_filter='
+		if length != 1 or (.[0] | type) != "object" then
+			error("expected single JSON object")
+		else
+			(.[0] | [.storage_backend, .backend]
+				| map(
+					if . == null then empty
+					elif type != "string" then error("backend must be string")
+					else gsub("^\\s+|\\s+$"; "") | select(length > 0)
+					end
+				)
+				| first) // "xfs"
+			| if test("[\\r\\n|]") then error("invalid backend value") else . end
+		end
+	'
+	if ! backend="$(printf '%s' "$raw" | jq -er -s "$jq_filter" 2>/dev/null)"; then
+		color_echo "WARN: template $1 info was not valid JSON; reporting unknown" >&2
+		printf 'unknown\n'
+		return 0
+	fi
+	printf '%s\n' "$backend"
 }
 
 wait_status_to_ready() {
@@ -1874,17 +2309,22 @@ run_mvm_bench() {
 	# lets the loop run toward max_batches * BATCH create requests — driving the
 	# host toward the whole-machine OOM this section warns about. Cap the total.
 	local max_total="${CUBE_BENCH_MVM_MAX:-2000}"
+	if ! [[ "$max_total" =~ ^[1-9][0-9]*$ ]]; then
+		color_echo "ERROR: CUBE_BENCH_MVM_MAX must be a positive integer, got: ${max_total}" >&2
+		SECTION_FAIL_REASON="invalid CUBE_BENCH_MVM_MAX (${max_total})"
+		return 1
+	fi
 	# Below this per-batch gain a batch counts as a stall even though it added a
 	# few sandboxes, so the plateau of a RAM-pressure trickle is treated like the
 	# clean zero-growth of a hard quota and stops the sweep instead of grinding on.
-	local min_growth=$((BATCH / 10))
-	[ "$min_growth" -lt 1 ] && min_growth=1
+	local batch_min_growth
 	local mem_baseline
 	local iter=0
-	local actual mem_now gained
+	local actual mem_now gained gained_fmt request_count remaining
 	local prev_actual=0   # live count after the previous batch, to measure growth
 	local stall=0         # consecutive batches that grew by less than min_growth
-	local stall_limit=2   # declare the density limit only after this many stalls
+	local zero_stall=0    # consecutive batches with exactly zero growth
+	local stall_limit=2   # stop safely after this many stalls
 	local created_any=0   # set once any batch has actually produced a sandbox
 	local incomplete_note="" # non-empty when the loop stopped before the real limit
 	local -a EXPECTED_ARR MEM_ARR
@@ -1901,15 +2341,25 @@ run_mvm_bench() {
 	color_echo "[baseline] expected=0  used_mem=${mem_baseline} MiB"
 
 	while [ "$iter" -lt "$max_batches" ]; do
+		# Constrain the request count before launching so CUBE_BENCH_MVM_MAX is an
+		# actual hard ceiling, including when it is not a multiple of BATCH.
+		remaining=$((max_total - prev_actual))
+		if [ "$remaining" -le 0 ]; then
+			incomplete_note="stopped early: hit the ${max_total}-sandbox cap (CUBE_BENCH_MVM_MAX) before growth stalled, so the last row is a floor, not the true density limit"
+			break
+		fi
+		request_count="$BATCH"
+		[ "$request_count" -gt "$remaining" ] && request_count="$remaining"
+
 		# 1. Launch one batch of sandboxes. A failed batch is usually a transient
 		# 408 / "no more resource" rather than a hard wall, so do not stop on it;
 		# the growth check below decides whether the node is actually full.
 		color_echo "------------------------------------------"
-		color_echo "[batch $((iter + 1))] launching ${BATCH} sandboxes ..."
-		run_cube_bench -c 50 -n "${BATCH}" -m create-only || true
+		color_echo "[batch $((iter + 1))] launching ${request_count} sandboxes ..."
+		run_cube_bench -c 50 -n "${request_count}" -m create-only || true
 
 		# Update the expected total
-		expected=$((expected + BATCH))
+		expected=$((expected + request_count))
 
 		# Give the sandboxes a moment to become fully ready (tune as needed)
 		sleep 2
@@ -1938,7 +2388,12 @@ run_mvm_bench() {
 		fi
 
 		gained=$((actual - prev_actual))
-		color_echo "[batch $((iter + 1))] expected=${expected}  actual=${actual}  (+${gained})  used_mem=${mem_now} MiB"
+		if [ "$gained" -ge 0 ]; then
+			gained_fmt="+${gained}"
+		else
+			gained_fmt="${gained}"
+		fi
+		color_echo "[batch $((iter + 1))] expected=${expected}  actual=${actual}  (${gained_fmt})  used_mem=${mem_now} MiB"
 
 		# Record what actually exists after this batch. Label the row when the
 		# live count has fallen behind the requested total so the report shows
@@ -1961,17 +2416,32 @@ run_mvm_bench() {
 			created_any=1
 		fi
 
+		# Absolute safety cap: check before low-growth stall detection so a
+		# small or remainder capped batch that reaches max_total is reported as
+		# hitting the cap rather than a low-growth stall.
+		if [ "$actual" -ge "$max_total" ]; then
+			color_echo "WARN: reached the ${max_total}-sandbox cap (CUBE_BENCH_MVM_MAX); stopping before the host is pushed further" >&2
+			incomplete_note="stopped early: hit the ${max_total}-sandbox cap (CUBE_BENCH_MVM_MAX) before growth stalled, so the last row is a floor, not the true density limit"
+			break
+		fi
+
 		# 3. The density limit shows up as a lack of *meaningful* growth, not as a
 		# single count mismatch: a transient partial failure still adds some
 		# sandboxes, so only stop once consecutive batches add (almost) nothing.
-		# "almost nothing" is min_growth, not a clean zero, because under RAM
-		# pressure creation trickles (1-2 per batch) rather than stopping dead —
-		# without this a single successful straggler would reset the counter and
-		# keep the sweep running toward OOM. Requiring stall_limit consecutive
-		# stalls keeps one flaky batch from being recorded as the host's capacity.
-		if [ "$gained" -lt "$min_growth" ]; then
+		# Scale the threshold to this batch's request_count so a smaller capped
+		# batch is not penalized against full BATCH. Requiring stall_limit
+		# consecutive zero-growth batches confirms a density limit; low-growth
+		# or shrinking batches stop safely and mark the last row as incomplete.
+		batch_min_growth=$((request_count / 10))
+		[ "$batch_min_growth" -lt 1 ] && batch_min_growth=1
+		if [ "$gained" -lt "$batch_min_growth" ]; then
 			stall=$((stall + 1))
-			color_echo "growth below ${min_growth} this batch (+${gained}) (${stall}/${stall_limit})"
+			if [ "$gained" -eq 0 ]; then
+				zero_stall=$((zero_stall + 1))
+			else
+				zero_stall=0
+			fi
+			color_echo "growth below ${batch_min_growth} this batch (${gained_fmt}) (${stall}/${stall_limit})"
 			if [ "$stall" -ge "$stall_limit" ]; then
 				if [ "$created_any" -eq 0 ]; then
 					# Never created a single sandbox: this is a setup/quota failure,
@@ -1981,21 +2451,23 @@ run_mvm_bench() {
 					SECTION_FAIL_REASON="could not create any sandbox (setup/quota failure, not a density reading)"
 					return 1
 				fi
-				color_echo "!! ${stall_limit} consecutive batches grew by less than ${min_growth}, density limit reached at ${actual}"
+				if [ "$zero_stall" -ge "$stall_limit" ]; then
+					color_echo "!! ${stall_limit} consecutive batches had zero growth; density limit reached at ${actual}"
+				elif [ "$gained" -gt 0 ]; then
+					color_echo "WARN: ${stall_limit} consecutive batches grew by less than ${batch_min_growth}; stopping for safety without claiming a density limit" >&2
+					incomplete_note="stopped early after ${stall_limit} low-growth batches; the final batch still added ${gained} sandbox(es), so the last row is a floor, not a confirmed density limit"
+				elif [ "$gained" -eq 0 ]; then
+					color_echo "WARN: ${stall_limit} consecutive low-growth batches ended at +0 without ${stall_limit} consecutive zero-growth batches; stopping for safety without claiming a density limit" >&2
+					incomplete_note="stopped early after ${stall_limit} low-growth batches without ${stall_limit} consecutive zero-growth batches, so the last row is a floor, not a confirmed density limit"
+				else
+					color_echo "WARN: live sandbox count shrank (${gained}) during stalled growth; stopping for safety without claiming a density limit" >&2
+					incomplete_note="stopped early after ${stall_limit} stalled batches because live sandbox count shrank (${gained}), so the last row is not a confirmed density limit"
+				fi
 				break
 			fi
 		else
 			stall=0
-		fi
-
-		# Absolute safety cap: even if creation keeps trickling just above
-		# min_growth, never push the host past max_total sandboxes. Unlike the
-		# growth plateau (a real density reading), hitting this cap means the true
-		# limit was not observed, so flag the last row as a floor in the report.
-		if [ "$actual" -ge "$max_total" ]; then
-			color_echo "WARN: reached the ${max_total}-sandbox cap (CUBE_BENCH_MVM_MAX); stopping before the host is pushed further" >&2
-			incomplete_note="stopped early: hit the ${max_total}-sandbox cap (CUBE_BENCH_MVM_MAX) before growth stalled, so the last row is a floor, not the true density limit"
-			break
+			zero_stall=0
 		fi
 
 		prev_actual="$actual"
@@ -2061,7 +2533,7 @@ main() {
 		shift
 		cmd_run "$@"
 		;;
-	[0-9]* | -y | --yes)
+	[0-9]* | -y | --yes | --has-workload | --use-cubestor)
 		# Section ids may be given without the "run" subcommand, and a leading
 		# -y/--yes is a run flag (cmd_run strips it from anywhere in its args)
 		cmd_run "$@"
