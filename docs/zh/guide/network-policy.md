@@ -54,14 +54,13 @@ flowchart LR
 
 CubeVS 的基础 IP 策略优先级是：
 
-1. **平台全局黑名单（`global_deny_out`）**：在所有沙箱级规则之前生效：
-   - 若该节点开启了全局黑名单（`common.global_egress_policy.deny_enabled: true`）且命中 `global_deny_out`，则直接拒绝——覆盖 `operator_allow_out`、沙箱 `allow_out` 及 CubeEgress L7 规则。只有未命中 `global_deny_out` 的流量才进入沙箱策略。
-2. **沙箱级 `allow_out_v3`**：查找键是目的 IP、端口和协议，按最长前缀匹配（自动合入节点 `operator_allow_out`；当策略包含域名 `allow_out` 或 L7 域名规则（含 `*`）时，还会自动合入沙箱生效 IPv4 DNS 的 TCP/UDP 53）。命中则允许；如果条目带 `L7_REQUIRED` 标记，该 TCP 连接会被送入 CubeEgress。
+1. **节点级黑名单和白名单（`global_egress`）**：最长掩码优先，键完全相同时黑名单优先。命中黑名单时在沙箱策略之前拦截报文，即使沙箱放行也无效。命中白名单、未命中或关闭全局策略时进入第 2 步。只有全局白名单 `operator_allow_out` 和节点显式配置的 DNS（TCP/UDP 53）能覆盖黑名单，沙箱请求不能。
+2. **沙箱级 `allow_out_v3`**：查找键是目的 IP、端口和协议，按最长前缀匹配（自动合入节点全局白名单 `operator_allow_out`；当策略包含域名 `allow_out` 或 L7 域名规则（含 `*`）时，还会自动合入沙箱生效 IPv4 DNS 的 TCP/UDP 53）。命中则允许；如果条目带 `L7_REQUIRED` 标记，该 TCP 连接会被送入 CubeEgress。
 3. **沙箱级 `deny_out`**：命中则拒绝。TCP 会尽量返回 RST，非 TCP 直接 drop。
 4. **都不命中时默认允许**：除非 `allow_internet_access=false` 已经通过 `deny_out` 安装了 `0.0.0.0/0`。
 
-::: warning 节点级 `operator_allow_out` 对离线沙箱同样生效；DNS 53 端口仅按域名规则按需开放
-即使 `allow_internet_access=false`，Cubelet 仍会将节点本地 `common.operator_allow_out` 合入每个沙箱的 `allow_out_v3`（保留 CubeEgress L7 与 `global_deny_out` 优先级）。沙箱生效 IPv4 DNS（`<resolver>:53:udp` 和 `<resolver>:53:tcp`）**仅**在策略包含域名 `allow_out` 条目或 L7 域名规则（含 `*`）时自动写入；纯离线或纯 IP 沙箱不会自动开放 53 端口。需要严格离线隔离时请先核对[平台全局出网策略](#平台全局出网策略)。
+::: warning 全局白名单 `operator_allow_out` 对离线沙箱同样生效；DNS 53 端口仅按域名规则按需开放
+即使 `allow_internet_access=false`，Cubelet 仍会将节点本地全局白名单 `common.operator_allow_out` 合入每个沙箱的 `allow_out_v3`（保留 CubeEgress L7 优先级，仍受最终命中的全局黑名单约束）。沙箱生效 IPv4 DNS（`<resolver>:53:udp` 和 `<resolver>:53:tcp`）**仅**在策略包含域名 `allow_out` 条目或 L7 域名规则（含 `*`）时自动写入；纯离线或纯 IP 沙箱不会自动开放 53 端口。需要严格离线隔离时请先核对[平台全局出网策略](#平台全局出网策略)。
 :::
 
 ## 数量上限
@@ -70,7 +69,7 @@ CubeVS 的基础 IP 策略优先级是：
 
 | 最终 map 计数 | 上限 |
 | --- | --- |
-| `global_deny_out` / `operator_allow_out`：节点本地列表 | 各 `512` 条 |
+| 全局黑名单 `global_egress_policy.deny_out` / 全局白名单 `operator_allow_out`：节点本地列表 | 各 `512` 条 |
 | `network.allow_out_v3`：来自 `allow_out`、沙箱生效 IPv4 DNS（配置域名规则时）和 `rules[].match.host/sni` 的 allow 行：每个 IP/CIDR 一行，每个 L7 (host, port) 一行，每条限定端口的条目一行 | `8192` 条 |
 | `network.deny_out`：沙箱最终唯一 deny key，含已配置的 deny-all | `8192` 条 |
 | `network.dns_allow`：来自 `allow_out`（含限定端口的域名条目）和 `rules[].match.host/sni` 的唯一域名 key | `1024` 条 |
@@ -114,12 +113,12 @@ network.dns_allow exceeds maximum entries: got 1025, max 1024
 
 这是因为域名 `allow_out` 需要先通过 DNS A 响应学习成临时 IP allow 条目。如果没有 deny-all 兜底，未学习到的目的 IP 仍会被默认放行，域名 allow-list 就会产生误导。
 
-当沙箱策略包含域名 `allow_out` 条目或 L7 域名规则（`match.sni` / 域名 `match.host`，含通配符 `*`）时，Cubelet 会为该沙箱实际生效的每个 IPv4 DNS 解析器（平台默认 `common.default_dns_servers` 或沙箱显式指定的自定义 DNS）自动放行 `<resolver>:53:udp` 和 `<resolver>:53:tcp`，并在后续仍包含域名规则的策略替换时继续保留；纯离线或纯 IP 沙箱不会自动开放 53 端口。这些放行项不额外开放其他端口，也不能覆盖全局黑名单。节点开启 `common.global_egress_policy.deny_enabled: true` 后，请确保 `common.global_egress_policy.deny_out` 不覆盖必需的 DNS 解析器地址。旧沙箱请参阅[升级兼容性](#升级兼容性)。
+当沙箱策略包含域名 `allow_out` 条目或 L7 域名规则（`match.sni` / 域名 `match.host`，含通配符 `*`）时，Cubelet 会为该沙箱实际生效的每个 IPv4 DNS 解析器（平台默认 `common.default_dns_servers` 或沙箱显式指定的自定义 DNS）自动放行 `<resolver>:53:udp` 和 `<resolver>:53:tcp`，并在后续仍包含域名规则的策略替换时继续保留；纯离线或纯 IP 沙箱不会自动开放 53 端口。这些放行项不开放其他端口，也不能覆盖最终命中的全局黑名单。只有节点显式配置的 IPv4 `common.default_dns_servers` 自动获得全局 TCP/UDP 53 例外；自定义 DNS 若被拦截，需写入全局白名单。旧沙箱请参阅[升级兼容性](#升级兼容性)。
 
 ::: warning `/etc/hosts` 里的名字不能当作域名放进 `allow_out`
 模板的 `--host` 和 CubeAPI 的 `hosts` 写的是 `/etc/hosts`。沙箱在本地解析这些名字，不会发出 CubeVS 用来学习地址的 DNS A 查询。把主机名写进 `allow_out`、限定端口的域名条目，或 L7 的 `host` / `sni`，都不会放行到这个目标的流量。
 
-沙箱默认拒绝出网时，需放行地址本身：IPv4、CIDR，或限定端口的 IP，例如 `10.0.0.8:443:tcp`。如果该地址命中已启用的 `global_deny_out`，需先从 `deny_out` 中移除或收窄对应网段。
+沙箱默认拒绝出网时，需放行地址本身：IPv4、CIDR，或限定端口的 IP，例如 `10.0.0.8:443:tcp`。若最终命中全局黑名单，沙箱放行无效。目标落在全局黑名单内、且该节点上的沙箱都需要访问时，把网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写入全局白名单 `operator_allow_out`。
 :::
 
 #### 限定端口和协议的条目
@@ -338,7 +337,7 @@ curl -X PUT "$CUBE_API/sandboxes/$SANDBOX_ID/network" \
 
 ### 已经建立的连接会怎样
 
-CubeVS 对**每个出站包**都检查 `global_deny_out`，包括已建立的连接。节点应用 `global_deny_out` 变更后，即使沙箱策略版本没变，下一个出站包也按新策略判定。沙箱自身的更新则通过递增 `mvm_meta.policy_version` 触发存量会话的沙箱规则重判。
+CubeVS 对**每个出站包**都检查 `global_egress`，包括已建立的连接。节点应用 `global_egress` 变更后，即使沙箱策略版本没变，下一个出站包也按新策略判定。沙箱自身的更新则通过递增 `mvm_meta.policy_version` 触发存量会话的沙箱规则重判。
 
 - **仍然放行且转发路径不变** —— 会话照常继续。
 - **不再放行，或判决发生变化**（例如某个 host 在普通 SNAT 和 L7 代理之间切换）—— session 立即作废：出入两个方向的连接跟踪记录都被删掉，因此回包不再投递，该 4 元组也立刻空出来可供重连。TCP 会收到 RST，与这里对其他所有不可达 TCP 报文的处理方式一致，让 guest 立即失败而不是卡在重传上；UDP 和 ICMP 没有可 reset 的东西，直接丢弃。
@@ -368,9 +367,9 @@ flowchart TD
     E -->|Yes| F[Internal cube-dev path]
     E -->|No| G{Local port-mapping reply?}
     G -->|Yes| H[SNAT to host mapped port and redirect]
-    G -->|No| GP{Platform global denylist}
-    GP -->|Denied| J[TCP RST / Drop non-TCP]
-    GP -->|No match| I[Sandbox allow_out_v3 then deny_out]
+    G -->|No| GP{global_egress LPM}
+    GP -->|denylist wins| J[TCP RST / Drop non-TCP]
+    GP -->|allowlist or no match| I[Sandbox allow_out_v3 then deny_out]
     I -->|Denied TCP| J
     I -->|Denied non-TCP| K[Drop]
     I -->|Allowed| L{TCP + L7_REQUIRED?}
@@ -402,9 +401,9 @@ TCP SYN 和其他协议会被丢弃。允许的内部包会被 DNAT 到 `cubegw0
 
 ### 4. 出站网络策略
 
-普通外部流量会先校验平台全局黑名单（`global_deny_out`）。被全局拒绝的流量会立即拦截（TCP 返回 RST 并清理会话，非 TCP 直接丢弃）。
+普通外部流量会先校验节点级黑名单和白名单，按最长掩码匹配。最终命中黑名单的流量会立即拦截（TCP 返回 RST 并清理会话，非 TCP 直接丢弃）。
 
-未命中 `global_deny_out` 的流量进入沙箱级判断：
+命中白名单或两张名单都未命中的流量进入沙箱级判断：
 
 1. 用 `(目的 IP, 目的端口, 协议)` 在 `allow_out_v3[ifindex]` 中做 LPM 查找，最长匹配优先：先是 `(ip, port, TCP)/58` L7 行，然后是 `(ip, port, proto)/56` 限定端口行或上一版本的 `/56` L7 行，再然后是更旧版本写入的 `(ip, port)/48` L7 行，最后是 `ip/32` 或网段行。`/57` 预留，当前不写入。
    - 命中且未过期：允许。
@@ -430,7 +429,7 @@ TCP SYN 和其他协议会被丢弃。允许的内部包会被 DNAT 到 `cubegw0
 
 当一个 TCP 包满足下面条件时，CubeVS 不会做普通 SNAT 出网，而是把原始包重定向到 `cube-dev` ingress：
 
-- 全局规则未作判定，且命中了沙箱 `allow_out_v3` 中的行。
+- 命中全局白名单，或全局黑名单和白名单都未命中，且命中了沙箱 `allow_out_v3` 中的行。
 - 命中的 value 带 `L7_REQUIRED` 标记。
 - 目的端口是规则的 TCP 端口之一（默认 `80` / `443`）。
 
@@ -472,7 +471,7 @@ SNAT 会把沙箱内部源地址 `169.254.68.6` 改写为宿主机可路由的 S
 
 ### DNS 查询阶段
 
-**开启跟踪不等于放行解析器。** `from_cube` 先检查沙箱 DNS 学习标志、UDP payload 是否足够容纳 DNS 头部（`dns_payload_offset`）和 `global_deny_out`。当 `common.dns_learn_server_ip_check_enabled` 为 true 时，还要求 `allow_out_v3` 中存在静态（`expires_at_ns == 0`）且 `key_prefixlen == 56` 的 `(解析器 IP, 53, UDP)` 行，才会进入查询流水线。`/56` 查找可能回退命中更宽的 `/48` 或 `/32` 行，因此只有存储的 `key_prefixlen` 为 `56` 才允许学习。沙箱 `classify_egress_flow` 仍决定 UDP/53 报文本身能否出网。若跳过学习，查询仍走普通 UDP NAT，DNS 应答仍会回到客户机。在 deny-all 下，解析可能成功，随后连接该 IP 会失败，因为没有写入学习到的放行条目。
+**开启跟踪不等于放行解析器。** `from_cube` 先检查沙箱 DNS 学习标志、UDP payload 是否足够容纳 DNS 头部（`dns_payload_offset`）和 `global_egress`。当 `common.dns_learn_server_ip_check_enabled` 为 true 时，还要求 `allow_out_v3` 中存在静态（`expires_at_ns == 0`）且 `key_prefixlen == 56` 的 `(解析器 IP, 53, UDP)` 行，才会进入查询流水线。`/56` 查找可能回退命中更宽的 `/48` 或 `/32` 行，因此只有存储的 `key_prefixlen` 为 `56` 才允许学习。沙箱 `classify_egress_flow` 仍决定 UDP/53 报文本身能否出网。若跳过学习，查询仍走普通 UDP NAT，DNS 应答仍会回到客户机。在 deny-all 下，解析可能成功，随后连接该 IP 会失败，因为没有写入学习到的放行条目。
 
 允许学习时，`dns_handle_query` 再解析 DNS payload：
 
@@ -530,7 +529,7 @@ Cubelet 内置 network runtime / CubeVS 用户态侧有 reaper 定期扫描：
 
 ## 哪些流量会进入 CubeEgress
 
-命中已启用 `global_deny_out` 的流量在到达 CubeEgress 前即被拦截。下表及后续示例仅描述交由沙箱策略判断的流量；DNS 示例假设解析器可达。
+按最长掩码最终命中全局黑名单的流量在到达 CubeEgress 前即被拦截。下表及后续示例仅描述交由沙箱策略判断的流量；DNS 示例假设解析器可达。
 
 | 流量 | 是否进入 CubeEgress | 原因 |
 | --- | --- | --- |
@@ -579,7 +578,7 @@ rules = [
 
 ## 常见配置示例
 
-以下示例假设业务流量未命中全局规则。当策略包含域名 `allow_out` 或 L7 域名规则（含 `*`）时，Cubelet 会自动为生效的 IPv4 解析器放行 UDP/53（用于学习）和 TCP/53（用于回退）；纯离线或纯 IP 沙箱不会自动开放 53 端口。若域名解析失败，请检查是否命中已启用的全局黑名单。
+以下示例假设业务流量未被全局策略拒绝。当策略包含域名 `allow_out` 或 L7 域名规则（含 `*`）时，Cubelet 会自动为生效的 IPv4 解析器放行 UDP/53（用于学习）和 TCP/53（用于回退）；纯离线或纯 IP 沙箱不会自动开放 53 端口。若域名解析失败，请检查是否最终命中全局黑名单。
 
 ### 示例 1：在沙箱内默认拒绝出网
 
@@ -599,7 +598,7 @@ with Sandbox.create(
 效果：
 
 - CubeVS 安装 `0.0.0.0/0` deny-all。
-- 节点本地 `operator_allow_out` 仍会合入 `allow_out_v3`（受已启用的 `global_deny_out` 约束）；因为本例没有配置域名规则，Cubelet **不会**自动开放沙箱 IPv4 DNS（UDP/TCP 53）。需要完全离线时请先核对节点本地 `operator_allow_out`。
+- 全局白名单 `operator_allow_out` 仍会合入 `allow_out_v3`（仍受最终命中的全局黑名单约束）；因为本例没有配置域名规则，Cubelet **不会**自动开放沙箱 IPv4 DNS（UDP/TCP 53）。需要完全离线时请先核对节点全局白名单。
 - TCP 通常快速收到 RST；UDP/ICMP 通常被 drop。
 
 ### 示例 2：只允许访问固定 IP/CIDR
@@ -798,10 +797,10 @@ with Sandbox.create(
 
 | 配置 | 目标 | 结果 |
 | --- | --- | --- |
-| 节点 `operator_allow_out=["10.20.0.5:443:tcp"]`，沙箱配置 `deny_out=["0.0.0.0/0"]` 和 `10.20.0.5:443` 的 L7 规则 | TCP `10.20.0.5:443` | 走 CubeEgress 代理（`allow_out_v3` 内 L7 规则优先于 `operator_allow_out`）。 |
-| 节点 `deny_enabled=true`，全局 `deny_out=["10.0.0.0/8"]`，节点 `operator_allow_out=["10.20.0.5:443:tcp"]` 或沙箱 `allow_out=["10.20.0.5"]` | `10.20.0.5` | 拒绝（`global_deny_out` 始终优先于 `allow_out_v3`）。 |
-| `allow_internet_access=False`，使用平台默认或自定义 IPv4 DNS，无域名规则 | 解析器 UDP/TCP 53 | **不会**自动放行（被 `0.0.0.0/0` 拒绝，除非通过 `allow_out` 或 `operator_allow_out` 显式放行）。 |
-| `allow_internet_access=False`，含域名 `allow_out` 或 L7 域名规则（含 `*`） | 沙箱生效 IPv4 解析器 UDP/TCP 53 | 自动放行 `<resolver>:53:udp` 与 `<resolver>:53:tcp`，不开放其他端口；节点开启全局黑名单时，需确保 `global_deny_out` 未覆盖该解析器 IP。 |
+| 全局白名单 `operator_allow_out=["10.20.0.5:443:tcp"]`，沙箱配置 `deny_out=["0.0.0.0/0"]` 和 `10.20.0.5:443` 的 L7 规则 | TCP `10.20.0.5:443` | 走 CubeEgress 代理（`allow_out_v3` 内 L7 规则优先于全局白名单）。 |
+| 全局启用 `10.0.0.0/8` 拒绝，全局白名单 `operator_allow_out=["10.20.0.5:443:tcp"]`，沙箱 `allow_out=["10.20.0.5"]` | TCP `10.20.0.5:443` 与 `:80` | `:443` 命中更具体的白名单条目，继续判断沙箱策略；`:80` 被全局拒绝，沙箱放行无效。 |
+| `allow_internet_access=False`，使用平台默认或自定义 IPv4 DNS，无域名规则 | 解析器 UDP/TCP 53 | **不会**自动放行（被 `0.0.0.0/0` 拒绝，除非通过 `allow_out` 或全局白名单显式放行）。 |
+| `allow_internet_access=False`，含域名 `allow_out` 或 L7 域名规则（含 `*`） | 沙箱生效 IPv4 解析器 UDP/TCP 53 | 自动放行 `<resolver>:53:udp` 与 `<resolver>:53:tcp`，不开放其他端口；节点显式配置的默认 IPv4 DNS 会自动写入全局白名单的 TCP/UDP 53，调用方指定的 DNS 不会自动获得该例外。 |
 | `allow_internet_access=True`，无 `allow_out`/`deny_out`/`rules` | 普通公网 IP | 默认允许，走 NAT。 |
 | `allow_internet_access=False`，无 allow | 任意公网 IP | 被 `0.0.0.0/0` 拒绝。TCP RST，非 TCP drop。 |
 | `allow_internet_access=False` + `allow_out=["1.1.1.1"]` | `1.1.1.1` | 允许，走 NAT。 |
@@ -825,7 +824,7 @@ with Sandbox.create(
 
 ```bash
 sudo cubevsmapdump --list-maps
-sudo cubevsmapdump --map global_deny_out
+sudo cubevsmapdump --map global_egress
 sudo cubevsmapdump --map dns_learn_ipchk
 sudo cubevsmapdump --map dns_allow_v2,dns_query_track,allow_out_v3,deny_out
 sudo cubevsmapdump --ifindex tapxxx --map dns_allow_v2,allow_out_v3,deny_out
@@ -835,7 +834,7 @@ sudo cubevsmapdump --ifindex tapxxx --map dns_allow_v2,allow_out_v3,deny_out
 
 | 字段 | 含义 |
 | --- | --- |
-| `global_deny_out` | 节点 `common.global_egress_policy.deny_enabled: true` 时为显式配置的 `deny_out` 网段，否则为空（省略、`null` 或 `[]` 均不拦截任何网段）；优先于所有沙箱策略（含 `operator_allow_out` 和 L7）。 |
+| `global_egress` | 按序输出 `{target, action}` 组成的 JSON 数组，例如 `[ {"target":"10.0.0.0/8","action":"deny"} ]`。目标为 IPv4 CIDR、`ip:port:tcp`、`ip:port:udp` 或 `ip:icmp`。dump 中 `deny` 表示黑名单条目，`skip` 表示白名单条目。关闭时输出 `[]`。 |
 | `dns_learn_ipchk.dns_learn_server_ip_check_enabled` | 节点级 DNS 学习服务器 IP 校验开关。为 `true` 时，跟踪查询前要求命中静态 `allow_out_v3` `/56` 行 `(解析器, 53, UDP)`（`expires_at_ns == 0`）。 |
 | `ifindex_to_mvmmeta[].dns_policy_flags` | 沙箱级 DNS policy mode 的原始 flags。 |
 | `ifindex_to_mvmmeta[].dns_learning_enabled` | 表示当前沙箱是否启用 DNS 响应学习。 |
@@ -859,14 +858,24 @@ sudo systemctl restart cube-sandbox-compute.target
 
 ## 平台全局出网策略
 
-计算节点在 `Cubelet/dynamicconf/conf.yaml` 中支持三项互补的节点本地出网控制：
+新版本在**新节点部署**时默认开启全局黑名单。全局黑名单和全局白名单都写在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中，不跨节点同步。
 
-- **全局黑名单（`common.global_egress_policy` → `global_deny_out`）**：在所有沙箱策略（含 `operator_allow_out`、沙箱 DNS 放行、用户 `allow_out` 和 CubeEgress L7）**之前**逐包判定，命中即拦截并撤销已有会话。仅当 `deny_enabled: true` 时对 `deny_out` 中显式配置的 IPv4 CIDR（最多 512 条）生效；`deny_enabled: false` 时 `deny_out` 不生效，且省略 `deny_out`、设为 `null` 或 `[]` 均表示无任何 CIDR 生效。默认打包的 `Cubelet/dynamicconf/conf.yaml` 已预填 14 条 RFC 6890 特殊用途 IPv4 网段且 `deny_enabled: false`。系统不会自动将宿主机地址加入黑名单。Cubelet 自动热重载 `common.global_egress_policy` 与 `common.dns_learn_server_ip_check_enabled`，无需重启（校验失败时会拒绝加载并继续保持上一份有效配置）。
-- **节点级运维放行（`common.operator_allow_out`）**：在运行时自动合入该节点每个沙箱的 `allow_out_v3`（不持久化为用户策略），最多 512 条，支持 IPv4 CIDR（如 `10.200.0.0/24`）及端口级 IPv4 目标（`<ip>[/32]:<port>:tcp|udp`、`<ip>[/32]:icmp`）。因为写入沙箱级 `allow_out_v3`，**更精确的 CubeEgress L7 规则仍保持优先**（保留凭证注入与审计），且**不会覆盖**已启用的 `global_deny_out`。修改 `common.operator_allow_out` 需重启 Cubelet 生效（新建沙箱与后续动态策略更新会应用最新列表；存量运行中沙箱保持原有 `allow_out_v3` 直至策略更新或重建）。
-- **DNS 学习服务器 IP 校验（`common.dns_learn_server_ip_check_enabled`）**：全新安装默认为 `true`。开启后，仅当查询目的地址命中 `allow_out_v3` 中静态（`expires_at_ns == 0`）的 `(解析器 IP, 53, UDP)` `/56` 行时，CubeVS 才学习 DNS 应答。配置了域名策略的沙箱会自动获得生效 IPv4 解析器的这类行；用户或 `operator_allow_out` 配置的 `<ip>:53:udp` 也会授权学习。CIDR 形式的 `operator_allow_out` 可以恢复 UDP/53 出网，但不会授权学习。DNS 学习产生的临时行不能授权学习。缺失该键按 `false` 处理，以便从旧版本升级时保持原有学习路径。Cubelet 将该开关热加载到节点级 `dns_learn_ipchk` map，存量和新增沙箱在下一次查询时立即生效。开启开关不会撤销已经学到的条目。已经跟踪的查询最多还可在 10 秒内被学习。
+按下面两条配置：
 
-::: warning 强烈建议核验后按节点开启全局黑名单保护
-是否执行全局黑名单由各计算节点 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy.deny_enabled` 控制，默认为 `false`（关闭时 `global_deny_out` 为空）。开启前请确保 `deny_out` **不覆盖**节点必需访问的 DNS 服务器与 `operator_allow_out` 目标。**强烈建议先在金丝雀节点将 `deny_enabled` 设为 `true`（热重载无需重启 Cubelet），验证通过后再推广到全部节点**。
+- **沙箱需要访问黑名单网段内的服务时**，把该服务的网段、单 IP（写成 `IP/32`），或 `IP+协议+端口` 写入全局白名单 `common.operator_allow_out`。只改沙箱 `allow_out` 无法覆盖最终命中的全局黑名单。
+- **需要阻止沙箱访问公网 IP 段时**，例如计算节点、管控服务使用了公网 IP，把这些 IP（写成 `IP/32`）或网段加入全局黑名单 `deny_out`。预填的 14 条网段不含普通公网地址，系统也不会自动加入宿主机地址。
+
+在各计算节点配置以下出网策略：
+
+- **全局黑名单（`common.global_egress_policy`）**：全新安装和没有旧配置文件的新节点启用 `deny_enabled: true`，预填 14 条特殊用途 IPv4 网段。关闭时 `global_egress` 为空。开启时，`deny_out` 写入黑名单条目（最多 512 条 IPv4 CIDR）。省略列表、设为 `null` 或 `[]` 均不生成拒绝条目。
+- **全局白名单（`common.operator_allow_out`）**：最多 512 条 IPv4 CIDR、单 IP 的 TCP/UDP 端口或 ICMP 目标。开启全局策略时，最终命中白名单的流量交给沙箱策略继续判断。无论全局开关如何，Cubelet 都会在安装或更新策略时将其合入每个沙箱的 `allow_out_v3`，不写入调用方策略，也不绕过 CubeEgress L7、凭证注入和审计。白名单对该节点上的全部沙箱生效，包括 `allow_internet_access=false` 的沙箱。优先写地址和端口，避免整段内网全部端口开放。
+- **节点 DNS（`common.default_dns_servers`）**：开启全局策略时，为显式配置的每个 IPv4 解析器自动写入全局白名单的 TCP 和 UDP 53。调用方指定的 DNS 和沙箱 `allow_out` 不生成全局白名单条目。这项 DNS 例外本身不授予 DNS 访问或学习权限；只有存在域名或 L7 域名规则时，沙箱才自动放行 DNS。
+- **DNS 学习服务器 IP 校验（`common.dns_learn_server_ip_check_enabled`）**：全新安装默认为 `true`。开启后，仅当查询目的地址命中 `allow_out_v3` 中静态（`expires_at_ns == 0`）的 `(解析器 IP, 53, UDP)` `/56` 行时，CubeVS 才学习 DNS 应答。配置了域名策略的沙箱会自动获得生效 IPv4 解析器的这类行；用户或全局白名单配置的 `<ip>:53:udp` 也会授权学习。CIDR 形式的全局白名单可以恢复 UDP/53 出网，但不会授权学习。DNS 学习产生的临时行不能授权学习。缺失该键按 `false` 处理，以便从旧版本升级时保持原有学习路径。Cubelet 将该开关热加载到节点级 `dns_learn_ipchk` map，存量和新增沙箱在下一次查询时立即生效。开启开关不会撤销已经学到的条目。已经跟踪的查询最多还可在 10 秒内被学习。
+
+::: warning 升级前核对重叠规则
+黑名单和白名单按最长掩码匹配。单 IP 的端口和协议或 ICMP 白名单条目比 `/32` 乃至 `0.0.0.0/0` 黑名单更具体。更具体的黑名单条目优先于较宽的 CIDR 白名单；键完全相同时黑名单优先。最终命中白名单后，仍要经过沙箱策略，包括 L7。
+
+原本已开启全局拒绝的节点升级后，之前被拦截的全局白名单目标或节点 DNS 端口可能变得可达。请先在金丝雀节点验证重叠规则。回退到旧版仅含拒绝规则的 Map 后，拒绝重新无条件优先，这些连接可能中断。
 :::
 
 ### 在 `Cubelet/dynamicconf/conf.yaml` 中配置
@@ -877,40 +886,39 @@ common:
     - 10.96.0.10
   # DNS 学习要求命中解析器的静态 allow_out_v3 /56 行。全新安装默认 true；缺失该键按 false。
   dns_learn_server_ip_check_enabled: true
-  # 节点本地运维放行（合入每个沙箱的 allow_out_v3，修改后需重启 Cubelet）。
-  # 不绕过 CubeEgress L7，不覆盖 global_deny_out。
+  # 全局白名单：黑名单网段内需要放行的服务写在这里。与黑名单按最长掩码匹配；安装或更新沙箱策略时合入放行项，仍执行 L7。
   operator_allow_out:
     - 10.200.0.0/24            # IPv4 CIDR，所有端口和协议
     - 10.0.0.123:123:udp       # 端口级 UDP（<ipv4>[/32]:<port>:udp）
     - 10.0.0.80:443:tcp        # 端口级 TCP（<ipv4>[/32]:<port>:tcp）
     - 10.0.0.80:icmp           # ICMP 放行（<ipv4>[/32]:icmp）
-  # 节点本地全局黑名单（热重载写入 global_deny_out，无需重启 Cubelet）。
+  # 示例仅列出打包配置中 14 条网段的一部分。
   global_egress_policy:
-    deny_enabled: true         # 默认 false（为 false 时 deny_out 不生效）
+    deny_enabled: true
     # 仅对显式配置的 IPv4 CIDR 生效（最多 512 条）；省略、null 或 [] 均不拦截任何网段。
-    # 默认 conf.yaml 预填 14 条 RFC 6890 网段且 deny_enabled: false。
-    # 请确保 deny_out 不覆盖必需访问的 DNS 解析器与 operator_allow_out 目标。
     deny_out:
+      - 10.0.0.0/8
       - 169.254.0.0/16
       - 172.16.0.0/12
       - 192.168.0.0/16
 ```
 
-`deny_out` 仅支持严格 IPv4 CIDR（不支持域名或端口）。`operator_allow_out` 支持 IPv4 CIDR 及单个地址的协议/端口规则（`<ipv4>[/32]:<port>:tcp|udp`、`<ipv4>[/32]:icmp`）。请谨慎在 `deny_out` 中使用 `0.0.0.0/0`：开启黑名单后将拒绝全部 IPv4 出网流量。
+本例中，访问 `10.0.0.80` 的 TCP 443 和 ICMP 交给沙箱策略判断，TCP 80 被 `10.0.0.0/8` 拒绝。`10.96.0.10` 的 DNS 例外仅覆盖 TCP/UDP 53。
 
 ### 备份、热更新与核验
 
-修改 `Cubelet/dynamicconf/conf.yaml` 后，文件事件会触发热加载。校验通过后，Cubelet 立即将 `common.global_egress_policy` 同步到 `global_deny_out`，并将 `common.dns_learn_server_ip_check_enabled` 同步到 `dns_learn_ipchk`。文件检查和 Map 对账各自每 10 秒执行一次，分别兜底漏掉的文件事件、同步失败及 Map 内容漂移。两者独立运行，10 秒不是生效时限。发布或回滚后请核对实际 Map：
+Cubelet 热加载 `Cubelet/dynamicconf/conf.yaml`，用同一份校验通过的配置快照中的 `common.global_egress_policy`、`common.operator_allow_out` 和 `common.default_dns_servers` 同步 `global_egress`。校验失败时保留上一份有效配置。写入**并非原子操作**，期间可能看到新旧条目并存。各项变更生效后，下一个出站包就按新规则判定，包括存量连接。DNS 学习开关独立同步到 `dns_learn_ipchk`。文件检查和 Map 对账各自每 10 秒执行一次，处理遗漏的文件事件、写入失败及 Map 漂移；这不是生效时限。
+
+热加载不会批量改写运行中的沙箱。全局白名单的增删会立刻更新 `global_egress`；存量沙箱的 `allow_out_v3` 要到更新策略或重建沙箱时才刷新，包括已从配置中撤销的放行项。撤销白名单后，若目标仍被黑名单覆盖，下一个出站包就会被全局拒绝。更新策略仍使用沙箱保存的解析器，不会换成节点新默认值。变更或回滚后请核对两张 Map，并验证存量和新建沙箱：
 
 ```bash
 # 1. 修改前备份当前节点配置
 sudo cp /usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml /tmp/cubelet-conf.yaml.bak
 
-# 2. 编辑 Cubelet/dynamicconf/conf.yaml 中的 common.global_egress_policy
-#    和/或 common.dns_learn_server_ip_check_enabled
+# 2. 编辑 Cubelet/dynamicconf/conf.yaml 中的节点配置
 
 # 3. 检查本机 eBPF map 实际生效规则
-sudo cubevsmapdump --map global_deny_out
+sudo cubevsmapdump --map global_egress
 sudo cubevsmapdump --map dns_learn_ipchk
 
 # 4. 如需回滚，直接覆盖还原备份文件（自动热生效）
@@ -921,55 +929,56 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
 
 全局黑名单只由各计算节点 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy` 管理。一键部署（含混合部署）、Helm 和容器环境变量均不接受黑名单覆盖参数。
 
-- **升级、容器重建与完整重装**：一键 `--mode=upgrade`、Kubernetes 升级与容器重建均保留原节点完整策略，不与新包逐字段合并（其中一键 `--mode=upgrade` 会同时保留 `common.default_dns_servers`、`common.operator_allow_out` 与 `common.dns_learn_server_ip_check_enabled`；旧文件缺少 DNS 学习开关时写入 `false`，以保持原有学习路径。`--mode=install` 会将 `conf.yaml` 重置为打包默认值，含 `dns_learn_server_ip_check_enabled: true`）。仅在没有旧文件或缺少整个策略块时使用打包默认值（关闭，预填 14 条 IPv4 网段）。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 始终不拦截任何网段。只关闭开关并保留列表时，设置 `deny_enabled: false`。
-- **新节点和节点替换**：Kubernetes 依赖原节点的 toolbox hostPath，直接启动容器也需持久化配置。策略不会跨节点同步。若要求从首个业务沙箱起执行黑名单，请在允许调度前配置并核对 `sudo cubevsmapdump --map global_deny_out`。回退到不支持该功能的旧版本前请单独备份配置。
-- **运维放行列表**：一键部署请直接编辑 `Cubelet/dynamicconf/conf.yaml` 中的 `common.operator_allow_out`（一键 `--mode=upgrade` 会自动保留 `common.global_egress_policy`、`common.default_dns_servers`、`common.operator_allow_out` 与 `common.dns_learn_server_ip_check_enabled`）。直接启动容器支持 `CUBE_SANDBOX_OPERATOR_ALLOW_OUT`（未设置时保留 `conf.yaml` 原值，传入 `""` 或 `"[]"` 清空为 `[]`）。Helm 升级请在 `runtime-values.yaml` 中保留 `cubeNode.operatorAllowOut`，指定新列表即全量替换，使用 `[]` 清空。
+- **升级与安装**：一键 `--mode=upgrade`、Kubernetes 升级和容器重建完整保留 `common.global_egress_policy`，不补齐缺失字段。整个块缺失或为 `null` 时保持关闭且无列表。省略 `deny_enabled` 代表关闭；省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。可用 `deny_enabled: false` 关闭策略并保留列表。升级时缺失的 DNS 学习开关写为 `false`。若整个 `conf.yaml` 丢失，一键升级和检测到已安装 Cubelet 二进制的 Kubernetes 部署均会中止，需恢复文件再重试。全新节点或显式使用 `--mode=install` 时采用打包默认值：开启全局策略、预填 14 条网段并开启 DNS 学习校验。
+- **新节点和节点替换**：Kubernetes 依赖原节点的 toolbox hostPath，直接启动容器也需持久化配置。策略不会跨节点同步。若要求从首个业务沙箱起执行黑名单，请在允许调度前配置并核对 `sudo cubevsmapdump --map global_egress`。回退到不支持该功能的旧版本前请单独备份配置。
+- **全局白名单**：一键部署请直接编辑 `Cubelet/dynamicconf/conf.yaml` 中的 `common.operator_allow_out`（一键 `--mode=upgrade` 会自动保留 `common.global_egress_policy`、`common.default_dns_servers`、`common.operator_allow_out` 与 `common.dns_learn_server_ip_check_enabled`）。直接启动容器支持 `CUBE_SANDBOX_OPERATOR_ALLOW_OUT`（未设置时保留 `conf.yaml` 原值，传入 `""` 或 `"[]"` 清空为 `[]`）。Helm 升级请在 `runtime-values.yaml` 中保留 `cubeNode.operatorAllowOut`，指定新列表即全量替换，使用 `[]` 清空。新节点默认开启黑名单后，黑名单网段内需要访问的服务都写进这份白名单。
 
 ### 更换平台 DNS
 
 **使用旧平台 DNS 构建的内存快照模板需要重建。** 从旧快照恢复时，沙箱会沿用快照中的 `/etc/resolv.conf`。即使 Cubelet 已加载新的默认 DNS，用旧模板新建沙箱仍会使用旧地址。
 
-1. **先核对 `deny_out` 覆盖范围。** 在新旧 DNS 并存期间，确保 `common.global_egress_policy.deny_out` 未覆盖新旧任一 IPv4 解析器（在配置域名或 L7 域名规则时，Cubelet 会自动将每个沙箱生效的 IPv4 解析器 TCP/UDP 53 写入沙箱 `allow_out_v3`）。
+1. **保持新旧解析器均可达。** 从 `common.default_dns_servers` 移除旧 IPv4 解析器时，即使仍有沙箱在用，自动写入的全局 DNS 白名单条目也会撤销。如有黑名单覆盖它，请在切换前把该解析器的 TCP/UDP 53 写入全局白名单，并核对其对节点上所有沙箱的影响。
 2. **更新默认 DNS 并重建模板。** 修改各计算节点的 `common.default_dns_servers`，或更新 Helm 的 `cubeNode.dns.sandbox.nameservers`。确认新配置生效后，重建依赖旧平台 DNS 的内存快照模板。要继续继承平台 DNS，构建时不要指定 `--dns`。
 3. **验证并切换业务。** 用新模板创建沙箱，检查 `/etc/resolv.conf` 并实际解析业务域名。验证通过后，将业务切换到新模板，逐步替换仍使用旧 DNS 的沙箱。
-4. **最后下线旧解析器。** 确认不再使用旧模板，且运行中或暂停后可能恢复的沙箱均不再依赖旧 DNS，再下线旧解析器；如需在节点层面显式阻断旧解析器 IP，可将其 `/32` 加入 `common.global_egress_policy.deny_out`。
+4. **最后下线旧解析器。** 确认模板、运行中及暂停的沙箱均不再依赖旧 DNS 后，撤销临时例外并更新相关沙箱策略。若要用 `/32` 在节点层面阻断旧解析器，还需移除匹配的 `/56` 例外。
 
 ## 从 v0.9.0 及之前版本升级（全局黑名单影响与生产升级方案） {#upgrade-from-v0-9-0}
 
-新版本引入了由各计算节点本地 `Cubelet/dynamicconf/conf.yaml`（`common.global_egress_policy`）管理、Cubelet 在 eBPF 数据面强制执行的**平台全局出网黑名单（`global_deny_out`）**，以及 **DNS 学习服务器 IP 校验**（`common.dns_learn_server_ip_check_enabled`），并扩展了节点本地 `common.operator_allow_out` 以同时支持 IPv4 CIDR 和端口级 IPv4 目标。建议在升级前评估以下影响并按生产分阶段方案推进。
+新版本引入了由各计算节点本地 `Cubelet/dynamicconf/conf.yaml`（`common.global_egress_policy`）管理、Cubelet 在 eBPF 数据面强制执行的**平台全局出网黑名单（`global_egress`）**，以及 **DNS 学习服务器 IP 校验**（`common.dns_learn_server_ip_check_enabled`）。`common.operator_allow_out` 定位为**全局白名单**，同时支持 IPv4 CIDR 和端口级 IPv4 目标。新节点部署默认开启全局黑名单。建议在升级前评估以下影响并按生产分阶段方案推进。
 
-### 全局黑名单与节点放行的行为变化
+### 全局黑名单与全局白名单的行为变化
 
 | 维度 | `v0.9.0` 及之前 | 新版本 | 生产影响与注意点 |
 | --- | --- | --- | --- |
-| **平台默认 DNS 授权** | 沙箱配置域名或 L7 域名规则时，Cubelet 将节点默认 DNS 加入沙箱 `allow_out_v3` | 保持与 `v0.9.0` 一致的按需门控：仅在配置域名或 L7 域名规则时为生效 IPv4 解析器写入 UDP/TCP 53 放行项（纯离线/纯 IP 沙箱不开通 53 端口） | 保持离线与纯 IP 沙箱与 `v0.9.0` 一致的隔离面；开启 `deny_enabled: true` 前，核对 `common.global_egress_policy.deny_out` 不覆盖节点必需访问的解析器 |
-| **节点本地 `operator_allow_out`** | `common.operator_allow_out` 支持 IPv4 CIDR 并合入每个沙箱的 `allow_out_v3`（不绕过 L7） | 全新安装与升级均支持；新增 `<ip>[/32]:<port>:tcp\|udp` 和 `<ip>[/32]:icmp` 端口级规则，继续合入沙箱级 `allow_out_v3`（不绕过 L7） | 节点默认 `deny_enabled: false` 时，`operator_allow_out` 保持与 `v0.9.0` 一致的行为，**升级不断网**；开启 `deny_enabled: true` 前，确保 `deny_out` 排除必需的 `operator_allow_out` 目标 |
-| **全局黑名单生效时机** | 仅依赖内置非公网网段或沙箱级策略 | 各节点本地 `common.global_egress_policy` 仅对显式配置的 `deny_out` 网段生效（打包 `conf.yaml` 默认预填 14 条 RFC 6890 网段；省略/`null`/`[]` 均为空），并由 `deny_enabled` 控制是否执行（默认 `false`） | 升级期各节点默认不开启黑名单，支持**按单节点金丝雀灰度**热开启，降低全集群一刀切风险 |
+| **平台默认 DNS 授权** | 沙箱配置域名或 L7 域名规则时，Cubelet 将节点默认 DNS 加入沙箱 `allow_out_v3` | 保持与 `v0.9.0` 一致的按需门控：仅在配置域名或 L7 域名规则时为生效 IPv4 解析器写入 UDP/TCP 53 放行项（纯离线/纯 IP 沙箱不开通 53 端口） | 只有节点显式配置的默认 DNS 自动获得全局例外 |
+| **全局白名单 `operator_allow_out`** | `common.operator_allow_out` 支持 IPv4 CIDR 并合入每个沙箱的 `allow_out_v3`（不绕过 L7） | 定位为全局白名单；全新安装与升级均支持；新增 `<ip>[/32]:<port>:tcp\|udp` 和 `<ip>[/32]:icmp` 端口级规则，继续合入沙箱级 `allow_out_v3`（不绕过 L7） | 全局策略开启时，白名单与黑名单按最长掩码匹配，请核对重叠网段 |
+| **全局黑名单生效时机** | 仅依赖内置非公网网段或沙箱级策略 | 新节点部署开启 `deny_enabled: true`，预填 14 条 IPv4 网段 | 旧文件无策略时升级后保持关闭且无网段。请在金丝雀节点同时配置开关与列表。公网 IP 的计算节点或管控服务需自行加入黑名单 |
 | **DNS 学习服务器 IP 校验** | 任意可达解析器都可以写入 `allow_out_v3` | 全新安装默认 `dns_learn_server_ip_check_enabled: true`。升级时旧文件缺键写入 `false` | 升级后节点继续按旧路径学习，直到运维把该键改成 `true` 并核对 `dns_learn_ipchk` |
 
-### 节点本地 `operator_allow_out` 与沙箱 DNS 放行行为
+### 全局白名单 `operator_allow_out` 与沙箱 DNS 放行行为
 
-#### 1. 节点本地 `operator_allow_out`
+#### 1. 全局白名单 `operator_allow_out`
 
+- **定位**：全局白名单。新节点默认开启全局黑名单后，沙箱要访问黑名单网段内的服务，就把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写进这份名单。
 - **全新安装与升级均支持**：在 `Cubelet/dynamicconf/conf.yaml`（或 Helm `cubeNode.operatorAllowOut`）配置最多 `512` 条 IPv4 CIDR 或端口级目标（`<ip>[/32]:<port>:tcp|udp`、`<ip>[/32]:icmp`）。
-- **生效时机**：Cubelet 启动时读取列表。普通重启不会改写存量沙箱的 `allow_out_v3`，包括已从配置中撤销的放行项。新建沙箱、动态更新或重新安装沙箱策略（如迁移旧版 network-agent 状态）时才合入当前列表，不写入调用方策略。
+- **生效时机**：Cubelet 热加载列表。白名单变更会立刻更新 `global_egress`。热加载或普通重启不会改写存量沙箱的 `allow_out_v3`，包括已从配置中撤销的放行项。新建沙箱、动态更新或重新安装沙箱策略（如迁移旧版 network-agent 状态）时才合入当前列表，不写入调用方策略。
 - **与 L7 及全局黑名单的优先级**：
-  - 因为合入沙箱级 `allow_out_v3`，CubeEgress L7 规则继续保持优先（若 `operator_allow_out` 某条 TCP 端口规则与沙箱 L7 规则重合同一 `(ip, port)`，自动让位于 L7）。
-  - 开启 `common.global_egress_policy.deny_enabled: true` 后，`global_deny_out` 优先于沙箱级 `allow_out_v3`（含 `operator_allow_out`）。请合理收窄 `deny_out` 网段，避免覆盖需要通过 `operator_allow_out` 访问的 IPv4 地址。
+  - 因为合入沙箱级 `allow_out_v3`，CubeEgress L7 规则继续保持优先（若全局白名单某条 TCP 端口规则与沙箱 L7 规则重合同一 `(ip, port)`，自动让位于 L7）。
+  - 开启全局策略时，更具体的白名单条目交由沙箱策略判断；相同或更长掩码的全局黑名单会拦截该流量。
 
 #### 2. 沙箱 DNS 放行（平台默认 DNS 与自定义 DNS）
 
 - Cubelet 在沙箱创建时将生效的 IPv4 DNS（包括平台 `common.default_dns_servers` 与请求显式指定的自定义 DNS）持久化记录在状态文件的 `dnsAllowOutCIDRs` 中；当策略包含域名 `allow_out` 或 L7 域名规则（含通配符 `*`）时，自动以 `<ip>:53:udp` 与 `<ip>:53:tcp` 写入沙箱级 `allow_out_v3`。纯离线（`allow_internet_access=false` 且无域名规则）和纯 IP 沙箱不开通 53 端口；IPv6 DNS 会跳过不写入。
-- 放行粒度**仅限 UDP 53 和 TCP 53**，不会放通 DNS 宿主机上的其他端口。若业务同时访问该 IP 的其他服务端口（如 `80`/`443`），请通过 `operator_allow_out` 或沙箱 `allow_out` 显式放行。
-- 因为 `global_deny_out` 优先于沙箱级 `allow_out_v3`，节点开启 `deny_enabled: true` 时需确保 `common.global_egress_policy.deny_out` 不覆盖必需访问的 DNS 解析器 IP。
+- 放行粒度**仅限 UDP 53 和 TCP 53**，不会放通 DNS 宿主机上的其他端口。若业务同时访问该 IP 的其他服务端口（如 `80`/`443`），请通过全局白名单或沙箱 `allow_out` 显式放行。
+- 自定义解析器若落在拒绝网段内，需要写入全局白名单。仅靠沙箱 DNS 放行无法覆盖最终命中的全局黑名单。
 
 ### 升级兼容性
 
-- **节点本地 `operator_allow_out` 与 L7 规则**：一键升级（`--mode=upgrade`）会在覆盖前备份旧 `Cubelet/dynamicconf/conf.yaml` 并自动保留 `common.global_egress_policy`、`common.default_dns_servers`、`common.operator_allow_out` 和 `common.dns_learn_server_ip_check_enabled`（`--mode=install` 会重置为安装包默认值）；Helm 升级请在 values 中保留 `cubeNode.operatorAllowOut`。更精确的 L7 规则仍走 CubeEgress。可按需将原有宽 CIDR 收窄为 `<ip>:<port>:tcp|udp` 或 `<ip>:icmp`。
+- **全局白名单与 L7 规则**：一键升级（`--mode=upgrade`）会在覆盖前备份旧 `Cubelet/dynamicconf/conf.yaml` 并自动保留 `common.global_egress_policy`、`common.default_dns_servers`、`common.operator_allow_out` 和 `common.dns_learn_server_ip_check_enabled`（`--mode=install` 会重置为安装包默认值）；Helm 升级请在 values 中保留 `cubeNode.operatorAllowOut`。更精确的 L7 规则仍走 CubeEgress。可按需将原有宽 CIDR 收窄为 `<ip>:<port>:tcp|udp` 或 `<ip>:icmp`。
 - **计算节点内核：** CubeEgress 要求计算节点 Linux 内核 **≥ 5.4.259**。见[出网安全代理 · 宿主机内核](./security-proxy.md#宿主机内核)。
 - **Cubelet 与 CubeEgress 一起升级：** 本版本把 L3 回落结论写在 `ingress_sessions` 上，CubeEgress 只读这张表。这张表由 CubeVS 写入，CubeEgress 只做查找。Cubelet 仍把 `ingress_sessions` pin 在 `/sys/fs/bpf/ingress_sessions`，并把同一张表再 pin 到 `/sys/fs/bpf/cube-egress/ingress_sessions`。CubeEgress 只挂这个子目录；挂进容器后，这张表的路径是 `/sys/fs/bpf/ingress_sessions`。Kubernetes 上升级时，同一次计算节点变更里应用新 chart，并更新 `images.nodeInit`、`images.cubelet` 和 `images.cubeEgress`，这样子目录挂载和 node-init 目录才会生效。同一节点上的 Cubelet 和 CubeEgress 要在同一次变更里升级。只升级其中一个时，共享 IP 的 L3 回落不会按新路径生效。CubeEgress 最多等待 10 秒，直到宿主机导出 pin `/sys/fs/bpf/cube-egress/ingress_sessions` 出现。超时后仍找不到这张表时，具名 L7 规则继续服务，L3 回落保持关闭，`/admin/v1/health` 返回 `fallback_ready: false`。pin 随后出现时，worker 0 会 reload nginx。Cubelet recover 重新挂上 TAP 程序后，会把残留的 `/56` 和 `/48` L7 行收敛到 `/58`，并且只在这次改写发生时递增 `policy_version`，让已建立的 L7 连接重新打标。这次收敛完成前，残留 `/56` 或 `/48` L7 行可能在 `/56` 回落查找里挡住更短的 L3 放行。一键升级（`--mode=upgrade`）会随节点安装包一起替换 CubeEgress 启动脚本，不需要手工安装这个文件。
 - **存量沙箱的 DNS 放行**：普通重启保留已安装的策略。后续动态替换包含域名规则的策略时，Cubelet 为状态文件 `dnsAllowOutCIDRs` 记录的解析器保留 UDP/TCP 53 放行项（对尚未记录 `dnsAllowOutCIDRs` 的更旧版本沙箱回退使用节点默认 DNS）。
-- **HostPort 长连接**：`v0.9.0` 及之前版本可以在收到后续流量时重建已超时回收的端口映射会话。新版要求客户端重新建立 TCP 连接，即使 `global_deny_out` 为空也一样。需要长时间保持空闲连接时，请将 TCP keepalive 的首次探测时间和探测间隔设为小于 3 小时，并确保客户端能够断线重连。
+- **HostPort 长连接**：`v0.9.0` 及之前版本可以在收到后续流量时重建已超时回收的端口映射会话。新版要求客户端重新建立 TCP 连接，即使 `global_egress` 为空也一样。需要长时间保持空闲连接时，请将 TCP keepalive 的首次探测时间和探测间隔设为小于 3 小时，并确保客户端能够断线重连。
 
 ### 生产升级方案（`v0.9.0` 及之前 → 新版本）
 
@@ -981,8 +990,8 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
    - **Kubernetes（Helm）**：备份原 release 的 `values.yaml`，核对 `cubeNode.operatorAllowOut` 及 `cubeNode.dns.sandbox.nameservers`（为空时核对 `followNodeDns` 及各节点实际 `/etc/resolv.conf`）。
    - **一键部署 / 混合部署计算节点**：核对 `/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml` 中的 `common.default_dns_servers` 与 `common.operator_allow_out`。
 2. **合理规划 `deny_out`**：
-   - 确保 `deny_out` 覆盖宿主机、云元数据地址（`169.254.169.254/32`）及管控面网段，同时排除必需的 DNS 解析器 IP 及 `operator_allow_out` 共享服务目标；
-   - 可按需将 `operator_allow_out` 宽网段收窄为 `<ip>:<port>:tcp|udp` 或 `<ip>:icmp`。
+   - 覆盖宿主机、云元数据（`169.254.169.254/32`）和管控面网段。计算节点或管控服务若使用公网 IP，把这些公网 IP（写成 `IP/32`）或网段加入黑名单。核对重叠的全局白名单与节点 DNS 例外，留意私网 `nodeIP:hostPort` 访问。
+   - 可按需将全局白名单宽网段收窄为 `<ip>:<port>:tcp|udp` 或 `<ip>:icmp`。
 3. **确认过渡期默认开关**：保持计算节点 `common.global_egress_policy.deny_enabled: false`。
 
 #### 阶段 1：分批金丝雀 / 蓝绿升级计算节点
@@ -996,21 +1005,21 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
 2. **自行编译要求**：编译 Cubelet 前请执行 `make -C CubeNet/cubevs gen`，同步更新内嵌 eBPF 对象和 Go 绑定。
 3. **单批验收（全部通过后再推进下一批）**：
    - 检查节点健康与就绪：`cubeopscli node list --json` 确认本批节点 `ReportedReady=true`、`Healthy=true`；
-   - 检查本机 eBPF Map：`sudo cubevsmapdump --map global_deny_out` 与 `common.global_egress_policy` 一致，`sudo cubevsmapdump --map dns_learn_ipchk` 与 `common.dns_learn_server_ip_check_enabled` 一致；
-   - 实测业务链路：在本批节点上创建受限（`allow_internet_access=False`）且带域名规则的沙箱验证域名解析、验证本机 `operator_allow_out` 目标可达、验证依赖 CubeEgress 的 L7 代理/凭证注入正常生效，并抽检存量恢复沙箱连通性。
+   - 检查本机 eBPF Map：用 `sudo cubevsmapdump --map global_egress` 核对拒绝、全局白名单和 DNS 条目，用 `sudo cubevsmapdump --map dns_learn_ipchk` 核对 `common.dns_learn_server_ip_check_enabled`。
+   - 实测业务链路：在本批节点上创建受限（`allow_internet_access=False`）且带域名规则的沙箱验证域名解析、验证本机全局白名单目标可达、验证依赖 CubeEgress 的 L7 代理/凭证注入正常生效，并抽检存量恢复沙箱连通性。
 
 #### 阶段 2：按节点金丝雀灰度开启黑名单保护与回滚预案
 
-1. **备份配置并核对 `deny_out`**：确认目标节点的 `common.global_egress_policy.deny_out` 未覆盖本节点必需访问的平台 DNS 与 `operator_allow_out` 目标。
+1. **备份 `conf.yaml` 并配置 `deny_out`**：若缺少列表，请显式填写要拦截的网段。计算节点或管控服务使用公网 IP 时，把这些地址写成 `IP/32` 或网段加入黑名单。开启前核对全局白名单及 DNS 例外。
 2. **先在 1 台金丝雀节点热开启黑名单**：
    - 在灰度节点的 `Cubelet/dynamicconf/conf.yaml` 中将 `common.global_egress_policy.deny_enabled` 设为 `true`。Kubernetes 请修改宿主机 toolbox 目录下的文件。无需重启 Cubelet。
-   - 执行 `sudo cubevsmapdump --map global_deny_out` 核对实际生效条目。
+   - 执行 `sudo cubevsmapdump --map global_egress` 核对实际生效条目。
 3. **金丝雀验收通过后扩量至全集群**：
    - 验证沙箱访问受保护目标（如云元数据地址 `169.254.169.254`、宿主机/控制面私网地址）已被拦截；
-   - 验证平台 DNS、公网访问与 `operator_allow_out` 服务保持畅通；
+   - 验证平台 DNS、公网访问与全局白名单中的服务保持畅通；
    - 确认无误后，分批将其余计算节点开启 `deny_enabled: true`。
 4. **快速回滚**：
-   - 将问题节点 `Cubelet/dynamicconf/conf.yaml` 的 `common.global_egress_policy.deny_enabled` 改回 `false`（或恢复备份文件），用 `sudo cubevsmapdump --map global_deny_out` 确认已回滚，无需重启 Cubelet。
+   - 将问题节点 `Cubelet/dynamicconf/conf.yaml` 的 `common.global_egress_policy.deny_enabled` 改回 `false`（或恢复备份文件），用 `sudo cubevsmapdump --map global_egress` 确认已回滚，无需重启 Cubelet。
 
 #### 阶段 3：按节点金丝雀灰度打开 DNS 学习服务器 IP 校验
 

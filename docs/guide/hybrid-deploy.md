@@ -651,6 +651,8 @@ In hybrid mode, `install-compute.sh` automatically:
 5. If `ONE_CLICK_ENABLE_OBSERVABILITY=1` is set in `.env`, installs and starts the local OpenTelemetry Collector (`cube-sandbox-otelcol.service`) to scrape Cubelet metrics and export sandbox `stdout`/`stderr` logs to the configured backend.
 6. Enables and starts `cube-sandbox-compute.target` and runs `quickcheck.sh`.
 
+New compute nodes enable the global denylist by default. Before scheduling, review `Cubelet/dynamicconf/conf.yaml`: to let sandboxes reach a service inside a denied range, add that service's CIDR, single IP as `IP/32`, or `IP+protocol+port` to the global allowlist `common.operator_allow_out`; if compute nodes or control-plane services use public IPs, add those addresses as `IP/32` or CIDRs to the denylist. See [platform global egress policy](./network-policy.md#platform-global-egress-policy).
+
 ::: details Optional: Enable observability on already-running compute nodes (zero impact on existing sandboxes)
 If a compute node is already running and you want to add the observability Collector later without re-running `install-compute.sh`, run the standalone script as root (for air-gapped nodes or hosts without direct GitHub access — even with `MIRROR=cn`, the script still fetches `otelcol-contrib` from `github.com` — pre-stage the binary and pass `CUBE_OTELCOL_BIN=/tmp/otelcol-contrib`; **do not place it directly at `/usr/local/bin/otelcol-contrib`**, which is the install target path):
 
@@ -774,6 +776,10 @@ curl -fsS http://127.0.0.1:9998/v1/metrics/resource | head -n 20
 # Inspect recent logs to confirm there are no export errors (connection refused, 401/403, bad path)
 sudo journalctl -u cube-sandbox-otelcol.service -n 50 --no-pager
 ```
+
+6. **Review the global denylist and allowlist**:
+
+New compute nodes enable the global denylist by default. Before scheduling, run `sudo cubevsmapdump --map global_egress` on each new node and review `common.global_egress_policy` and `common.operator_allow_out` in `Cubelet/dynamicconf/conf.yaml`. Put denied-range services on the allowlist as a CIDR, `IP/32`, or `IP+protocol+port`. Add public IPs of compute nodes or control-plane services to the denylist as `IP/32` or CIDRs.
 
 ### 4.3 Cross-Plane Registration & Connectivity Checks
 
@@ -1081,8 +1087,8 @@ Complete these six checks before upgrading:
    - Import the new `one-click` tarball in the WebUI Component Warehouse so old and new versions of `cube-shim`, `cube-image`, `cube-agent`, and `cube-kernel-scf` coexist without breaking existing templates or snapshots.
 5. **Plan host kernel changes (only if upgrading the host kernel)**:
    - If you also upgrade the host kernel (including PVM host kernels), bind nodes with the same CPU to a shared machine type via `cubeopscli machine-type` beforehand so minor kernel version differences do not block cross-node snapshot restore.
-6. **Review node-local `global_egress_policy` and `operator_allow_out` when upgrading from `v0.9.0` or earlier**:
-   - The compute-node `--mode=upgrade` script preserves node-local `conf.yaml` network settings, including `common.dns_learn_server_ip_check_enabled` (missing key staged as `false`). After upgrade the node keeps the previous DNS learning path until an operator sets that key to `true`. See [platform global egress policy](./network-policy.md#platform-global-egress-policy) and [Upgrading from v0.9.0 and earlier](./network-policy.md#upgrade-from-v0-9-0).
+6. **Review the node-local global denylist `global_egress_policy` and global allowlist `operator_allow_out` when upgrading from `v0.9.0` or earlier**:
+   - The compute-node `--mode=upgrade` script preserves node-local `conf.yaml` network settings, including `common.dns_learn_server_ip_check_enabled` (missing key staged as `false`). After upgrade the node keeps the previous DNS learning path until an operator sets that key to `true`. Newly added compute nodes enable the global denylist by default. To let sandboxes reach a service inside a denied range, add that service's CIDR, single IP as `IP/32`, or `IP+protocol+port` to the global allowlist. If compute nodes or control-plane services use public IPs, add those addresses as `IP/32` or CIDRs to the denylist. See [platform global egress policy](./network-policy.md#platform-global-egress-policy) and [Upgrading from v0.9.0 and earlier](./network-policy.md#upgrade-from-v0-9-0).
 
 <a id="option-a-in-cluster-blue-green"></a>
 

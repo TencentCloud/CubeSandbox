@@ -203,7 +203,7 @@ var businessMapDumpOrder = []string{
 	MapNameEgressSessions,
 	MapNameIngressSessions,
 	mapNameSNATIPList,
-	MapNameGlobalDenyOut,
+	MapNameGlobalEgress,
 	MapNameDNSLearnIPChk,
 	MapNameAllowOutV3,
 	MapNameDenyOut,
@@ -221,7 +221,7 @@ var businessMapDumpers = map[string]businessMapDumper{
 	MapNameEgressSessions:       dumpEgressSessions,
 	MapNameIngressSessions:      dumpIngressSessions,
 	mapNameSNATIPList:           dumpSNATIPList,
-	MapNameGlobalDenyOut:        dumpGlobalDenyOut,
+	MapNameGlobalEgress:         dumpGlobalEgress,
 	MapNameDNSLearnIPChk:        dumpDNSLearnIPChkMap,
 	MapNameAllowOutV3:           dumpAllowOutV3,
 	MapNameDenyOut:              dumpDenyOut,
@@ -583,14 +583,45 @@ func dumpDNSLearnIPChkMap(_ DumpOptions, _ uint64) (any, error) {
 	return dumpDNSLearnIPChk()
 }
 
-func dumpGlobalDenyOut(_ DumpOptions, _ uint64) (any, error) {
-	m, err := loadPinnedMap(MapNameGlobalDenyOut)
+type GlobalEgressEntryDump struct {
+	Target string `json:"target"`
+	Action string `json:"action"`
+}
+
+func dumpGlobalEgress(_ DumpOptions, _ uint64) (any, error) {
+	m, err := loadPinnedMap(MapNameGlobalEgress)
 	if err != nil {
 		return nil, err
 	}
 	defer m.Close()
 
-	return dumpGlobalDenyMapEntries(m)
+	return dumpGlobalEgressMapEntries(m)
+}
+
+func dumpGlobalEgressMapEntries(m *ebpf.Map) ([]GlobalEgressEntryDump, error) {
+	entries := make([]GlobalEgressEntryDump, 0)
+	var key lpmKeyV3
+	var action uint32
+	iter := m.Iterate()
+	for iter.Next(&key, &action) {
+		target := dumpLPMCIDRV3(key)
+		if key.Prefixlen == l3PortRowPrefixlen {
+			rule := portRule{port: ntohsPort(key.Port), proto: key.Proto}
+			target = uint32ToIP(key.IP).String() + ":" + rule.String()
+		}
+		entry := GlobalEgressEntryDump{Target: target, Action: "deny"}
+		if action == globalEgressSkip {
+			entry.Action = "skip"
+		}
+		entries = append(entries, entry)
+	}
+	if err := iter.Err(); err != nil {
+		return nil, wrapIterErr(err, MapNameGlobalEgress)
+	}
+	slices.SortFunc(entries, func(a, b GlobalEgressEntryDump) int {
+		return strings.Compare(a.Target, b.Target)
+	})
+	return entries, nil
 }
 
 func dumpDenyOut(opts DumpOptions, _ uint64) (any, error) {

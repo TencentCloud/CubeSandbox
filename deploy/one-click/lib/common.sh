@@ -838,7 +838,8 @@ apply_one_click_ops_ratio_intent() {
 stage_cubelet_config() {
   local mode="$1" prefix="$2" package="$3" config="Cubelet/dynamicconf/conf.yaml"
   local args=("--staged=${package}/${config}")
-  if [[ "${mode}" == "upgrade" && -f "${prefix}/${config}" ]]; then
+  # A missing installed file must fail staging, not silently enable fresh defaults.
+  if [[ "${mode}" == "upgrade" ]]; then
     args+=("--installed=${prefix}/${config}")
   fi
   chmod +x "${package}/Cubelet/bin/cubecli" 2>/dev/null || true

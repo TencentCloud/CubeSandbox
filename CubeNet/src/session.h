@@ -171,23 +171,28 @@ enum flow_verdict {
 /**
  * global_egress_denied - platform-level per-packet egress deny check
  * @daddr: destination IP address in network byte order
+ * @dport: destination port in network byte order (zero for ICMP)
+ * @protocol: IPPROTO_* of the flow
  *
- * Check global_deny_out on every outbound flow packet, even for an
- * established session. A match rejects the packet before sandbox policy
- * (including operator_allow_out, sandbox allow_out, and L7).
+ * Recheck even established flows. Only a miss or explicit SKIP defers
+ * to sandbox policy; neither grants access nor bypasses L7.
  */
-static __always_inline bool global_egress_denied(__u32 daddr)
+static __always_inline bool global_egress_denied(__u32 daddr, __u16 dport,
+						__u8 protocol)
 {
-	struct lpm_key deny_key = {
-		.prefixlen = 32,
+	struct lpm_key_v3 key = {
+		.prefixlen = L3_PORT_ROW_PREFIXLEN,
 		.ip = daddr,
+		.port = dport,
+		.proto = protocol,
 	};
+	__u32 *action = bpf_map_lookup_elem(&global_egress, &key);
 
-	return bpf_map_lookup_elem(&global_deny_out, &deny_key) != NULL;
+	return action && *action != GLOBAL_EGRESS_ACTION_SKIP;
 }
 
 /**
- * classify_egress_flow - sandbox policy decision on a global miss
+ * classify_egress_flow - sandbox policy decision on a global miss or SKIP
  * @ifindex:  TAP ifindex of the originating MVM (policy key)
  * @daddr:    destination IP address in network byte order
  * @dport:    destination port in network byte order (0 for port-agnostic)

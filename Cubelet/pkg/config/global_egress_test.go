@@ -72,7 +72,7 @@ func TestResolveGlobalEgressPolicyExplicitOnly(t *testing.T) {
 		t.Fatal("expected oversized deny_out to fail")
 	}
 
-	// Packaged Cubelet/dynamicconf/conf.yaml ships with deny_enabled=false and 14 valid RFC 6890 CIDRs.
+	// Only the packaged fresh-install config enables the 14 CIDRs by default.
 	data, err := os.ReadFile(filepath.Join("..", "..", "dynamicconf", "conf.yaml"))
 	if err != nil {
 		t.Fatalf("read packaged conf.yaml: %v", err)
@@ -85,8 +85,8 @@ func TestResolveGlobalEgressPolicyExplicitOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveGlobalEgressPolicy(packaged): %v", err)
 	}
-	if got.DenyEnabled || len(got.Spec.DenyOut) != 14 {
-		t.Fatalf("packaged conf.yaml: want deny_enabled=false and 14 CIDRs, got %+v", got)
+	if !got.DenyEnabled || len(got.Spec.DenyOut) != 14 {
+		t.Fatalf("packaged conf.yaml: want deny_enabled=true and 14 CIDRs, got %+v", got)
 	}
 }
 
@@ -100,13 +100,17 @@ func TestGlobalEgressPolicyHotReload(t *testing.T) {
 
 	l := &listener{}
 	l.OnEvent(&Config{Common: &CommonConf{
+		DefaultDNSServers: []string{"10.0.0.53"},
+		OperatorAllowOut:  []string{"10.0.0.2/32:443:TCP"},
 		GlobalEgressPolicy: &GlobalEgressPolicyConf{
 			DenyEnabled: true,
 			DenyOut:     []string{"10.0.0.0/8"},
 		},
 	}})
 	got := GetGlobalEgressPolicy()
-	if !got.DenyEnabled || !slices.Equal(got.Spec.DenyOut, []string{"10.0.0.0/8"}) {
+	if !got.DenyEnabled || !slices.Equal(got.Spec.DenyOut, []string{"10.0.0.0/8"}) ||
+		!slices.Equal(got.DefaultDNSServers, []string{"10.0.0.53"}) ||
+		!slices.Equal(got.OperatorAllowOut, []string{"10.0.0.2:443:tcp"}) || !slices.Equal(GetOperatorAllowOut(), got.OperatorAllowOut) {
 		t.Fatalf("expected hot-reloaded policy, got %+v", got)
 	}
 
@@ -118,7 +122,8 @@ func TestGlobalEgressPolicyHotReload(t *testing.T) {
 		},
 	}})
 	got = GetGlobalEgressPolicy()
-	if !got.DenyEnabled || !slices.Equal(got.Spec.DenyOut, []string{"10.0.0.0/8"}) {
+	if !got.DenyEnabled || !slices.Equal(got.Spec.DenyOut, []string{"10.0.0.0/8"}) ||
+		len(got.DefaultDNSServers) != 1 || len(got.OperatorAllowOut) != 1 {
 		t.Fatalf("invalid reload must preserve last valid policy, got %+v", got)
 	}
 
@@ -126,7 +131,8 @@ func TestGlobalEgressPolicyHotReload(t *testing.T) {
 		GlobalEgressPolicy: &GlobalEgressPolicyConf{DenyEnabled: true, DenyOut: []string{"192.0.2.0/24"}},
 	}})
 	got = GetGlobalEgressPolicy()
-	if !got.DenyEnabled || !slices.Equal(got.Spec.DenyOut, []string{"192.0.2.0/24"}) {
+	if !got.DenyEnabled || !slices.Equal(got.Spec.DenyOut, []string{"192.0.2.0/24"}) ||
+		len(got.DefaultDNSServers) != 0 || len(got.OperatorAllowOut) != 0 || len(GetOperatorAllowOut()) != 0 {
 		t.Fatalf("corrected policy was not applied: %+v", got)
 	}
 

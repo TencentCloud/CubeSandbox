@@ -365,19 +365,27 @@ After a control-node installation, open the dashboard at:
 http://<target-host>:12088
 ```
 
-### Platform global egress policy
+### Platform global egress denylist and allowlist
 
+New node deployments of this release enable the global denylist by default.
 Edit `common.global_egress_policy` only in `Cubelet/dynamicconf/conf.yaml` on
 each compute node. Neither `install.sh` nor `install-compute.sh` accepts a
 denylist override. `--mode=install` resets `Cubelet/dynamicconf/conf.yaml` to
-the packaged defaults (`deny_enabled: false`, 14 prefilled IPv4 CIDRs).
-`--mode=upgrade` preserves existing `common.global_egress_policy`,
-`common.default_dns_servers`, `common.operator_allow_out`,
-`common.dns_learn_server_ip_check_enabled` (a missing DNS-learn key is written
-as `false`), and node-local `host` settings (`scheduler_label`, `quota`, and
-`gc`). Other missing fields use the package default. An omitted, `null` or empty `deny_out`
-in an existing policy denies nothing. Set `deny_enabled: false` to disable
-enforcement without losing the list.
+the packaged defaults (`deny_enabled: true`, 14 IPv4 CIDRs).
+With an existing file, `--mode=upgrade` preserves the entire `common.global_egress_policy`
+block without filling in missing fields. An absent or `null` block stays disabled
+with no list. An omitted, `null` or empty `deny_out` denies nothing. Set
+`deny_enabled: false` to disable enforcement without losing the list.
+Upgrades also preserve `common.default_dns_servers`, the global allowlist
+`common.operator_allow_out`, `common.dns_learn_server_ip_check_enabled` (a
+missing DNS-learn key is written as `false`) and node-local `host` settings
+(`scheduler_label`, `quota`, and `gc`).
+
+To let sandboxes reach a service inside a denied range, add that service's
+CIDR, single IP as `IP/32`, or `IP+protocol+port` to the global allowlist
+`common.operator_allow_out`. If compute nodes or control-plane services use
+public IPs, add those public IPs as `IP/32` or CIDRs to the denylist. The 14
+prefilled CIDRs do not include ordinary public addresses.
 
 Use `--mode=upgrade` on both single-host and compute-only upgrades. Before
 replacing `Cubelet/dynamicconf/conf.yaml`, the installer saves it under
@@ -385,19 +393,19 @@ replacing `Cubelet/dynamicconf/conf.yaml`, the installer saves it under
 Before stopping services, the new bundle's `cubecli` validates the staged
 `common.global_egress_policy`, `common.operator_allow_out`, and
 `common.dns_learn_server_ip_check_enabled` (including inherited settings);
-invalid settings stop the upgrade.
+invalid settings or a missing installed `conf.yaml` stop the upgrade.
 
-Check that `deny_out` covers sandbox hosts, cloud metadata, and control plane
-services while excluding required resolver/shared service IPs.
-Set `deny_enabled: true` on one node at a time. If enforcement is required
-from the first workload, verify `sudo cubevsmapdump --map global_deny_out`
-before allowing scheduling on a new node.
-Cubelet hot-reloads `common.global_egress_policy` and
-`common.dns_learn_server_ip_check_enabled` in `Cubelet/dynamicconf/conf.yaml`
-automatically (no restart required). Fresh installs default the DNS-learn
-check to `true`. Restart Cubelet to load changes to `common.operator_allow_out`.
-New sandboxes use the new list; existing sandboxes retain their grants until
-their network policy is updated or reinstalled.
+Before scheduling workloads, verify `sudo cubevsmapdump --map global_egress`.
+Check host, metadata and control-plane protection. If denies were already on,
+review overlaps: more specific global-allowlist and explicit node IPv4 DNS
+(TCP/UDP 53) exceptions now defer to sandbox policy, including L7. Rolling back
+to the deny-only version restores deny precedence and may interrupt access.
+
+Cubelet hot-reloads global policy, the global allowlist and node DNS from one
+snapshot. Map changes are not atomic and affect the next outgoing packet
+once applied. Existing sandbox grants change only on policy update or
+recreation; updates reuse the saved resolver. The DNS learning check also
+hot-reloads and defaults to `true` on fresh installs.
 
 See [global egress policy](../../docs/guide/network-policy.md#platform-global-egress-policy) for DNS-learn semantics, a complete `Cubelet/dynamicconf/conf.yaml` example, and rollback instructions. Before upgrading from `v0.9.0` or earlier, review [DNS in existing sandboxes and HostPort reconnection after idle expiry](../../docs/guide/network-policy.md#upgrade-compatibility).
 

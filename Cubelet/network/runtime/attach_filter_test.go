@@ -10,6 +10,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 )
 
 func TestRecoveredFiltersAttachInBackgroundOnce(t *testing.T) {
@@ -30,13 +32,41 @@ func TestRecoveredFiltersAttachInBackgroundOnce(t *testing.T) {
 		t.Fatalf("recovered ifindexes = %v", ifindexes)
 	}
 
+	controller.initialGlobalEgressSynced = true
 	controller.attachRecoveredFilters(ifindexes)
+	if cubevsAdapter.legacyDenyUnpins != 1 {
+		t.Fatal("successful recovery did not retire the legacy pin")
+	}
 	if got := cubevsAdapter.attachFilterCount(); got != 1 {
 		t.Fatalf("AttachFilter after background = %d, want 1", got)
 	}
 	controller.attachRecoveredFilters(ifindexes)
 	if got := cubevsAdapter.attachFilterCount(); got != 1 {
 		t.Fatalf("second background pass AttachFilter = %d, want 1", got)
+	}
+}
+
+func TestLegacyDenyPinRequiresSuccessfulSyncAndAttachments(t *testing.T) {
+	c, fake := newGlobalEgressController(t)
+	fake.syncGlobalPolicyErr = errors.New("initial sync failed")
+	if err := c.syncInitialGlobalEgressPolicy(cubeletconfig.ResolvedGlobalEgressPolicy{}); err != nil {
+		t.Fatal(err)
+	}
+	c.startAsyncAttachFilters()
+	c.attachRecoveredFilters([]int{8})
+	fake.syncGlobalPolicyErr = nil
+	if err := c.syncInitialGlobalEgressPolicy(cubeletconfig.ResolvedGlobalEgressPolicy{}); err != nil {
+		t.Fatal(err)
+	}
+	fake.attachFilterErr = errors.New("attach failed")
+	c.attachRecoveredFilters([]int{8, 9})
+	if fake.legacyDenyUnpins != 0 {
+		t.Fatal("retired legacy pin after incomplete migration")
+	}
+
+	c.startAsyncAttachFilters()
+	if fake.legacyDenyUnpins != 1 {
+		t.Fatal("successful startup without TAPs should retire the legacy pin")
 	}
 }
 

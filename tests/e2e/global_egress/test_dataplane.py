@@ -1,11 +1,11 @@
 # Copyright (c) 2026 Tencent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Live dataplane E2E tests for the node-local global egress denylist.
+"""Live dataplane E2E tests for node-local global egress policy.
 
 Exercises the complete stack end-to-end:
 Cubelet dynamicconf/conf.yaml hot-reload ->
-CubeVS eBPF global_deny_out -> real sandbox traffic.
+CubeVS eBPF global_egress -> real sandbox traffic.
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-import yaml
 
 pytestmark = [pytest.mark.e2e, pytest.mark.global_egress]
 
@@ -117,9 +116,12 @@ def _local_tcp_listener():
 
 @pytest.fixture
 def apply_policy(local_policy):
-    """Apply node-local global_egress_policy directly via Cubelet dynamicconf/conf.yaml."""
-    def apply(*, deny=(), deny_enabled: bool = True):
-        local_policy.apply({"deny_enabled": deny_enabled, "deny_out": list(deny)})
+    """Publish the global policy and any node grants in one revision."""
+    def apply(*, deny=(), deny_enabled: bool = True, **fields):
+        local_policy.apply(
+            global_egress_policy={"deny_enabled": deny_enabled, "deny_out": list(deny)},
+            **fields,
+        )
 
     return apply
 
@@ -150,12 +152,12 @@ def test_global_deny_overrides_sandbox_allow_and_respects_deny_enabled(
             network={"deny_out": ["0.0.0.0/0"]},
         )
 
-        # global_deny_out blocks even when sandbox allow_out explicitly grants the target.
+        # A global deny blocks even when sandbox allow_out explicitly grants the target.
         _assert_tcp_blocked(sb_allow, node_ip, port_a, e2e_config.probe_timeout)
         _assert_tcp_blocked(sb_allow, node_ip, port_b, e2e_config.probe_timeout)
         _assert_tcp_blocked(sb_deny, node_ip, port_a, e2e_config.probe_timeout)
 
-        # Turning deny_enabled=false disables global_deny_out while keeping sandbox policy active.
+        # Turning deny_enabled=false empties global_egress while keeping sandbox policy active.
         apply_policy(deny=deny, deny_enabled=False)
         _assert_tcp_ok(sb_allow, node_ip, port_a, e2e_config.probe_timeout)
         _assert_tcp_ok(sb_allow, node_ip, port_b, e2e_config.probe_timeout)
@@ -183,14 +185,14 @@ def test_global_deny_cleared_on_running_sandbox(
             network={"allow_out": [f"{node_ip}:{port}:tcp"]},
         )
         _assert_tcp_blocked(sb, node_ip, port, e2e_config.probe_timeout)
-        local_policy.apply(policy)
+        local_policy.apply(global_egress_policy=policy)
         _assert_tcp_ok(sb, node_ip, port, e2e_config.probe_timeout)
 
 
 def test_invalid_reload_preserves_last_valid_policy(
     local_policy, apply_policy, sandboxes, node_ip
 ) -> None:
-    from local_config import _active_deny
+    from local_config import _active_global_egress
 
     with _local_tcp_listener() as port:
         apply_policy()
@@ -198,16 +200,19 @@ def test_invalid_reload_preserves_last_valid_policy(
         _assert_tcp_ok(sb, node_ip, port)
         deny = f"{node_ip}/32"
         apply_policy(deny=[deny])
-        local_policy.set_field("global_egress_policy", {
-            "deny_enabled": True, "deny_out": ["not-a-cidr"],
-        })
+        before = _active_global_egress()
+        local_policy.set_fields(
+            global_egress_policy={"deny_enabled": True, "deny_out": ["not-a-cidr"]},
+            operator_allow_out=[f"{node_ip}:{port}:tcp"],
+            default_dns_servers=[],
+        )
         # A single matching read could precede reload. Observe a full file check.
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
-            assert _active_deny() == {deny}
+            assert _active_global_egress() == before
             time.sleep(0.5)
         _assert_tcp_blocked(sb, node_ip, port)
-        apply_policy()
+        apply_policy(operator_allow_out=[])
         _assert_tcp_ok(sb, node_ip, port)
 
 
@@ -224,64 +229,65 @@ def test_static_ip_update_grants_ninth_port(apply_policy, sandboxes, node_ip) ->
         _assert_tcp_ok(sb, node_ip, port)
 
 
-@pytest.mark.skipif(
-    not os.environ.get("GLOBAL_EGRESS_RESTART_HOOK"),
-    reason="requires an isolated node and a Cubelet restart/readiness hook",
-)
-def test_operator_grants_on_restart_update_and_l7(
+def test_operator_cidr_longest_prefix_and_deny_tie(apply_policy, sandboxes, node_ip) -> None:
+    host = f"{node_ip}/32"
+    subnet = str(ipaddress.IPv4Network(f"{node_ip}/24", strict=False))
+    with _local_tcp_listener() as port:
+        apply_policy(deny=[subnet], operator_allow_out=[host])
+        sb = sandboxes.create(allow_internet_access=False)
+        _assert_tcp_ok(sb, node_ip, port)
+        apply_policy(deny=[host])
+        _assert_tcp_blocked(sb, node_ip, port)
+        apply_policy(deny=[host], operator_allow_out=[subnet])
+        _assert_tcp_blocked(sb, node_ip, port)
+        apply_policy()
+        _assert_tcp_ok(sb, node_ip, port)
+
+
+def test_operator_grants_on_hot_reload_update_and_l7(
     local_policy, apply_policy, sandboxes, node_ip
 ) -> None:
     from cubesandbox import Action, Match, Rule
 
-    def restart():
-        subprocess.run([os.environ["GLOBAL_EGRESS_RESTART_HOOK"]], check=True, timeout=120)
-
-    baseline = local_policy.snapshot()
     with _local_tcp_listener() as port, _local_tcp_listener() as other:
-        try:
-            apply_policy()
-            local_policy.set_field("operator_allow_out", [f"{node_ip}/32"])
-            restart()
-            existing = sandboxes.create(allow_internet_access=False, timeout=600)
-            _assert_tcp_ok(existing, node_ip, port)
-            _assert_tcp_ok(existing, node_ip, other)
+        host = f"{node_ip}/32"
+        apply_policy(operator_allow_out=[host])
+        existing = sandboxes.create(allow_internet_access=False)
+        _assert_tcp_ok(existing, node_ip, other)
 
-            local_policy.set_field("operator_allow_out", [f"{node_ip}:{port}:tcp"])
-            restart()
-            # Recovery retains the old CIDR. Only a policy install uses the new list.
-            _assert_tcp_ok(existing, node_ip, other)
-            fresh = sandboxes.create(allow_internet_access=False)
-            _assert_tcp_ok(fresh, node_ip, port)
-            _assert_tcp_blocked(fresh, node_ip, other)
-            existing.update_network({"allow_internet_access": False, "deny_out": ["0.0.0.0/0"]})
-            _assert_tcp_ok(existing, node_ip, port)
-            _assert_tcp_blocked(existing, node_ip, other)
+        # Narrow only the node grant. Existing sandbox rows stay until a policy install.
+        local_policy.apply(operator_allow_out=[f"{host}:{port}:tcp"])
+        _assert_tcp_ok(existing, node_ip, other)
+        fresh = sandboxes.create(allow_internet_access=False)
+        _assert_tcp_ok(fresh, node_ip, port)
+        _assert_tcp_blocked(fresh, node_ip, other)
+        # The /56 skips a /32 deny for one port; the old CIDR cannot bypass it.
+        apply_policy(deny=[host])
+        _assert_tcp_ok(existing, node_ip, port)
+        _assert_tcp_blocked(existing, node_ip, other)
+        apply_policy()
+        _assert_tcp_ok(existing, node_ip, other)
+        existing.update_network({"allow_internet_access": False, "deny_out": ["0.0.0.0/0"]})
+        _assert_tcp_ok(existing, node_ip, port)
+        _assert_tcp_blocked(existing, node_ip, other)
 
-            apply_policy(deny=[f"{node_ip}/32"])
-            _assert_tcp_blocked(existing, node_ip, port)
-            apply_policy()
-            request = f"""python3 - <<'PY'
+        apply_policy(deny=[host])
+        request = f"""python3 - <<'PY'
 import http.client
 c = http.client.HTTPConnection("{node_ip}", {port}, timeout=5)
 c.request("GET", "/")
 print(c.getresponse().status)
 PY"""
-            assert _run_cmd(existing, request) == "200"
-            existing.update_network({
-                "allow_internet_access": False,
-                "rules": [Rule(
-                    name="reject",
-                    match=Match(host=node_ip, port=port, scheme="http"),
-                    action=Action(allow=False),
-                )],
-            })
-            assert _run_cmd(existing, request) == "403"
-        finally:
-            local_policy.write_bytes_atomic(baseline)
-            restart()
-            local_policy.wait_for_policy(
-                yaml.safe_load(baseline)["common"].get("global_egress_policy")
-            )
+        assert _run_cmd(existing, request) == "200"
+        existing.update_network({
+            "allow_internet_access": False,
+            "rules": [Rule(
+                name="reject",
+                match=Match(host=node_ip, port=port, scheme="http"),
+                action=Action(allow=False),
+            )],
+        })
+        assert _run_cmd(existing, request) == "403"
 
 
 def test_udp_and_tcp_blocked_by_global_deny(apply_policy, sandboxes, node_ip):
@@ -310,6 +316,10 @@ PY"""
         _assert_tcp_blocked(sb, node_ip, port)
         assert _run_cmd(sb, udp) == "timeout"
 
+        apply_policy(deny=deny, operator_allow_out=[f"{node_ip}:{port}:udp"])
+        assert _run_cmd(sb, udp) == "egress"
+        _assert_tcp_blocked(sb, node_ip, port)
+
         apply_policy(deny=[])
         _assert_tcp_ok(sb, node_ip, port)
         assert _run_cmd(sb, udp) == "egress"
@@ -325,7 +335,7 @@ def test_icmp_echo_blocked_by_global_deny(apply_policy, sandboxes, node_ip):
     assert _run_cmd(sb, ping) == "0"
     apply_policy(deny=[f"{node_ip}/32"])
     assert _run_cmd(sb, ping) == "1"
-    apply_policy(deny=[])
+    apply_policy(deny=[f"{node_ip}/32"], operator_allow_out=[f"{node_ip}:icmp"])
     assert _run_cmd(sb, ping) == "0"
 
 
@@ -417,11 +427,11 @@ def _resolve(sb, servers, *, phase: str, blocked: bool = False) -> str:
 
 @pytest.fixture
 def default_dns(apply_policy, sandboxes):
-    """Clear global_deny_out and verify the template's baseline resolver."""
+    """Clear global denies and verify the template's baseline resolver."""
     apply_policy()
     control = sandboxes.create(allow_internet_access=True)
     servers = _resolvers(control)
-    _resolve(control, servers, phase="internet-enabled baseline with global_deny_out cleared")
+    _resolve(control, servers, phase="internet-enabled baseline with global denies cleared")
     return servers
 
 
@@ -546,18 +556,28 @@ def test_offline_default_dns_gated_by_domain_rules_and_learning(
     _assert_tcp_blocked(sb, learned, 443)
 
 
-def test_global_deny_overrides_default_dns(default_dns, apply_policy, sandboxes):
-    apply_policy()
+def test_default_dns_skip_tracks_node_config_and_requires_domain_rule(
+    default_dns, local_policy, apply_policy, sandboxes
+) -> None:
+    resolver = default_dns[0]
+    apply_policy(deny=[f"{resolver}/32"])
     sb = sandboxes.create(allow_internet_access=False, network={"allow_out": ["dns.google"]})
-    servers = _resolvers(sb)
-    assert servers == default_dns
-    _resolve(sb, servers, phase="platform DNS reachable before applying global deny")
-    deny_dns = [f"{ip}/32" for ip in servers]
-    apply_policy(deny=deny_dns)
-    _resolve(sb, servers, phase="globally denied platform DNS", blocked=True)
-    apply_policy(deny=[])
-    learned = _resolve(sb, servers, phase="platform DNS restored after clearing global deny")
-    _assert_tcp_ok(sb, learned, 443)
+    assert _resolvers(sb) == default_dns
+    assert _udp_dns(sb, resolver) == "resolved"
+    _assert_tcp_ok(sb, resolver, 53)
+
+    # The recorded sandbox grant remains, but its global skip disappears immediately.
+    local_policy.apply(default_dns_servers=[])
+    assert _udp_dns(sb, resolver) == "timeout"
+    _assert_tcp_blocked(sb, resolver, 53)
+    local_policy.apply(default_dns_servers=default_dns)
+    assert _udp_dns(sb, resolver) == "resolved"
+    _assert_tcp_ok(sb, resolver, 53)
+
+    # The node skip alone must not grant an offline sandbox DNS access.
+    sb.update_network({"allow_internet_access": False})
+    assert _udp_dns(sb, resolver) == "timeout"
+    _assert_tcp_blocked(sb, resolver, 53)
 
 
 @pytest.fixture
@@ -602,14 +622,18 @@ def test_pre_upgrade_dns_survives_network_replacement(apply_policy, sandboxes) -
     _assert_dns_survives_domain_replacement(sb, _resolvers(sb)[0])
 
 
-def test_global_deny_overrides_custom_dns(apply_policy, custom_dns) -> None:
+def test_custom_dns_never_creates_global_skip(apply_policy, custom_dns, local_policy) -> None:
     sb, resolver = custom_dns
-    apply_policy()
+    # Isolate the tenant resolver even if the node originally listed the same IP.
+    apply_policy(default_dns_servers=[])
     assert _udp_dns(sb, resolver) == "resolved"
     _assert_tcp_ok(sb, resolver, 53)
     apply_policy(deny=[f"{resolver}/32"])
     assert _udp_dns(sb, resolver) == "timeout"
     _assert_tcp_blocked(sb, resolver, 53)
+    local_policy.apply(default_dns_servers=[resolver])
+    assert _udp_dns(sb, resolver) == "resolved"
+    _assert_tcp_ok(sb, resolver, 53)
 
 
 def test_eight_static_ports_coexist_with_explicit_dns(apply_policy, custom_dns) -> None:

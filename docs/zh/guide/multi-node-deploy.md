@@ -31,7 +31,7 @@
 ```
 
 - **控制节点**运行完整技术栈：编排调度（CubeMaster）、节点管理（CubeOps）、API 网关（cube-api）、代理（CubeProxy + CoreDNS）、数据库（MySQL + Redis）、内置 MinIO S3 存储（供 volume 使用），同时自身也作为计算节点。
-- 每个**计算节点**上的 `Cubelet` 向 `CubeOps` 注册并接收 `CubeMaster` 的调度请求。它从本机 `Cubelet/dynamicconf/conf.yaml` 热加载[全局出网黑名单](./network-policy.md#平台全局出网策略)（`common.global_egress_policy`）和 `common.dns_learn_server_ip_check_enabled`，仅在启动时读取 `common.operator_allow_out`。`CubeEgress` 处理需要 L7 代理的流量。
+- 每个**计算节点**上的 `Cubelet` 向 `CubeOps` 注册并接收 `CubeMaster` 的调度请求。它从本机 `Cubelet/dynamicconf/conf.yaml` 热加载[全局出网策略](./network-policy.md#平台全局出网策略)（全局黑名单 `common.global_egress_policy`、全局白名单 `common.operator_allow_out`、`common.default_dns_servers`）和 `common.dns_learn_server_ip_check_enabled`。新节点部署默认开启全局黑名单。沙箱要访问黑名单网段内的服务时，把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写入全局白名单。计算节点或管控服务使用公网 IP 时，把这些地址写成 `IP/32` 或网段加入黑名单。`CubeEgress` 处理需要 L7 代理的流量。
 
 ## 前置条件
 
@@ -115,7 +115,7 @@ ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR=<控制节点IP>:3010
 
 同时设置时，`ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR` 优先级高于 `ONE_CLICK_CONTROL_PLANE_IP`。
 
-**开启全局黑名单前核对沙箱 DNS。** 当沙箱策略包含域名或 L7 域名规则时，Cubelet 会自动将每个生效 IPv4 解析器的 `<ip>:53:udp` 和 `<ip>:53:tcp` 加入沙箱级 `allow_out_v3`。如需自定义本节点的默认解析器，请编辑 `Cubelet/dynamicconf/conf.yaml` 中的 `common.default_dns_servers` 并重启 Cubelet。若开启 `common.global_egress_policy.deny_enabled: true`，请确保 `common.global_egress_policy.deny_out` 不覆盖节点必需访问的 DNS 服务器。
+**核对各节点沙箱 DNS。** 全新安装默认开启全局拒绝。`common.default_dns_servers` 显式配置的 IPv4 地址自动获得全局 TCP/UDP 53 例外，调用方指定的 DNS 不会。仅有域名或 L7 域名规则时，沙箱才自动放行实际使用的解析器。修改节点默认值不会改写存量解析器，详见[更换平台 DNS](./network-policy.md#更换平台-dns)。
 
 ## 第三步：安装
 
@@ -152,7 +152,7 @@ sudo ./smoke.sh
 cubeopscli node list --json
 ```
 
-确认所有预期节点均已列出，`ReportedReady` 和 `Healthy` 都为 `true`。同时在各新计算节点核对本地 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy`，并在新节点的沙箱内检查 `/etc/resolv.conf` 且实际解析业务域名。
+确认所有预期节点均已列出，`ReportedReady` 和 `Healthy` 都为 `true`。同时在各新计算节点核对本地 `Cubelet/dynamicconf/conf.yaml` 中的全局黑名单 `common.global_egress_policy` 和全局白名单 `common.operator_allow_out`。新节点默认开启黑名单；黑名单网段内需要访问的服务按网段、`IP/32` 或 `IP+协议+端口` 写入白名单，公网 IP 的计算节点或管控服务按 `IP/32` 或网段加入黑名单。并在新节点的沙箱内检查 `/etc/resolv.conf` 且实际解析业务域名。
 
 ## 配置 CubeMaster 调度评分
 

@@ -57,6 +57,9 @@ func TestStageConfig(t *testing.T) {
 		{"null installed host", "host: null\n", false},
 		{"inline policy", inline, false},
 		{"block policy", block, false},
+		{"disabled policy", "common:\n  global_egress_policy: {deny_enabled: false, deny_out: [10.0.0.0/8]}", false},
+		{"omitted switch", "common:\n  global_egress_policy: {deny_out: [10.0.0.0/8]}", false},
+		{"empty policy", "common:\n  global_egress_policy: {}", false},
 		{"omitted list", "common:\n  global_egress_policy: {deny_enabled: true}", false},
 		{"null list", "common:\n  global_egress_policy: {deny_enabled: true, deny_out: null}", false},
 		{"empty list", "common:\n  global_egress_policy: {deny_enabled: true, deny_out: []}", false},
@@ -113,6 +116,15 @@ func TestStageConfig(t *testing.T) {
 					if actual, ok := after.Common[key]; !ok || !reflect.DeepEqual(actual, want) {
 						t.Fatalf("changed installed %s: got %#v, want %#v", key, actual, want)
 					}
+				} else if key == "global_egress_policy" {
+					if installed == nil {
+						p := got.Common.GlobalEgressPolicy
+						if p == nil || !p.DenyEnabled || len(p.DenyOut) != 14 {
+							t.Fatalf("fresh stage lost packaged global egress defaults: %+v", p)
+						}
+					} else if _, ok := after.Common[key]; ok {
+						t.Fatal("upgrade introduced global_egress_policy")
+					}
 				} else if key == "dns_learn_server_ip_check_enabled" {
 					if tc.installed == "" && !got.Common.DNSLearnServerIPCheckEnabled {
 						t.Fatal("fresh stage lost packaged dns_learn_server_ip_check_enabled")
@@ -127,7 +139,7 @@ func TestStageConfig(t *testing.T) {
 			got.Common.DefaultDNSServers = defaults.Common.DefaultDNSServers
 			got.Common.OperatorAllowOut = defaults.Common.OperatorAllowOut
 			got.Common.DNSLearnServerIPCheckEnabled = defaults.Common.DNSLearnServerIPCheckEnabled
-			if !reflect.DeepEqual(got, defaults) || !bytes.Contains(data, []byte("# Node-local global egress")) {
+			if !reflect.DeepEqual(got, defaults) || !bytes.Contains(data, []byte("# Global allowlist")) {
 				t.Fatal("lost packaged siblings or comments")
 			}
 		})

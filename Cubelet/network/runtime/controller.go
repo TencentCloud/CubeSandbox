@@ -94,10 +94,12 @@ type NetworkController struct {
 	// CubeEgressAdminURL is empty (dev / test setups). The push and
 	// delete sites tolerate nil; the dump endpoint exposes the current
 	// state regardless of whether an adapter is configured.
-	cubeEgressAdapter    CubeEgressAdapter
-	legacyStateDir       string
-	globalEgressLastErr  string
-	dnsLearnCheckLastErr string
+	cubeEgressAdapter         CubeEgressAdapter
+	legacyStateDir            string
+	operatorAllowOut          func() []string
+	initialGlobalEgressSynced bool
+	globalEgressLastErr       string
+	dnsLearnCheckLastErr      string
 }
 
 // mustNewTapPool is used only for default dependency construction. A failure
@@ -166,6 +168,7 @@ func newNetworkControllerFromDeps(cfg Config, deps networkControllerDeps) (*Netw
 		states:            make(map[string]*managedState),
 		tapPool:           deps.tapPool,
 		cubeEgressAdapter: deps.cubeEgressAdapter,
+		operatorAllowOut:  cubeletconfig.GetOperatorAllowOut,
 		legacyStateDir:    defaultLegacyStateDir,
 	}, nil
 }

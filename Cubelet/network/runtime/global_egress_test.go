@@ -26,25 +26,33 @@ func TestGlobalEgressSyncAndRetry(t *testing.T) {
 		DenyOut: []string{"10.0.0.0/8"},
 	}
 
-	// Default deny_enabled=false: deny_out is skipped.
-	disabled := cubeletconfig.ResolvedGlobalEgressPolicy{DenyEnabled: false, Spec: spec}
+	disabled := cubeletconfig.ResolvedGlobalEgressPolicy{
+		Spec: spec, OperatorAllowOut: []string{"10.1.0.0/16"},
+		DefaultDNSServers: []string{"10.0.0.53", "2001:db8::53"},
+	}
 	c.syncGlobalEgressPolicy(disabled)
-	if len(fake.syncedGlobalPolicies) != 1 || len(fake.syncedGlobalPolicies[0].DenyOut) != 0 {
-		t.Fatalf("expected deny_out skipped when deny_enabled=false: %+v", fake.syncedGlobalPolicies)
+	if len(fake.syncedGlobalPolicies) != 1 || len(fake.syncedGlobalPolicies[0].DenyOut) != 0 || len(fake.syncedGlobalPolicies[0].SkipOut) != 0 {
+		t.Fatalf("disabled policy should clear both actions: %+v", fake.syncedGlobalPolicies)
 	}
 
 	// An unchanged configuration must still reconcile the actual map.
-	enabled := cubeletconfig.ResolvedGlobalEgressPolicy{DenyEnabled: true, Spec: spec}
+	enabled := disabled
+	enabled.DenyEnabled = true
 	c.syncGlobalEgressPolicy(enabled)
 	c.syncGlobalEgressPolicy(enabled)
 	if len(fake.syncedGlobalPolicies) != 3 || !slices.Equal(fake.syncedGlobalPolicies[2].DenyOut, spec.DenyOut) {
 		t.Fatalf("unchanged policy skipped reconciliation: %+v", fake.syncedGlobalPolicies)
 	}
 
-	// Enabled with an empty deny_out clears global_deny_out.
-	c.syncGlobalEgressPolicy(cubeletconfig.ResolvedGlobalEgressPolicy{DenyEnabled: true})
-	if len(fake.syncedGlobalPolicies) != 4 || len(fake.syncedGlobalPolicies[3].DenyOut) != 0 {
-		t.Fatalf("expected empty deny_out when enabled with no entries: %+v", fake.syncedGlobalPolicies)
+	if got := fake.syncedGlobalPolicies[2].SkipOut; !slices.Equal(got, []string{"10.0.0.53:53:udp", "10.0.0.53:53:tcp", "10.1.0.0/16"}) {
+		t.Fatalf("unexpected node exceptions: %v", got)
+	}
+
+	// Keep explicit exceptions even with an empty denylist. No DNS fallback.
+	c.syncGlobalEgressPolicy(cubeletconfig.ResolvedGlobalEgressPolicy{DenyEnabled: true, OperatorAllowOut: []string{"10.2.0.1:icmp"}})
+	if len(fake.syncedGlobalPolicies) != 4 || len(fake.syncedGlobalPolicies[3].DenyOut) != 0 ||
+		!slices.Equal(fake.syncedGlobalPolicies[3].SkipOut, []string{"10.2.0.1:icmp"}) {
+		t.Fatalf("stale or missing node exceptions: %+v", fake.syncedGlobalPolicies)
 	}
 
 	// A rollback after partial failure must reconcile the previous policy.
@@ -99,14 +107,15 @@ func TestGlobalEgressWatcher(t *testing.T) {
 func TestOperatorAllowlistLifecycle(t *testing.T) {
 	const id = "sb-platform"
 	original := newCreateTestController(t, nil)
-	original.cfg.OperatorAllowOut = []string{"10.20.0.0/24", "10.20.0.5:443:tcp"}
+	grants := []string{"10.20.0.0/24", "10.20.0.5:443:tcp"}
+	original.operatorAllowOut = func() []string { return grants }
 	block := false
 	caller := &CubeNetworkConfig{AllowInternetAccess: &block, AllowOut: []string{"api.example.com"}}
 	if _, err := original.EnsureNetwork(context.Background(), &EnsureNetworkRequest{SandboxID: id, CubeNetworkConfig: caller}); err != nil {
 		t.Fatal(err)
 	}
 	installed := original.cubevsAdapter.(*fakeCubeVSAdapter).installedPolicies
-	if len(installed) != 1 || installed[0].AllowOut == nil || !slices.Equal(*installed[0].AllowOut, append(slices.Clone(caller.AllowOut), original.cfg.OperatorAllowOut...)) {
+	if len(installed) != 1 || installed[0].AllowOut == nil || !slices.Equal(*installed[0].AllowOut, append(slices.Clone(caller.AllowOut), grants...)) {
 		t.Fatalf("initial policy missing operator grants: %+v", installed)
 	}
 
@@ -115,7 +124,8 @@ func TestOperatorAllowlistLifecycle(t *testing.T) {
 	state := original.states[id]
 	original.tapAdapter.Close(state.tap.File)
 	c := newRecoverTestController(t)
-	c.cfg.OperatorAllowOut = []string{"10.204.0.10/32", "10.96.0.10:53:udp", "10.20.0.5:icmp"}
+	grants = []string{"10.204.0.10/32", "10.96.0.10:53:udp", "10.20.0.5:icmp"}
+	c.operatorAllowOut = original.operatorAllowOut
 	c.store = original.store
 	c.tapAdapter.(*fakeTapDeviceAdapter).listResult = map[string]*tapDevice{state.TapName: recoverTap(&state.persistedState)}
 	if err := c.recover(); err != nil {
@@ -129,12 +139,13 @@ func TestOperatorAllowlistLifecycle(t *testing.T) {
 		t.Fatalf("ordinary restart converge-and-bump calls = %#v, want 1", adapter.convergedAndBumped)
 	}
 	for i, targets := range [][]string{{"203.0.113.0/24"}, {"api.example.com"}, nil} {
+		grants = grants[1:]
 		if err := c.UpdateNetworkPolicy(context.Background(), &UpdateNetworkPolicyRequest{SandboxID: id, CubeNetworkConfig: &CubeNetworkConfig{AllowInternetAccess: &block, AllowOut: targets}}); err != nil {
 			t.Fatal(err)
 		}
-		want := append(slices.Clone(targets), c.cfg.OperatorAllowOut...)
+		want := append(slices.Clone(targets), grants...)
 		actual := adapter.updatedPolicies[i].opts.AllowOut
-		if actual == nil || !slices.Equal(*actual, want) {
+		if (actual == nil && len(want) != 0) || (actual != nil && !slices.Equal(*actual, want)) {
 			t.Fatalf("updated policy = %v, want only current grants %v", actual, want)
 		}
 		if !slices.Equal(c.states[id].CubeNetworkConfig.AllowOut, targets) {

@@ -34,6 +34,8 @@
 #define MAX_ENTRIES			8192
 #define MAX_IP_RULE_ENTRIES		8192
 #define MAX_GLOBAL_POLICY_ENTRIES	4096
+#define GLOBAL_EGRESS_ACTION_DENY	1
+#define GLOBAL_EGRESS_ACTION_SKIP	2
 #define MAX_DOMAIN_RULE_ENTRIES		1024
 #define MAX_PORTS			65536
 #define MAX_SESSIONS			1048576
@@ -279,7 +281,7 @@ struct lpm_key {
 	__u32 ip;
 };
 
-/* LPM key for allow_out_v3. Carries the destination IP (32-bit, network
+/* LPM key for allow_out_v3 and global_egress. Carries the destination IP (32-bit, network
  * byte order), an optional destination port (16-bit, network byte order) and
  * an optional IP protocol, so a single longest-prefix lookup resolves:
  *   - exact (ip, port, proto) L7: prefixlen = 58 (ip[4] + port[2] + proto[1]

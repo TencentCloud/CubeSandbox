@@ -447,7 +447,7 @@ static __always_inline __u32 do_icmp_nat(struct __sk_buff *skb, struct mvm_meta 
 	key.protocol = IPPROTO_ICMP;
 
 	sess = bpf_map_lookup_elem(&egress_sessions, &key);
-	if (global_egress_denied(key.dst_ip)) {
+	if (global_egress_denied(key.dst_ip, key.dst_port, key.protocol)) {
 		if (sess)
 			del_session(&key, sess);
 		return 0;
@@ -580,7 +580,7 @@ static __always_inline __u32 do_udp_nat_inline(struct __sk_buff *skb,
 	key.protocol = IPPROTO_UDP;
 
 	sess = bpf_map_lookup_elem(&egress_sessions, &key);
-	if (global_egress_denied(key.dst_ip)) {
+	if (global_egress_denied(key.dst_ip, key.dst_port, key.protocol)) {
 		if (sess)
 			del_session(&key, sess);
 		return 0;
@@ -788,7 +788,7 @@ static __always_inline __u64 do_tcp_nat(struct __sk_buff *skb, struct mvm_meta *
 	key.version = mvm_meta->version;
 	key.protocol = l3->protocol;
 
-	if (global_egress_denied(key.dst_ip)) {
+	if (global_egress_denied(key.dst_ip, key.dst_port, key.protocol)) {
 		sess = bpf_map_lookup_elem(&egress_sessions, &key);
 		if (sess)
 			del_session(&key, sess);
@@ -1270,7 +1270,7 @@ int from_cube(struct __sk_buff *skb)
 			/* A port_mapping reply is only allowed when an inbound
 			 * session exists in egress_sessions. Stateless forwarding
 			 * on a miss would let a sandbox bypass every egress policy
-			 * (including global_deny_out) by sourcing non-SYN packets
+			 * (including global_egress) by sourcing non-SYN packets
 			 * from a mapped listen port. A stale session (gen mismatch
 			 * after rollback) resets the guest side so it unblocks. */
 			port_mapping_key(&pmkey, vm_ip, l3->daddr, l4->dest, l4->source);
@@ -1388,7 +1388,7 @@ int from_cube(struct __sk_buff *skb)
 
 		if (udp->dest == DNS_PORT && dns_policy_enabled(mvm_meta) &&
 		    dns_payload_offset(l3, udp, &dns_off) &&
-		    !global_egress_denied(daddr) &&
+		    !global_egress_denied(daddr, DNS_PORT, IPPROTO_UDP) &&
 		    dns_learn_query_allowed(ifindex, daddr)) {
 			ret = dns_handle_query(skb, dns_off, ifindex);
 			if (ret != CUBE_DNS_PASS) {

@@ -179,15 +179,19 @@ Operator 为每个计算节点创建一个 `cube-node` StatefulSet，**默认并
 
 :::
 
-**平台全局出网策略与节点级放行**
+**平台全局出网策略与全局白名单**
 
-全局黑名单不通过 Helm 下发。请在每个计算节点的 `Cubelet/dynamicconf/conf.yaml` 中配置 `common.global_egress_policy`。新节点默认关闭，预填 14 条 IPv4 网段。复用同一节点的 toolbox hostPath 时，已有策略完整保留。
+新版本在新节点部署时默认开启全局黑名单。Helm 不下发黑名单。请在每个计算节点的 `Cubelet/dynamicconf/conf.yaml` 中配置 `common.global_egress_policy`。新节点默认启用 `deny_enabled: true`，预填 14 条 IPv4 网段。复用含旧配置文件的 toolbox hostPath 时完整保留策略块，整个块缺失或为 `null` 时保持关闭且无列表，省略的字段不补齐。
 
-在 `runtime-values.yaml` 的 `cubeNode` 下配置运维放行列表：
+沙箱需要访问黑名单网段内的服务时，把该服务的网段、单 IP（写成 `IP/32`），或 `IP+协议+端口` 写入全局白名单。计算节点或管控服务使用公网 IP 时，把这些公网 IP（写成 `IP/32`）或网段加入黑名单。预填的 14 条网段不含普通公网地址。
 
-- `operatorAllowOut: []`：计算节点级放行列表（写入 `common.operator_allow_out`），支持 IPv4 CIDR 及 `<ip>[/32]:<port>:tcp|udp`、`<ip>[/32]:icmp`，自动合入该节点每个沙箱的 `allow_out_v3`（不绕过 CubeEgress L7，不覆盖 `global_deny_out`）。
+预填黑名单包含 `10.0.0.0/8`、`172.16.0.0/12` 和 `192.168.0.0/16`，通常覆盖集群 Service CIDR 和 Pod CIDR。新节点启用默认黑名单后，沙箱若要访问集群 Service/Pod 网段或 CubeProxy ClusterIP，把对应 CIDR 或 `IP:port:tcp` 写入 `cubeNode.operatorAllowOut`。节点 IPv4 DNS 只自动写入白名单的 TCP/UDP 53，解析到 ClusterIP 之后的连接仍需白名单条目。Chart 的 Service CIDR preflight 检查沙箱网段与集群 Service CIDR 是否重叠。沙箱访问 Service 或 Pod 网段仍由 `cubeNode.operatorAllowOut` 单独配置。没有这类访问需求时保持空列表；需要时只加入对应 CIDR 或 `IP:port:tcp`。
 
-Helm 在容器启动时写入运维放行列表。完整示例见 [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy-and-node-allowlist)。
+在 `runtime-values.yaml` 的 `cubeNode` 下配置全局白名单：
+
+- `operatorAllowOut: []` 写入 `common.operator_allow_out`，支持 IPv4 CIDR、`<ip>[/32]:<port>:tcp|udp` 和 `<ip>[/32]:icmp`。全局策略开启时，这些目标和节点显式配置的 IPv4 DNS（TCP/UDP 53）写入全局白名单。黑名单和白名单按最长掩码匹配，键完全相同时黑名单优先。最终命中白名单后仍要经过沙箱策略。安装或更新策略时，全局白名单会合入每个沙箱的 `allow_out_v3`，不绕过 L7。
+
+Helm 在容器启动时写入全局白名单。完整示例见 [Chart README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#platform-global-egress-policy-and-global-allowlist)。
 
 **链路追踪（可选）**
 
@@ -265,6 +269,7 @@ helm test cube -n cube-system --timeout 20m --logs
 - `cube-node` Ready 数量 = 打了 `cube-node=true` 的节点数
 - 命名空间 `cube-system` 下的各个服务均为 Ready
 - `helm test` 通过
+- 各新计算节点上 `sudo cubevsmapdump --map global_egress` 显示默认黑名单，且只有预期的全局白名单条目
 
 **访问Cube 的 WebUI 界面：**
 
@@ -411,7 +416,7 @@ cubeCubestor:
 
 ## 下一步
 
-- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：核对各节点 `deny_out` 覆盖宿主机和管控服务，且不阻断所需 DNS 和共享服务。先在灰度节点将 `deny_enabled` 设为 `true`。新节点如需执行黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对生效网段。新节点使用打包默认值 `dns_learn_server_ip_check_enabled: true`；DNS 学习语义见同一页。
+- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：新节点默认开启全局黑名单。允许调度前，在各新节点执行 `sudo cubevsmapdump --map global_egress`，确认宿主机和管控服务受保护且只有预期的全局白名单生效。计算节点或管控服务使用公网 IP 时，把这些地址写成 `IP/32` 或网段加入黑名单。访问私网 hostPort 时，把 `<nodeIP>:<hostPort>:tcp` 写入全局白名单。沙箱若要访问集群 Service/Pod 网段或 CubeProxy ClusterIP，把对应 CIDR 或 `IP:port:tcp` 写入 `cubeNode.operatorAllowOut`。新节点默认 `dns_learn_server_ip_check_enabled: true`。
 - [Kubernetes 部署概览](./index.md)
 - [架构说明](./architecture.md)
 - [升级](./upgrade.md)

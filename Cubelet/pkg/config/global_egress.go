@@ -15,7 +15,7 @@ import (
 // GlobalEgressPolicyConf configures the node-local global egress denylist
 // under common.global_egress_policy in dynamicconf/conf.yaml.
 type GlobalEgressPolicyConf struct {
-	// DenyEnabled enables enforcement of global_deny_out on this node.
+	// DenyEnabled enables enforcement of global_egress on this node.
 	// When false, DenyOut is inactive.
 	DenyEnabled bool `yaml:"deny_enabled"`
 	// DenyOut lists the explicit IPv4 CIDRs enforced when DenyEnabled is true.
@@ -75,11 +75,13 @@ func (c *GlobalEgressPolicyConf) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
-// ResolvedGlobalEgressPolicy is the validated, normalized policy ready to
-// apply to the CubeVS global_deny_out eBPF map.
+// ResolvedGlobalEgressPolicy includes the node exceptions from the same
+// configuration snapshot as the denylist. Treat the slices as read-only.
 type ResolvedGlobalEgressPolicy struct {
-	DenyEnabled bool
-	Spec        globalegress.Spec
+	DenyEnabled       bool
+	Spec              globalegress.Spec
+	OperatorAllowOut  []string
+	DefaultDNSServers []string
 }
 
 // ResolveGlobalEgressPolicy validates and normalizes a GlobalEgressPolicyConf.
@@ -107,8 +109,19 @@ func ResolveGlobalEgressPolicy(conf *GlobalEgressPolicyConf) (ResolvedGlobalEgre
 func GetGlobalEgressPolicy() ResolvedGlobalEgressPolicy {
 	if c := GetConfig(); c != nil && c.Common != nil {
 		if resolved, err := ResolveGlobalEgressPolicy(c.Common.GlobalEgressPolicy); err == nil {
+			resolved.OperatorAllowOut = c.Common.OperatorAllowOut
+			resolved.DefaultDNSServers = c.Common.DefaultDNSServers
 			return resolved
 		}
 	}
 	return ResolvedGlobalEgressPolicy{}
+}
+
+// GetOperatorAllowOut returns the current read-only grants for sandbox policy
+// installation, independently of whether global enforcement is enabled.
+func GetOperatorAllowOut() []string {
+	if c := GetConfig(); c != nil && c.Common != nil {
+		return c.Common.OperatorAllowOut
+	}
+	return nil
 }

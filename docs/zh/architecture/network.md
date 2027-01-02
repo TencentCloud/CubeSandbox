@@ -48,7 +48,7 @@ CubeVS 在报文可能经过的三个网络边界上各挂载一个 BPF 程序�
 | SNAT 池 | `snat_iplist` | SNAT IP 及每个 IP 的源端口水位线 |
 | 直连邻居缓存 | `direct_neigh` | 直连出网模式下的同网段邻居 MAC 缓存与用户态扫描器触发状态 |
 | 端口映射 | `remote_port_mapping`、`local_port_mapping` | 沙箱对外暴露服务的静态 NAT 规则（见 §7） |
-| 全局策略 | `global_deny_out` | 计算节点本地全局黑名单，先于沙箱规则检查（见 §5） |
+| 全局策略 | `global_egress` | 节点级共享的 pinned LPM Trie，存放黑名单和白名单，先于沙箱规则检查（见 §5） |
 | L3/L4 策略 | `allow_out_v3`、`deny_out` | 每沙箱的 IP/CIDR、端口级及 L7 允许/拒绝列表（见 §5） |
 | L7 / 域名策略与 DNS 学习 | `dns_allow_v2`、`dns_query_track`、`dns_learn_ipchk`、`dns_track_rl`、`dns_events`、`dns_tail_calls` | 每沙箱域名规则、待响应 DNS 查询、节点级解析器 IP 校验开关、每沙箱 DNS 跟踪限速、上传至 Cubelet 的 DNS 响应事件队列及 DNS 解析尾调用跳转表（见 §6） |
 | 沙箱流量指标 | `sandbox_metrics` | 按沙箱 IP 统计的入/出方向收发包数、字节数、丢包数及 SNAT 端口分配失败计数 |
@@ -203,11 +203,11 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 
 处理内部网关流量和映射端口回包后，CubeVS 对每个出站报文依次检查：
 
-1. `global_deny_out`：节点启用 `common.global_egress_policy.deny_enabled: true` 时在沙箱规则（含 `operator_allow_out`、沙箱 `allow_out` 和 L7）之前拒绝匹配流量，默认 `false`。
+1. `global_egress`：最长掩码优先，键完全相同时黑名单优先。命中黑名单时在沙箱策略之前拦截，命中白名单或未命中则继续判断沙箱策略（包括 L7）。
 2. 沙箱 `allow_out_v3`：按匹配条目标记放行或重定向至 CubeEgress。
 3. 沙箱 `deny_out`：命中则拒绝，否则默认放行。
 
-`global_deny_out` 变更对存量连接的下一个出站包生效。若改为拒绝或在直接 NAT 和 L7 之间切换，旧会话即作废。私网段并非无条件拒绝，详见[平台全局出网策略](../guide/network-policy.md#平台全局出网策略)。
+`global_egress` 变更对存量连接的下一个出站包生效。若改为拒绝或在直接 NAT 和 L7 之间切换，旧会话即作废。私网段并非无条件拒绝，详见[平台全局出网策略](../guide/network-policy.md#平台全局出网策略)。
 
 ### 5.3 策略配置
 
@@ -219,7 +219,9 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 - `DNSCatchAll` —— 可选的 `*` 全域名通配 L7 规则及其显式或默认 `(port, scheme)` 集合。
 - `DenyOut` —— IPv4/CIDR 拒绝列表。
 
-节点级出网控制独立于单沙箱策略配置：`global_deny_out` 是节点级共享 LPM Trie，由 Cubelet 根据 `common.global_egress_policy` 通过 `SyncGlobalEgressPolicy()` 热加载同步；节点本地 `common.operator_allow_out` 则由 Cubelet 在安装或更新沙箱策略时合入 `MVMOptions.AllowOut`（不持久化为调用方策略，且在同一 `(ip, port)` 上让位于 L7 规则）。
+Cubelet 在恢复前同步已固定的 `global_egress`，仅在同步成功且所有过滤器均挂载成功后才移除旧 `global_deny_out` 的 pin。启用 `common.global_egress_policy.deny_enabled: true`（新节点部署默认值）时，全局 `deny_out` 网段写入黑名单，全局白名单 `common.operator_allow_out` 的网段、单 IP 的 TCP/UDP 端口或 ICMP 目标写入白名单。`common.default_dns_servers` 显式配置的 IPv4 地址写入白名单的 TCP/UDP 53。端口级白名单条目比 IPv4 `/32` 更具体。关闭时该表为空。新节点默认开启全局黑名单后，沙箱要访问黑名单网段内的服务，就把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写入全局白名单。计算节点或管控服务使用公网 IP 时，把这些地址写成 `IP/32` 或网段加入黑名单。
+
+Cubelet 用同一份热加载快照同步三项配置。Map 写入不是原子操作，也不会批量改写已安装的沙箱策略。无论全局开关如何，安装或更新策略时都会将全局白名单合入 `allow_out_v3`，保留 L7 优先级。沙箱仅在有域名规则时自动放行 DNS，更新时沿用已保存的解析器。调用方指定的 DNS 和 `allow_out` 均不产生全局例外。
 
 策略可在运行时通过更新内层 LPM Trie 并递增 `mvm_meta.policy_version` 生效，无需卸载或重新加载 BPF 程序。
 
@@ -236,7 +238,7 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 - 精确匹配，例如 `qq.com` —— 只匹配 `qq.com` 本身。
 - 通配前缀，例如 `*.qq.com` —— 匹配 `a.qq.com` 等子域名，但不匹配顶级域名本身。
 
-沙箱发出 DNS 查询时，`from_cube` 先检查沙箱 DNS 学习标志、UDP payload 是否足够容纳 DNS 头部（`dns_payload_offset`）和 `global_deny_out`。当 `dns_learn_ipchk` 要求校验服务器 IP 时，仅当 `allow_out_v3` 存在静态 `(解析器 IP, 53, UDP)` `/56` 行（`key_prefixlen == 56` 且 `expires_at_ns == 0`）时才进入学习流水线。`/56` 查找可能回退命中更宽的 `/48` 或 `/32` 行，这些命中不能授权学习。若跳过学习，查询走普通 UDP NAT，DNS 应答仍回到客户机；在 deny-all 下，随后连接该 IP 会失败。允许学习时，`dns_handle_query` 再提取查询名并到 `dns_allow_v2` 中查找。若域名被允许，就将该次查询的 id 与源端口记入 `dns_query_track`。响应回来时，`from_world` 在 `dns_query_track` 中匹配。可以学习的正向 A 应答不会转发给沙箱：内核把帧交给 Cubelet，由它把每个解析出的 IP 写入该沙箱的 `allow_out_v3`（过期时间取自 DNS TTL），再把帧注入 TAP。DNS 回收器按与 NAT 会话回收器一致的方式清理过期条目。
+沙箱发出 DNS 查询时，`from_cube` 先检查沙箱 DNS 学习标志、UDP payload 是否足够容纳 DNS 头部（`dns_payload_offset`）和 `global_egress`。当 `dns_learn_ipchk` 要求校验服务器 IP 时，仅当 `allow_out_v3` 存在静态 `(解析器 IP, 53, UDP)` `/56` 行（`key_prefixlen == 56` 且 `expires_at_ns == 0`）时才进入学习流水线。`/56` 查找可能回退命中更宽的 `/48` 或 `/32` 行，这些命中不能授权学习。若跳过学习，查询走普通 UDP NAT，DNS 应答仍回到客户机；在 deny-all 下，随后连接该 IP 会失败。允许学习时，`dns_handle_query` 再提取查询名并到 `dns_allow_v2` 中查找。若域名被允许，就将该次查询的 id 与源端口记入 `dns_query_track`。响应回来时，`from_world` 在 `dns_query_track` 中匹配。可以学习的正向 A 应答不会转发给沙箱：内核把帧交给 Cubelet，由它把每个解析出的 IP 写入该沙箱的 `allow_out_v3`（过期时间取自 DNS TTL），再把帧注入 TAP。DNS 回收器按与 NAT 会话回收器一致的方式清理过期条目。
 
 Cubelet 在这条投递路径上。它停机期间，命中域名规则的 DNS 会被阻断。没有命中规则的名字，以及否定应答和截断应答，仍由数据面转发。已经学到的地址留在内核 map 里，直到 TTL 到期。
 
@@ -291,11 +293,11 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 端口映射的 DNAT 只挂在宿主机主网卡的 ingress 上（`from_world` 仅当报文来自主网卡时才查 `remote_port_mapping`），因此它天然只覆盖宿主机外部的客户端。同机沙箱之间的访问有两条路径：
 
 - **推荐：直连**。同机调用方使用 `对端沙箱IP:容器端口`，经 cube-dev egress 的 `from_envoy` 直达。CubeProxy 与 CubeMaster 的端口映射端点接口都对同机调用方做了这种特判。
-- **hairpin：同机访问 `nodeIP:hostPort`**。适用于不便区分同机/跨机的客户端。数据面在 `from_cube` 中识别目的为 `nodenic_ip` 且 `remote_port_mapping[dport]` 命中的 TCP 报文，先按普通出口流程做 SNAT（源改写为 `snat_ip:临时端口`）。平台全局出网检查先于 `classify_egress_flow`，命中黑名单时会直接重置连接。通过检查的报文再环回进主网卡 ingress（`BPF_F_INGRESS`）交给 `from_world` 完成 DNAT。回包在 `from_cube` 的 `local_port_mapping` 快路径中按"对端地址是否为本机 SNAT 地址（`nodenic_ip` 或 `snat_iplist` 中的地址）"分流：本机回包环回主网卡 ingress 走 `tcp_nat_session` 反向 NAT，外部回包照旧出物理网卡。整条路径不依赖交换机 hairpin。
+- **hairpin：同机访问 `nodeIP:hostPort`**。适用于不便区分同机/跨机的客户端。数据面在 `from_cube` 中识别目的为 `nodenic_ip` 且 `remote_port_mapping[dport]` 命中的 TCP 报文，先按普通出口流程做 SNAT（源改写为 `snat_ip:临时端口`）。平台全局出网检查先于 `classify_egress_flow`，最终命中黑名单时会直接重置连接。通过检查的报文再环回进主网卡 ingress（`BPF_F_INGRESS`）交给 `from_world` 完成 DNAT。回包在 `from_cube` 的 `local_port_mapping` 快路径中按"对端地址是否为本机 SNAT 地址（`nodenic_ip` 或 `snat_iplist` 中的地址）"分流：本机回包环回主网卡 ingress 走 `tcp_nat_session` 反向 NAT，外部回包照旧出物理网卡。整条路径不依赖交换机 hairpin。
 
 使用 hairpin 的注意点：
 
-- **出网策略照常生效**。若已启用的 `global_deny_out` 覆盖节点 IP，无论沙箱 `allow_out` 或 `operator_allow_out` 如何配置，hairpin 访问都会被拦截；如需 hairpin 访问，需将节点 IP 从 `deny_out` 中排除。未命中全局黑名单时，按发起方沙箱策略处理。系统不会自动添加节点本地地址。
+- **出网策略照常生效**。新节点部署默认拒绝节点私网网段。需要 hairpin 时，可通过全局白名单 `operator_allow_out` 为 `<nodeIP>:<hostPort>:tcp` 配置例外，交给沙箱策略判断，无需排除整个节点。仅靠沙箱 `allow_out` 无法覆盖最终命中的全局黑名单。
 - **不支持对母机 IP 配置 L7 域名规则**：hairpin 报文若被判定为 L7 代理流量会被直接 RST（L7 代理解析的是外部服务，从宿主协议栈无法触达 hostPort）。
 - SNAT 临时端口段（`30000` 起）与 hostPort 段（`20000`--`29999`）不重叠，回包在主网卡 ingress 上不会误命中 `remote_port_mapping`。
 - 每条 hairpin 连接会建立一对常规 SNAT 会话（egress + ingress），由现有会话回收器按超时清理；沙箱回滚的 generation 语义与普通出口连接一致。

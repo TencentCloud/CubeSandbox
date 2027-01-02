@@ -56,6 +56,41 @@ func TestGlobalPolicyTargetValidation(t *testing.T) {
 	}
 }
 
+func TestCompileGlobalEgressPolicy(t *testing.T) {
+	ip := ipToUint32(net.ParseIP("10.20.0.5"))
+	got, err := compileGlobalEgressPolicy(GlobalEgressPolicyOptions{
+		DenyOut: []string{"10.20.0.0/24"},
+		SkipOut: []string{"10.20.0.5/24", "10.20.0.5/32:443:TCP", "10.20.0.5:443:tcp", "10.20.0.5:icmp"},
+	})
+	want := map[lpmKeyV3]uint32{
+		{Prefixlen: 24, IP: ipToUint32(net.ParseIP("10.20.0.0"))}:          globalEgressDeny,
+		{Prefixlen: 56, IP: ip, Port: htons(443), Proto: unix.IPPROTO_TCP}: globalEgressSkip,
+		{Prefixlen: 56, IP: ip, Proto: unix.IPPROTO_ICMP}:                  globalEgressSkip,
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("compiled policy = %v, %v; want %v", got, err, want)
+	}
+	if _, err := compileGlobalEgressPolicy(GlobalEgressPolicyOptions{SkipOut: []string{"example.org:443:tcp"}}); err == nil {
+		t.Fatal("accepted a domain in the global exception list")
+	}
+}
+
+func TestGlobalEgressDiffOrder(t *testing.T) {
+	k := func(bits uint32) lpmKeyV3 { return lpmKeyV3{Prefixlen: bits, IP: ipToUint32(net.ParseIP("10.0.0.0"))} }
+	old := map[lpmKeyV3]uint32{k(8): globalEgressDeny, k(16): globalEgressSkip, k(24): globalEgressDeny, k(28): globalEgressSkip}
+	next := map[lpmKeyV3]uint32{k(8): globalEgressDeny, k(12): globalEgressSkip, k(20): globalEgressDeny, k(28): globalEgressDeny}
+	puts, deletes := diffGlobalEgress(old, next)
+	if !reflect.DeepEqual(puts, []lpmKeyV3{k(28), k(20), k(12)}) || !reflect.DeepEqual(deletes, []lpmKeyV3{k(16), k(24)}) {
+		t.Fatalf("unexpected order: puts=%v deletes=%v", puts, deletes)
+	}
+	// Retry after a partial write, including a same-key action change.
+	old[k(28)] = globalEgressDeny
+	puts, _ = diffGlobalEgress(old, next)
+	if !reflect.DeepEqual(puts, []lpmKeyV3{k(20), k(12)}) {
+		t.Fatalf("retry puts = %v", puts)
+	}
+}
+
 func TestGlobalEgressDeniedBPF(t *testing.T) {
 	spec, err := loadEgresspolicy()
 	if err != nil {
@@ -63,7 +98,7 @@ func TestGlobalEgressDeniedBPF(t *testing.T) {
 	}
 	for name, mapSpec := range spec.Maps {
 		switch name {
-		case ".rodata", "allow_out_v3", "deny_out", "global_deny_out", "dns_learn_ipchk", "ingress_sessions":
+		case ".rodata", "allow_out_v3", "deny_out", MapNameGlobalEgress, "dns_learn_ipchk", "ingress_sessions":
 			mapSpec.Pinning = ebpf.PinNone
 		default:
 			delete(spec.Maps, name)
@@ -79,7 +114,7 @@ func TestGlobalEgressDeniedBPF(t *testing.T) {
 	defer coll.Close()
 
 	prog := coll.Programs["test_global_egress_denied"]
-	denyMap := coll.Maps["global_deny_out"]
+	denyMap := coll.Maps[MapNameGlobalEgress]
 
 	denyDesired, err := compileGlobalEgressPolicy(GlobalEgressPolicyOptions{
 		DenyOut: rfc6890TestCIDRs,
@@ -87,13 +122,13 @@ func TestGlobalEgressDeniedBPF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compileGlobalEgressPolicy: %v", err)
 	}
-	if err := syncGlobalDenyMap(denyMap, denyDesired); err != nil {
-		t.Fatalf("syncGlobalDenyMap: %v", err)
+	if err := syncGlobalEgressMap(denyMap, denyDesired); err != nil {
+		t.Fatalf("syncGlobalEgressMap: %v", err)
 	}
 
-	gotDeny, err := dumpGlobalDenyMapEntries(denyMap)
+	gotDeny, err := dumpGlobalEgressMapEntries(denyMap)
 	if err != nil {
-		t.Fatalf("dumpGlobalDenyMapEntries: %v", err)
+		t.Fatalf("dumpGlobalEgressMapEntries: %v", err)
 	}
 	if len(gotDeny) != len(rfc6890TestCIDRs) {
 		t.Fatalf("dump deny len = %d, want %d", len(gotDeny), len(rfc6890TestCIDRs))
@@ -129,28 +164,47 @@ func TestGlobalEgressDeniedBPF(t *testing.T) {
 
 	// Re-sync with narrowed entries deletes stale rows cleanly.
 	denyDesired2, err := compileGlobalEgressPolicy(GlobalEgressPolicyOptions{
-		DenyOut: []string{"10.0.0.0/8"},
+		DenyOut: []string{"10.0.0.0/8", "10.30.0.42/32"},
+		SkipOut: []string{"10.30.0.0/16", "10.30.0.42:443:tcp", "10.96.0.10:53:udp", "10.96.0.10:icmp"},
 	})
 	if err != nil {
 		t.Fatalf("compileGlobalEgressPolicy second: %v", err)
 	}
-	if err := syncGlobalDenyMap(denyMap, denyDesired2); err != nil {
-		t.Fatalf("syncGlobalDenyMap second: %v", err)
+	if err := syncGlobalEgressMap(denyMap, denyDesired2); err != nil {
+		t.Fatalf("syncGlobalEgressMap second: %v", err)
 	}
-	gotDeny2, err := dumpGlobalDenyMapEntries(denyMap)
+	gotDeny2, err := dumpGlobalEgressMapEntries(denyMap)
 	if err != nil {
-		t.Fatalf("dumpGlobalDenyMapEntries second: %v", err)
+		t.Fatalf("dumpGlobalEgressMapEntries second: %v", err)
 	}
-	if !reflect.DeepEqual(gotDeny2, []string{"10.0.0.0/8"}) {
-		t.Fatalf("dump deny second = %v, want [10.0.0.0/8]", gotDeny2)
+	want := []GlobalEgressEntryDump{
+		{"10.0.0.0/8", "deny"}, {"10.30.0.0/16", "skip"}, {"10.30.0.42/32", "deny"},
+		{"10.30.0.42:443:tcp", "skip"}, {"10.96.0.10:53:udp", "skip"}, {"10.96.0.10:icmp", "skip"},
 	}
+	if !reflect.DeepEqual(gotDeny2, want) {
+		t.Fatalf("dump = %v, want %v", gotDeny2, want)
+	}
+	check("10.30.0.41", 8443, unix.IPPROTO_TCP, false)
 	check("10.30.0.42", 8443, unix.IPPROTO_TCP, true)
-	check("10.96.0.10", 53, unix.IPPROTO_UDP, true)
+	check("10.30.0.42", 443, unix.IPPROTO_TCP, false)
+	check("10.30.0.42", 443, unix.IPPROTO_UDP, true)
+	check("10.96.0.10", 53, unix.IPPROTO_UDP, false)
+	check("10.96.0.10", 53, unix.IPPROTO_TCP, true)
+	check("10.96.0.10", 0, unix.IPPROTO_ICMP, false)
 	check("169.254.169.254", 80, unix.IPPROTO_TCP, false)
 
-	// Disabling deny empties global_deny_out.
-	if err := syncGlobalDenyMap(denyMap, nil); err != nil {
-		t.Fatalf("syncGlobalDenyMap empty: %v", err)
+	key, _, _ := ParseGlobalDenyTarget("10.30.0.0/16")
+	if err := denyMap.Put(key, uint32(99)); err != nil {
+		t.Fatal(err)
+	}
+	check("10.30.0.41", 8443, unix.IPPROTO_TCP, true)
+	if err := syncGlobalEgressMap(denyMap, denyDesired2); err != nil {
+		t.Fatal(err)
+	}
+	check("10.30.0.41", 8443, unix.IPPROTO_TCP, false)
+	// Disabling enforcement empties both kinds of rows.
+	if err := syncGlobalEgressMap(denyMap, nil); err != nil {
+		t.Fatalf("syncGlobalEgressMap empty: %v", err)
 	}
 	check("10.30.0.42", 8443, unix.IPPROTO_TCP, false)
 	check("10.96.0.10", 53, unix.IPPROTO_UDP, false)
@@ -191,6 +245,41 @@ func buildICMPPacket(srcIP, dstIP string, icmpType, icmpCode uint8, id, seq uint
 	return pkt
 }
 
+func TestGlobalSkipDefersToSandboxDenyAndL7(t *testing.T) {
+	env := loadPortmapTestEnv(t)
+	env.setMvmMeta(t, 7, hairpinVmAIP)
+	env.setSnatIPs(t, hairpinNodeIP, hairpinSnatPort)
+	const target = "10.20.0.5"
+	env.setGlobalPolicy(t, []string{"10.0.0.0/8"}, target+":443:tcp")
+	deny := env.newInnerMap(t, env.denyInner, "deny_all")
+	if err := deny.Put(lpmKey{}, uint32(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.denyOut.Put(&env.ifindex, deny); err != nil {
+		t.Fatal(err)
+	}
+	syn := buildTCPPacket(hairpinInnerIP, target, hairpinClientPort, 443, 1000, 0, tcpFlagSYN)
+	ret, out, rec := env.runFromCube(t, syn)
+	if ret != tcActRedirectRet || rec.Ifindex != env.ifindex || !out.rst {
+		t.Fatalf("SKIP bypassed sandbox deny: ret=%d rst=%v rec=%+v", ret, out.rst, rec)
+	}
+
+	allow := env.newInnerMap(t, env.allowInner, "allow_l7")
+	key := lpmKeyV3{Prefixlen: 58, IP: ipToUint32(net.ParseIP(target)), Port: htons(443), Proto: ipprotoTCP}
+	val := netPolicyValueV3{KeyPrefixlen: 58, Flags: netPolicyFlagL7Required, Scheme: L7SchemeHTTPS}
+	if err := allow.Put(key, val); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.allowOut.Put(&env.ifindex, allow); err != nil {
+		t.Fatal(err)
+	}
+	ret, _, rec = env.runFromCube(t, syn)
+	sess, ok := env.egressSession(t, hairpinVmAIP, target, hairpinClientPort, 443, 7)
+	if ret != tcActRedirectRet || rec.Ifindex != hairpinGwIfindex || !ok || sess.L7Scheme != uint8(L7SchemeHTTPS) {
+		t.Fatalf("SKIP did not preserve HTTPS interception: ret=%d rec=%+v session=%+v", ret, rec, sess)
+	}
+}
+
 func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing.T) {
 	env := loadPortmapTestEnv(t)
 	env.setMvmMeta(t, 7, hairpinVmAIP)
@@ -219,8 +308,7 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 		t.Fatalf("attach sandbox deny: %v", err)
 	}
 
-	// 1) Install global_deny_out = 10.0.0.0/8. Even though sandbox allow_out_v3
-	// has 10.20.0.5/32, global_deny_out MUST reject SYN with RST.
+	// 1) Global DENY must reject SYN even with a sandbox grant.
 	deny := []string{"10.0.0.0/8"}
 	env.setGlobalPolicy(t, deny)
 	syn := buildTCPPacket(hairpinInnerIP, privateTarget, hairpinClientPort, targetPort, 1000, 0, tcpFlagSYN)
@@ -232,11 +320,11 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 		t.Fatal("globally denied SYN unexpectedly created an egress session")
 	}
 
-	// 2) Clear global_deny_out so sandbox allow_out_v3 permits TCP/UDP/ICMP sessions.
-	env.setGlobalPolicy(t, nil)
+	// 2) Add exceptions for these flows only, keeping the CIDR denial.
+	env.setGlobalPolicy(t, deny, privateTarget+":8080:tcp", privateTarget+":5353:udp", privateTarget+":icmp")
 	ret, _, rec = env.runFromCube(t, syn)
 	if ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
-		t.Fatalf("SYN after clearing global_deny_out: ret=%d rec=%+v, want redirect to node NIC", ret, rec)
+		t.Fatalf("SYN with SKIP: ret=%d rec=%+v, want redirect to node NIC", ret, rec)
 	}
 	if _, ok := env.egressSession(t, hairpinVmAIP, privateTarget, hairpinClientPort, targetPort, 7); !ok {
 		t.Fatal("expected established TCP egress session")
@@ -245,14 +333,14 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 	// Also establish UDP and ICMP sessions to privateTarget.
 	udpPkt := buildUDPPacket(hairpinInnerIP, privateTarget, 41000, 5353)
 	if ret, rec := env.runFromCubeRaw(t, udpPkt); ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
-		t.Fatalf("UDP after clearing global_deny_out: ret=%d rec=%+v, want redirect", ret, rec)
+		t.Fatalf("UDP with SKIP: ret=%d rec=%+v, want redirect", ret, rec)
 	}
 	icmpPkt := buildICMPPacket(hairpinInnerIP, privateTarget, 8, 0, 1234, 1)
 	if ret, rec := env.runFromCubeRaw(t, icmpPkt); ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
-		t.Fatalf("ICMP after clearing global_deny_out: ret=%d rec=%+v, want redirect", ret, rec)
+		t.Fatalf("ICMP with SKIP: ret=%d rec=%+v, want redirect", ret, rec)
 	}
 
-	// 3) Runtime revocation: re-add 10.0.0.0/8 to global_deny_out while sessions are live.
+	// 3) Remove the SKIP rows while sessions are live.
 	// Next packet on TCP/UDP/ICMP must be blocked immediately AND delete session.
 	env.setGlobalPolicy(t, deny)
 
@@ -309,13 +397,13 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 	}
 }
 
-func (env *portmapTestEnv) setGlobalPolicy(t *testing.T, deny []string) {
+func (env *portmapTestEnv) setGlobalPolicy(t *testing.T, deny []string, skip ...string) {
 	t.Helper()
-	d, err := compileGlobalEgressPolicy(GlobalEgressPolicyOptions{DenyOut: deny})
+	d, err := compileGlobalEgressPolicy(GlobalEgressPolicyOptions{DenyOut: deny, SkipOut: skip})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := syncGlobalDenyMap(env.coll.Maps[MapNameGlobalDenyOut], d); err != nil {
+	if err := syncGlobalEgressMap(env.coll.Maps[MapNameGlobalEgress], d); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -416,12 +504,12 @@ func TestHairpinBlockedWhenNodeIPInGlobalDenyOut(t *testing.T) {
 
 	env.setGlobalPolicy(t, []string{hairpinNodeIP + "/32"})
 
-	// With nodenic_ip/32 in global_deny_out, same-host
+	// With nodenic_ip/32 denied by global_egress, same-host
 	// nodeIP:hostPort hairpin is rejected.
 	syn := buildTCPPacket(hairpinInnerIP, hairpinNodeIP, hairpinClientPort, hairpinHostPort, 1000, 0, tcpFlagSYN)
 	ret, out, rec := env.runFromCube(t, syn)
 	if ret != tcActRedirectRet || rec.Ifindex != env.ifindex || !out.rst {
-		t.Fatalf("hairpin with nodeIP in global_deny_out: ret=%d rst=%v rec=%+v, want RST", ret, out.rst, rec)
+		t.Fatalf("hairpin with global DENY: ret=%d rst=%v rec=%+v, want RST", ret, out.rst, rec)
 	}
 }
 
@@ -536,7 +624,7 @@ func TestNodenicPortMappingRejectsUnsolicitedNonSYN(t *testing.T) {
 	}
 }
 
-// HostPort remains stateful even with global_deny_out empty. After
+// HostPort remains stateful even with global_egress empty. After
 // session expiry, neither direction may rebuild a session from a non-SYN.
 func TestPortMappingReapedSessionNotRebuiltWithEmptyGlobalPolicy(t *testing.T) {
 	// Part 1: Inbound (nodenic from_world) — establish via SYN, reap session,
@@ -588,7 +676,7 @@ func TestPortMappingReapedSessionNotRebuiltWithEmptyGlobalPolicy(t *testing.T) {
 	})
 
 	// Part 2: A guest reply forwards under deny-all while the session exists,
-	// then drops after reap even with global_deny_out empty.
+	// then drops after reap even with global_egress empty.
 	t.Run("outbound_mvmtap_drops_after_reap_even_when_global_disabled", func(t *testing.T) {
 		env := loadPortmapTestEnv(t)
 		env.setMvmMeta(t, 3, hairpinVmBIP)

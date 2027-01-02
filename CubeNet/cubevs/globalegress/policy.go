@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	// MaxKernelEntries is the kernel LPM map capacity for global_deny_out
+	// MaxKernelEntries is the kernel LPM map capacity for global_egress
 	// (kept in sync with MAX_GLOBAL_POLICY_ENTRIES in cubevs.h).
 	MaxKernelEntries = 4096
 
@@ -42,7 +42,7 @@ type Spec struct {
 	DenyOut []string `json:"deny_out" yaml:"deny_out"`
 }
 
-// ParsedDenyTarget is a validated IPv4 CIDR entry for global_deny_out.
+// ParsedDenyTarget is a validated IPv4 CIDR entry for global_egress.
 type ParsedDenyTarget struct {
 	Canonical string
 	IP        [4]byte

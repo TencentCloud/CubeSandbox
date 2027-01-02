@@ -197,7 +197,7 @@ sudo ./smoke.sh
 
 该命令运行 `quickcheck.sh`，验证 `cube-api /health` 端点是否正常响应。
 
-计算节点的健康检查请参阅[多机集群部署 — 验证部署](./multi-node-deploy.md#验证部署)。
+计算节点的健康检查请参阅[多机集群部署 — 验证部署](./multi-node-deploy.md#验证部署)。新节点默认开启全局黑名单，允许调度前核对 `Cubelet/dynamicconf/conf.yaml` 中的全局黑名单和全局白名单，并用 `sudo cubevsmapdump --map global_egress` 确认生效规则。
 
 ### 使用 E2B SDK 测试
 
@@ -368,7 +368,7 @@ sudo rm -rf /usr/local/services/cubetoolbox
 | `ONE_CLICK_RUNTIME_DIR` | `/var/run/cube-sandbox-one-click` | PID 和运行时文件目录 |
 | `ONE_CLICK_LOG_DIR` | `/var/log/cube-sandbox-one-click` | 进程标准输出/错误日志目录 |
 
-节点本地出网配置只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。黑名单、运维放行和 DNS 学习开关（含升级保留与全新安装默认 `true`）见[平台全局出网策略](./network-policy.md#平台全局出网策略)。
+节点本地出网配置只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。新节点部署默认开启全局黑名单。沙箱要访问黑名单网段内的服务时，把对应网段、单 IP（写成 `IP/32`）或 `IP+协议+端口` 写入全局白名单 `operator_allow_out`。计算节点或管控服务使用公网 IP 时，把这些地址写成 `IP/32` 或网段加入黑名单。黑名单、全局白名单和 DNS 学习开关（含升级保留与全新安装默认 `true`）见[平台全局出网策略](./network-policy.md#平台全局出网策略)。
 
 ### 数据库与缓存
 

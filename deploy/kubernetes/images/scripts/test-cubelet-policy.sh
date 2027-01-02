@@ -45,6 +45,21 @@ for layout in component toolbox; do
   export HOST_CONF="${TOOLBOX_ROOT}/${conf}"
   stage
   cmp "${IMAGE_ROOT}/${conf}" "${HOST_CONF}"
+  grep -q '^    deny_enabled: true' "${HOST_CONF}"
+  rm "${HOST_CONF}"
+  if (stage) 2>"${tmp}/error"; then
+    fail "${layout} applied fresh defaults after losing the installed config"
+  fi
+  if [[ -n "${CUBECLI:-}" ]]; then
+    printf 'common: {}\n' >"${HOST_CONF}"
+    stage
+    if grep -q '^  global_egress_policy:' "${HOST_CONF}"; then
+      fail "${layout} added a missing policy on upgrade"
+    fi
+    printf 'common:\n  global_egress_policy:\n    deny_enabled: false\n' >"${HOST_CONF}"
+    stage
+    grep -q '^    deny_enabled: false' "${HOST_CONF}"
+  fi
   printf 'common:\n  default_dns_servers: [10.0.0.53]\n  operator_allow_out: [10.1.0.0/16]\n  global_egress_policy:\n    deny_enabled: true\nhost:\n  scheduler_label: pool-a\n  quota:\n    mcpu_limit: 8000\n    mem_limit: "9445Mi"\n    mvm_limit: 18\n    paused_resource_release_ratio: 0.8\n' >"${HOST_CONF}"
   chmod -x "${IMAGE_ROOT}/Cubelet/bin/cubecli"
   for run in 1 2; do

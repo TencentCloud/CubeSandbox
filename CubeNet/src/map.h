@@ -143,18 +143,18 @@ struct {
 	});
 } allow_out_v3 SEC(".maps");
 
-/* Platform-wide global egress denylist (evaluated per-packet before
- * sandbox-level allow_out_v3). Any destination matching an IPv4 CIDR here
- * is rejected immediately regardless of sandbox policy.
+/* Node-wide egress policy: CIDR DENY/SKIP or (ip, port, proto)/56 SKIP.
+ * A SKIP defers to sandbox policy. The legacy global_deny_out pin has
+ * shorter keys and is owned by older programs until TAP recovery finishes.
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
 	__uint(max_entries, MAX_GLOBAL_POLICY_ENTRIES);
-	__type(key, struct lpm_key);
+	__type(key, struct lpm_key_v3);
 	__type(value, __u32);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
-} global_deny_out SEC(".maps");
+} global_egress SEC(".maps");
 
 /* Node-level DNS learn server-IP check (managed by Cubelet). A single ARRAY
  * entry: 0 keeps the previous learning path; 1 requires the DNS query
