@@ -6,6 +6,7 @@ from ._config import Config
 from ._models import Execution, Result, Logs, ExecutionError, OutputMessage, SnapshotInfo, SandboxInfo, SandboxState
 from ._exceptions import CubeSandboxError, SandboxNotFoundError, ApiError, TemplateNotFoundError, VolumeNotFoundError, FilesystemNotFoundError, PartialWriteError, AuthenticationException, VolumeException, VolumeNotFoundException, VolumePathNotFoundException
 from ._commands import CommandResult
+from ._filesystem import FileStream
 from ._pty import Pty, PtyHandle, PtyOutput, PtySize
 from ._template import Template, TemplateInfo, TemplateBuild
 from ._volume import Volume, VolumeEntryStat, VolumeFileType, VolumeInfo, VolumeMount
@@ -35,6 +36,7 @@ __all__ = [
     "VolumeNotFoundException",
     "VolumePathNotFoundException",
     "CommandResult",
+    "FileStream",
     "Pty",
     "PtyHandle",
     "PtyOutput",

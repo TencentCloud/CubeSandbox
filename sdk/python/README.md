@@ -244,6 +244,10 @@ with Sandbox.create() as sb:
     print(sb.files.read("/tmp/hello.txt"))  # "Hello, world!"
     png = sb.files.read("/tmp/chart.png", format="bytes")  # bytearray
 
+    # Read only the first chunk and close the response on exit.
+    with sb.files.read("/tmp/hello.txt", format="stream") as chunks:
+        first_chunk = next(chunks, b"")
+
     # Batch write
     sb.files.write_files([
         ("/tmp/a.txt", "aaa"),
@@ -400,7 +404,7 @@ with Sandbox.create(config=cfg) as sb:
 
 | Method | Description |
 |---|---|
-| `sb.files.read(path, *, format=...)` | Download via `GET /files`; `format` is `text` (default) / `bytes` / `stream` (e2b-compatible) |
+| `sb.files.read(path, *, format=...)` | Download via `GET /files` as `text` (default), `bytes` or `stream`. A `FileStream` yields byte chunks on demand and supports `with` for early exit. |
 | `sb.files.write(path, data)` | Upload via `POST /files` (octet-stream, multipart fallback) |
 | `sb.files.write_files(files)` | Batch write `[(path, data), ...]`, stops on first error |
 | `sb.files.list(path)` | List directory entries → `list[dict]` |
