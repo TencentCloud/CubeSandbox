@@ -56,7 +56,7 @@ def test_packaged_config_apply_and_restore(tmp_path, monkeypatch) -> None:
     expected = yaml.safe_load(original)
     expected["common"].update(changes)
     assert yaml.safe_load(conf.read_bytes()) == expected
-    assert b"# Node-local allowlist" in conf.read_bytes()
+    assert b"# Global allowlist" in conf.read_bytes()
     mgr.restore(original)
     assert next(reads, None) is None
     assert conf.read_bytes() == path.read_bytes()
