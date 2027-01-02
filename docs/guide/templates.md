@@ -73,6 +73,19 @@ An OCI image is one possible input for building a template; it is not itself a d
 
 The same OCI image can therefore produce different templates depending on CPU, memory, network, startup command, and other settings. A template committed from a running sandbox preserves that sandbox's filesystem and memory state at commit time.
 
+## Query the Template's envd Version
+
+`GET /templates/{templateID}` returns the optional `envdVersion` field from the
+version collected during template creation. Callers can inspect this value without
+creating a probe sandbox. For example, a template with a collected version of
+`0.5.11` includes `"envdVersion": "0.5.11"` in its detail response.
+
+The field is omitted when the stored version is missing, blank, or not a string,
+including legacy templates or builds that have not collected it. Omission means
+unknown; no fallback version is supplied. The SDK template detail exposes this as
+Python `envd_version` (`None` when absent), Node `envdVersion` (`null` when absent),
+and Go `EnvdVersion` (empty string when absent).
+
 ## Next Steps
 
 - [Create Templates from OCI Image](./tutorials/template-from-image.md) — complete CLI workflow, including probes, progress monitoring, and troubleshooting.
