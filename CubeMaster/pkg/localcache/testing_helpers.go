@@ -38,6 +38,14 @@ func SetNodeForTest(n *node.Node) {
 	l.cache.Set(n.ID(), n, cache.NoExpiration)
 }
 
+// MarkNodeViewSyncedForTest marks the node view as synced, so absence checks
+// treat a node missing from it as gone. Pair with ResetNodeCacheForTest.
+func MarkNodeViewSyncedForTest() {
+	if l != nil {
+		l.synced.Store(true)
+	}
+}
+
 // ResetRouteBreakerForTest clears the breaker and returns a restore func.
 func ResetRouteBreakerForTest() func() {
 	routeReadNextProbe.Store(0)

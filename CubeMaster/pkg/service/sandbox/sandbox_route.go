@@ -48,7 +48,7 @@ func resolveSandboxRoute(ctx context.Context, sandboxID string, bypassCache bool
 
 	cached, snapshot := localcache.LoadSandboxCacheSnapshot(sandboxID)
 	if !bypassCache && localcache.IsFreshSandboxCache(cached) && cached.HostIP != "" {
-		if cached.IsDegraded() {
+		if cached.IsDegraded() && !localcache.NodeConfirmedGone(cached.HostID, cached.HostIP) {
 			record("degraded_hit")
 			return routeResolution{
 				Host: sandboxHost{ID: cached.HostID, IP: cached.HostIP}, OK: true, Source: routeSourceLocalCache,
@@ -60,7 +60,7 @@ func resolveSandboxRoute(ctx context.Context, sandboxID string, bypassCache bool
 				Host: sandboxHost{ID: cached.HostID, IP: cached.HostIP}, OK: true, Source: routeSourceLocalCache,
 			}
 		}
-		// Unroutable and not degraded: fall through to Redis.
+		// Unroutable, or degraded on a node since removed: fall through to Redis.
 	}
 
 	stale := cached
@@ -68,8 +68,24 @@ func resolveSandboxRoute(ctx context.Context, sandboxID string, bypassCache bool
 		stale = nil
 	}
 	pm, state := localcache.ReadProxyRouteWith(ctx, sandboxID, stale != nil, getProxy)
+	// A cached read never serves a host on a node Master has confirmed gone:
+	// after a cross-node resume the cache can still name the node the sandbox
+	// left, and that node may be removed later. The entry itself is kept for
+	// short-ID resolution until the next route write replaces it. An
+	// authoritative read reports the route as stored.
+	skipGone := !bypassCache
+	if skipGone && stale != nil && localcache.NodeConfirmedGone(stale.HostID, stale.HostIP) {
+		stale = nil
+	}
 	switch state {
 	case localcache.RouteReadFound:
+		if skipGone && localcache.NodeConfirmedGone(pm.HostID, pm.HostIP) {
+			// The shared route can name a removed node too. It is the newest
+			// answer, so do not cache it or serve an older cached host in its
+			// place: report a miss, and Info can still try the pause binding.
+			record("redis_node_gone")
+			return routeResolution{Source: routeSourceNone}
+		}
 		host := cacheProxyHost(sandboxID, snapshot, pm)
 		record("redis_hit")
 		return routeResolution{Host: host, Proxy: pm, OK: true, Source: routeSourceRedis}
