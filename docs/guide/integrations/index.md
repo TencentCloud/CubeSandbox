@@ -55,3 +55,4 @@ lang: en-US
 | [LangGraph Integration Guide](./langgraph.md) | Mikey1129 | 2026-08-29 | integration, langgraph, agent |
 | [Ubuntu Desktop Sandbox Guide](./ubuntu-desktop.md) | jinlong | 2026-09-15 | integration, ubuntu-desktop, novnc, gui-automation |
 | [Google ADK Integration Guide](./google-adk.md) | ztt0216 | 2026-08-25 | integration, google-adk, agent |
+| [CloudWeGo Eino Integration Guide](./eino.md) | lilong555 | 2026-12-13 | integration, eino, agent |
