@@ -258,6 +258,62 @@ fn now_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
+const DEVICE_OPEN_RETRY_BUDGET_NS: u64 = 2_000_000_000;
+const DEVICE_OPEN_INITIAL_BACKOFF_NS: u64 = 1_000_000;
+const DEVICE_OPEN_MAX_BACKOFF_NS: u64 = 20_000_000;
+
+fn next_device_open_backoff_ns(current_ns: u64) -> u64 {
+    current_ns.saturating_mul(2).min(DEVICE_OPEN_MAX_BACKOFF_NS)
+}
+
+// Shared by normal opens and the post-fork child. Keep the wait allocation-
+// and lock-free. Only retry open itself, before any I/O has been issued.
+pub(crate) fn retry_device_open<T>(
+    path: &Path,
+    mut open: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let first = match open() {
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => e,
+        result => return result,
+    };
+    let path = path.as_os_str().as_bytes();
+    if !path.starts_with(b"/dev/nvme")
+        && !path.starts_with(b"/dev/nbd")
+        && !path.starts_with(b"/dev/ublkb")
+    {
+        return Err(first);
+    }
+    let deadline = now_ns() + DEVICE_OPEN_RETRY_BUDGET_NS;
+    let mut delay_ns = DEVICE_OPEN_INITIAL_BACKOFF_NS;
+    loop {
+        let mut remaining = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: delay_ns as _,
+        };
+        loop {
+            let requested = remaining;
+            // SAFETY: both timespec pointers are valid. EINTR reports the unslept interval.
+            if unsafe { libc::nanosleep(&requested, &mut remaining) } == 0 {
+                break;
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                || now_ns() >= deadline
+            {
+                return Err(first);
+            }
+        }
+        if now_ns() >= deadline {
+            return Err(first);
+        }
+        match open() {
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                delay_ns = next_device_open_backoff_ns(delay_ns);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// What [`reap`] collected: `waitpid` status plus the child's report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReapStatus {
@@ -565,17 +621,28 @@ unsafe fn child_dump(
     // this path cannot contribute stale tail bytes.  Overlay mode opens an
     // existing image without truncating: every skipped page is asserted to
     // already hold the right bytes in the base.
-    let open_flags = if plan.overlay {
+    let mut open_flags = if plan.overlay {
         libc::O_WRONLY | libc::O_CLOEXEC
     } else {
         libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC
     };
     let t = now_ns();
-    let fd = libc::open(image.as_ptr(), open_flags, 0o600);
+    let result = retry_device_open(&plan.memory_image, || {
+        let fd = libc::open(image.as_ptr(), open_flags, 0o600);
+        if fd < 0 {
+            // A device node may disappear between attempts. Never recreate or
+            // truncate a regular file at that path on retry.
+            open_flags &= !(libc::O_CREAT | libc::O_TRUNC);
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(fd)
+        }
+    });
     report.open_ns = now_ns().saturating_sub(t);
-    if fd < 0 {
-        return Err(11);
-    }
+    let fd = result.map_err(|e| {
+        report.errno = e.raw_os_error().unwrap_or(libc::EIO);
+        11
+    })?;
 
     // Size a regular file to `total_size`: full mode always sets the exact
     // length, overlay mode extends a shorter image (e.g. after ACPI memory
@@ -799,6 +866,43 @@ mod tests {
     /// the tests reads cleanly.
     fn test_cancel() -> Arc<SharedFlag> {
         Arc::new(SharedFlag::new().expect("mmap cancel flag"))
+    }
+
+    #[test]
+    fn retry_device_open_backoff_is_capped_exponential() {
+        let mut delays = Vec::new();
+        let mut delay = super::DEVICE_OPEN_INITIAL_BACKOFF_NS;
+        for _ in 0..7 {
+            delays.push(delay);
+            delay = super::next_device_open_backoff_ns(delay);
+        }
+        assert_eq!(
+            delays,
+            vec![1_000_000, 2_000_000, 4_000_000, 8_000_000, 16_000_000, 20_000_000, 20_000_000]
+        );
+    }
+
+    #[test]
+    fn retry_only_device_open_enxio() {
+        for (path, errno, expected) in [
+            ("/dev/nvme8n1", libc::ENXIO, 2),
+            ("/dev/nbd0", libc::ENXIO, 2),
+            ("/dev/ublkb0", libc::ENXIO, 2),
+            ("/dev/nvme8n1", libc::EIO, 1),
+            ("/tmp/memory-ranges", libc::ENXIO, 1),
+        ] {
+            let mut calls = 0;
+            let result = super::retry_device_open(std::path::Path::new(path), || {
+                calls += 1;
+                if calls == 1 {
+                    Err(std::io::Error::from_raw_os_error(errno))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(calls, expected);
+            assert_eq!(result.is_ok(), expected == 2);
+        }
     }
 
     /// Cover the happy path: fork a child, have it dump a single fake

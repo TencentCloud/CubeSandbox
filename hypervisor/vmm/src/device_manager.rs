@@ -71,7 +71,7 @@ use std::mem::zeroed;
 use std::num::Wrapping;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::result;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -508,6 +508,10 @@ const TIOCSPTLCK: libc::c_int = 0x4004_5431;
 const TIOCGTPEER: libc::c_int = 0x5441;
 
 // const IVSHMEM_START_ADDR: u64 = 0x8000_0000;
+
+pub(crate) fn open_backing_file(path: &Path, options: &OpenOptions) -> io::Result<File> {
+    crate::vm_fork::retry_device_open(path, || options.open(path))
+}
 
 pub fn create_pty() -> io::Result<(File, File, PathBuf)> {
     // Try to use /dev/pts/ptmx first then fall back to /dev/ptmx
@@ -2252,15 +2256,11 @@ impl DeviceManager {
                 options.custom_flags(libc::O_DIRECT);
             }
             // Open block device path
-            let mut file: File = options
-                .open(
-                    disk_cfg
-                        .path
-                        .as_ref()
-                        .ok_or(DeviceManagerError::NoDiskPath)?
-                        .clone(),
-                )
-                .map_err(DeviceManagerError::Disk)?;
+            let path = disk_cfg
+                .path
+                .as_deref()
+                .ok_or(DeviceManagerError::NoDiskPath)?;
+            let mut file = open_backing_file(path, &options).map_err(DeviceManagerError::Disk)?;
             resolve_disk_image_type(disk_cfg, &mut file)?;
 
             let image = match disk_cfg.image_type {
@@ -2758,12 +2758,14 @@ impl DeviceManager {
             (0, false)
         };
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(!pmem_cfg.discard_writes)
-            .custom_flags(custom_flags)
-            .open(&pmem_cfg.file)
-            .map_err(DeviceManagerError::PmemFileOpen)?;
+        let mut file = open_backing_file(
+            &pmem_cfg.file,
+            OpenOptions::new()
+                .read(true)
+                .write(!pmem_cfg.discard_writes)
+                .custom_flags(custom_flags),
+        )
+        .map_err(DeviceManagerError::PmemFileOpen)?;
 
         let size = if let Some(size) = pmem_cfg.size {
             if set_len {
